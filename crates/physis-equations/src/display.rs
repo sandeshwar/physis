@@ -47,11 +47,8 @@ impl Display for Program {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let show = |s| Expression(self, s);
         let g = &self.grid;
-        writeln!(
-            f,
-            "solver: compiled finite volume (CPU, {})",
-            self.integrator
-        )?;
+        let (solver, method) = self.solver(self.integrator);
+        writeln!(f, "solver: {solver} (CPU, {method})")?;
         if self.active_mask().is_some() {
             writeln!(
                 f,
@@ -91,6 +88,15 @@ impl Display for Program {
                 field.name,
                 field.unit,
                 show(&field.initial)
+            )?;
+        }
+        for field in &self.derived {
+            writeln!(
+                f,
+                "field {} (declared <{}>), defined as: {}",
+                field.name,
+                field.unit,
+                show(&field.value)
             )?;
         }
         for eq in &self.equations {

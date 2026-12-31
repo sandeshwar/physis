@@ -19,7 +19,9 @@ holds. Keys whose value would be non-finite are written as `null`.
 ## Compiled scalar equations
 
 For [compiled equations](../equations.md), `solver` is
-`compiled finite volume (SSP-RK2)`. The `boundary` is `periodic` or `no_flux`.
+`compiled finite volume (SSP-RK2)`, or `(SSP-RK3)` when fields feed back on each
+other. A model that the discontinuous Galerkin or elasticity solver takes names
+that solver instead. The `boundary` is `periodic` or `no_flux`.
 `output_field` names the scalar selected for export. The `grid` object gives
 counts (`nx`, `ny`, and in 3D `nz`) and spacing in metres (`dx`, `dy`, `dz`).
 
@@ -27,6 +29,8 @@ Each `fields` entry is keyed by the original scalar name. It includes the
 source `declared_unit`, an `evolved` boolean, an `operators` array, and
 `min_si`, `mean_si`, `max_si`, `initial_integral_si` and `integral_si`.
 The integrals multiply each SI value by cell area in 2D or volume in 3D.
+A field that an algebraic law defines has an entry too, computed from the
+solution at the end; its `initial_integral_si` is `null`.
 
 ## Check diagnostics
 
@@ -268,10 +272,11 @@ integer ledger counts individual molecules.
 | `o2_wall_flux` | mol/(m²·s) | always | Mean O₂ flux through the capillary wall. |
 | `min_tissue_o2` | mol/m³ | always | Smallest time-averaged tissue O₂ concentration. |
 | `mean_tissue_o2` | mol/m³ | always | Mean time-averaged tissue O₂ concentration. |
-| `diffusion_length` | m | always | Diffusion length fitted from the time-averaged profile. |
+| `diffusion_length` | m | always | Diffusion length fitted from the time-averaged profile, or `null` when it does not decay. |
 | `analytic_lambda` | m | always | First-order reaction–diffusion length, or `null` when it is undefined. |
-| `diffusion_error` | 1 | always | Relative difference between `diffusion_length` and `analytic_lambda`. |
+| `diffusion_error` | 1 | always | Relative difference between `diffusion_length` and `analytic_lambda`, or `null` when either is. |
 | `warmup_steps` | steps | always | Steps advanced before accounting to reach steady state. |
+| `warmup_converged` | — | always | `true` when the substrate profile settled during the warm-up. |
 | `species_totals` | — | always | Object mapping each species name to its total amount in mol; see [species totals](#species-totals). |
 | `stoichiometry_balanced` | — | always | `true` when every reaction balances every known element. |
 | `element_drift` | 1 | always | Largest element relative drift over the run. |

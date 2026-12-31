@@ -1036,7 +1036,16 @@ fn ocean_deriv(
     let mut deriv = vec![0.0_f64; cells];
     let mut growth_rate = 0.0_f64;
     for i in 0..cells {
-        let source = growth_rates[i] * state[i] * (1.0 - state[i] / carrying_density);
+        // The carrying capacity slows growth. A negative rate is mortality and
+        // does not depend on it: in the logistic form it would change sign
+        // above the capacity and make the population explode.
+        let rate = growth_rates[i];
+        let crowding = if rate > 0.0 {
+            1.0 - state[i] / carrying_density
+        } else {
+            1.0
+        };
+        let source = rate * state[i] * crowding;
         growth_rate += dx * source;
         deriv[i] = -(fluxes[i + 1] - fluxes[i]) / dx + source;
     }
@@ -1301,6 +1310,11 @@ impl Participant for WaterColumnParticipant {
         }
         self.cumulative_boundary += dt / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4);
         self.cumulative_growth += dt / 6.0 * (g1 + 2.0 * g2 + 2.0 * g3 + g4);
+        if self.state.iter().any(|n| !n.is_finite()) {
+            return Err(CouplingError::ExchangeFailed(
+                "participant water_column produced a non-finite density".to_string(),
+            ));
+        }
         for n in &self.state {
             self.peak_density = self.peak_density.max(*n);
         }
@@ -1357,7 +1371,8 @@ impl Participant for WaterColumnParticipant {
 /// scalar proxy T_i = surface_temperature - gradient times depth, in
 /// degrees C, and the local growth coefficient is the linear proxy
 /// r_i = growth_coefficient times T_i, with logistic saturation at
-/// `carrying_density`. The semi-discrete finite-volume system (upwind
+/// `carrying_density`. Below 0 degrees C the coefficient is negative and
+/// acts as plain mortality, r_i N, without the saturation. The semi-discrete finite-volume system (upwind
 /// advection, centred diffusion, zero diffusive flux at the faces,
 /// prescribed inflow density at the left face) is integrated by RK4
 /// with a stability-limited step. Cumulative growth and boundary flux
@@ -2038,6 +2053,19 @@ mod tests {
         assert!(close(warm.initial_total, 200.0, 1e-9));
         assert!(warm.final_total > warm.initial_total);
         assert!(warm.peak_density > warm.final_mean_density);
+    }
+
+    #[test]
+    fn freezing_water_kills_a_crowded_population() {
+        // No transport: dN/dt = r T N with r T = -0.2 per second, above the
+        // carrying capacity as well as below it.
+        for density in [2.0, 0.5] {
+            let report =
+                ocean_ecosystem(4, 10.0, 4.0, 0.0, 0.0, 0.1, 1.0, density, 0.0, -2.0, 0.0).unwrap();
+            let expected = density * (-0.8_f64).exp();
+            let error = (report.final_mean_density / expected - 1.0).abs();
+            assert!(error < 1e-3, "{} vs {expected}", report.final_mean_density);
+        }
     }
 
     #[test]

@@ -162,3 +162,39 @@ fn local_cfl_activity_also_drives_the_schedule() {
         report.scalar_drift_relative()
     );
 }
+
+/// Flow through open sides carries energy in and out. The report counts it, so
+/// what is left of the change is rounding, also where the capacity varies.
+#[test]
+fn energy_carried_through_open_sides_is_counted() {
+    let grid = Grid2D::square(1.0, N).unwrap();
+    // The capacity only varies across the flow, so the flow keeps its energy.
+    let velocity = [0.25, 0.0];
+    let model = AdvectionDiffusion::uniform(&grid, velocity, 5.0e-4)
+        .with_capacity(Scalar2D::from_fn(grid.clone(), Location::Cell, |_, y| {
+            if y < 0.5 { 1.0 } else { 3.0 }
+        }))
+        .with_scheme(AdvectionScheme::Upwind)
+        .with_bounds(Bounds::neumann());
+    let mut field = Scalar2D::from_fn(grid.clone(), Location::Cell, |x, y| {
+        1.0 + 0.2 * x + initial(x, y)
+    });
+    field.set_bounds(Bounds::neumann());
+    let dt = coarse_safe_dt(&model);
+
+    let mut domain = TiledDomain::from_field(&field, [4, 4], model).unwrap();
+    domain.schedule_mut().config_mut().dt = dt;
+    // Each report covers its own run.
+    for _ in 0..2 {
+        let report = domain.run(INTERVALS / 2);
+        println!("{report}");
+        assert!(report.energy_in > 0.0 && report.energy_out > 0.0);
+        let change = (report.energy_end - report.energy_start).abs();
+        assert!(change > 1e-3 * report.energy_start, "change {change}");
+        assert!(
+            report.energy_drift_relative() < TOLERANCE,
+            "energy drift {:e}",
+            report.energy_drift_relative()
+        );
+    }
+}

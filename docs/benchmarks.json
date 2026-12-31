@@ -20,7 +20,7 @@
     "pressure_3d_warm_iterations": 7.0,
     "rayleigh_benard3d_critical_ra": 1677.0437189474594,
     "ssa_diffusion_length": 3.002935900082134,
-    "tau_leap_accuracy": 0.003787258626752945,
+    "tau_leap_accuracy": 0.0006674025284551478,
     "tau_leap_speedup": 6.284223944250926,
     "tissue_oxygen_drift": 2.767967795019342e-16
   },

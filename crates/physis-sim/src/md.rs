@@ -16,9 +16,8 @@
 //! defined, but pairs crossing the cutoff cost some integrator accuracy
 //! on that step.
 //!
-//! Pair separations use the minimum-image convention, which is
-//! meaningful when the cutoff does not exceed half the shortest box
-//! length. Stored positions are *unwrapped*: they may leave the primary
+//! Pair separations use the minimum-image convention, so the cutoff may
+//! not exceed half the shortest box length. Stored positions are *unwrapped*: they may leave the primary
 //! cell, forces depend only on minimum-image separations, and the
 //! mean-squared displacement follows the unwrapped motion required for
 //! diffusion estimates. Summation is direct O(n^2); there are no
@@ -294,6 +293,13 @@ impl MdSystem {
         {
             return Err(MdError::InvalidParameter(format!(
                 "cell lengths must be finite and positive, got {cell:?}"
+            )));
+        }
+        let half_box = 0.5 * cell.iter().copied().fold(f64::INFINITY, f64::min);
+        if params.epsilon > 0. && params.cutoff > half_box * (1. + 1e-12) {
+            return Err(MdError::InvalidParameter(format!(
+                "cutoff {} exceeds half the shortest cell length, {half_box}: an atom would interact with only one of several images in range",
+                params.cutoff
             )));
         }
         if positions.iter().flatten().any(|x| !x.is_finite()) {
@@ -1272,6 +1278,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cutoff_beyond_half_the_box_is_rejected() {
+        let build = |cutoff: f64| {
+            let params = LjParams {
+                epsilon: 1.0,
+                sigma: 1.0,
+                cutoff,
+            };
+            let (positions, _) = fcc_lattice(1, 4.0).unwrap();
+            let still = vec![[0.0; 3]; 4];
+            MdSystem::new(positions, still, vec![1.0; 4], [5.0, 4.0, 6.0], params)
+        };
+        assert!(build(2.0).is_ok());
+        assert!(matches!(build(2.01), Err(MdError::InvalidParameter(_))));
+    }
+
+    #[test]
     fn nve_energy_and_momentum_conservation() {
         let mut system = argon_like_system();
         let energy0 = system.total_energy();
@@ -1312,7 +1334,7 @@ mod tests {
     /// a^3 = 4 / rho* for the four atoms of each conventional cell.
     fn fcc_reduced_system() -> MdSystem {
         let a = (4.0_f64 / 1.09).powf(1. / 3.);
-        let (positions, box_length) = fcc_lattice(3, a).unwrap();
+        let (positions, box_length) = fcc_lattice(4, a).unwrap();
         let count = positions.len();
         MdSystem::new(
             positions,
@@ -1376,7 +1398,7 @@ mod tests {
     #[test]
     fn fcc_equilibrium_pressure_is_small() {
         let system = fcc_reduced_system();
-        assert_eq!(system.len(), 108);
+        assert_eq!(system.len(), 256);
         let pressure = system.pressure();
         let tensor = system.pressure_tensor();
         eprintln!(
@@ -1385,9 +1407,8 @@ mod tests {
         );
         // rho* = 1.09 lies slightly above the truncated model's
         // zero-pressure density at T = 0, so the residual pressure is
-        // small but nonzero: measured P = 1.268359 (printed above).
-        // The 2.0 reduced-unit bound passes with ~1.6x margin (a full
-        // 2x margin would need 2.54).
+        // small but nonzero: measured P = 1.0221 (printed above),
+        // about half the 2.0 reduced-unit bound.
         assert!(pressure.abs() < 2.0, "equilibrium pressure {pressure}");
         assert!(tensor[0][0].abs() < 2.0);
         assert!(tensor[1][1].abs() < 2.0);
@@ -1437,9 +1458,7 @@ mod tests {
             estimate.bulk_modulus,
             estimate.slope_std_err_c11
         );
-        // Measured C11 = 109.43 at this density (reproduced as 110.7
-        // by finite-difference energy derivatives during development,
-        // cross-checking the virial stress). The initially anticipated
+        // Measured C11 = 108.07 at this density. The initially anticipated
         // ceiling of 90 does not hold for the static T = 0 lattice at
         // rho* = 1.09 with cutoff 2.5, so the broad range is widened
         // around the measured value instead of forcing the physics.

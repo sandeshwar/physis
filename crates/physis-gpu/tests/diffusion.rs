@@ -14,7 +14,7 @@ fn diffusion_stages_validate_without_an_adapter() {
     )
     .validate(&module)
     .unwrap();
-    assert_eq!(module.entry_points.len(), 2);
+    assert_eq!(module.entry_points.len(), 4);
 }
 
 #[test]
@@ -209,4 +209,42 @@ fn resident_region_preserves_holes_periodic_seams_and_forcing_across_batches() {
             }
         }
     }
+}
+
+/// Two fields that turn into each other keep their amplitude. Two stages would
+/// amplify it by a factor of 1.13 here.
+#[test]
+fn three_stages_do_not_amplify_an_oscillation() {
+    use physis_gpu::DiffusionRow;
+    let d = match Device::new() {
+        Ok(d) => d,
+        Err(GpuError::NoAdapter(_)) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let ones = [1.; 8];
+    let zeros = [0.; 8];
+    let mut solver = DiffusionStepper::new_many(&d, [4, 2, 1], true, &[(&ones, 0.), (&zeros, 1.)])
+        .unwrap()
+        .with_three_stages()
+        .unwrap();
+    let row = |reactions| DiffusionRow {
+        rates: [0.1, 0.1, 0.],
+        source: 0.,
+        reactions,
+    };
+    let (step, steps) = (0.1, 10_000);
+    solver
+        .advance_many(&[row(&[(1, 1.)]), row(&[(0, -1.)])], step, steps)
+        .unwrap();
+    // The growth factor of the method for a rate i.
+    let (real, imaginary) = (1. - step * step / 2., step - step.powi(3) / 6.);
+    let growth = real.hypot(imaginary).powi(steps as i32);
+    let phase = f64::from(steps) * imaginary.atan2(real);
+    let values = solver.read_many().unwrap();
+    for (field, exact) in [(&values[0], phase.cos()), (&values[1], -phase.sin())] {
+        for value in field {
+            assert!((value - growth * exact).abs() < 1e-8, "{value} {exact}");
+        }
+    }
+    assert!(growth < 1.);
 }

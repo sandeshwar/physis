@@ -48,12 +48,16 @@ external crates), with six modules:
   `BridgeError::CflViolated { dt, max_dt }` instead of producing garbage.
 - **Wall coupling:** the permeable wall injects at rate `p/dx`, so the explicit
   limit is also `dt ≤ dx/(2p)`. `ContinuumBridge::max_stable_dt` takes the
-  smaller of the two. Without this bound the O2 cell overshoots the blood
+  smallest of the two and a bound from the speed of the kinetics at the current
+  concentrations. A step that still ends below zero is an error and changes
+  nothing. Without this bound the O2 cell overshoots the blood
   concentration and RK4 stages go negative (this was hit during development).
 - **Hybrid switch:** a cell is stochastic when its total molecule count is below
   a threshold (default 64) and continuum otherwise. Stochastic cells run exact
   Gillespie reactions over the step; continuum cells use the ODE rate and
-  materialise it into integer firings through a fractional residual. Diffusion
+  materialise it into integer firings through a fractional residual. Only the
+  fraction is carried: firings that found no reactant are dropped, not saved up.
+  Diffusion
   is binomial hopping between two stochastic cells and a residual-carrying
   rounded flux on every other edge. Every update moves an integer number of
   molecules between two cells or applies integer stoichiometry inside one cell,

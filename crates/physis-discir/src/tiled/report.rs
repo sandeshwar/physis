@@ -98,6 +98,10 @@ pub struct TiledRunReport {
     pub scalar_end: f64,
     pub energy_start: f64,
     pub energy_end: f64,
+    /// Energy that entered through the domain boundary during the run.
+    pub energy_in: f64,
+    /// Energy that left through the domain boundary during the run.
+    pub energy_out: f64,
     /// Work at each time-step level over this run.
     pub work: WorkReport,
     /// Brick-steps taken per bucket.
@@ -131,9 +135,10 @@ impl TiledRunReport {
         relative(self.scalar_drift(), self.scalar_start)
     }
 
-    /// Absolute change in `sum(capacity * value * volume)`.
+    /// Change in `sum(capacity * value * volume)` that the boundary fluxes do
+    /// not account for.
     pub fn energy_drift(&self) -> f64 {
-        self.energy_end - self.energy_start
+        (self.energy_end - self.energy_start) - (self.energy_in - self.energy_out)
     }
 
     /// [`Self::energy_drift`] relative to the initial total.

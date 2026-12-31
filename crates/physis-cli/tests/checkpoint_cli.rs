@@ -295,6 +295,59 @@ fn resume_with_model_matches_uninterrupted_run() {
     let _ = fs::remove_file(&checkpoint);
 }
 
+/// These programs are limited by stability, so they take more steps than the
+/// nominal count and only the clock says when they are done.
+#[test]
+fn resume_reaches_the_horizon_of_a_stability_limited_run() {
+    for (name, steps) in [
+        ("heat_3d.phys", "1"),
+        ("gpu_heat.phys", "3"),
+        ("thermal_drift_2d.phys", "189"),
+    ] {
+        let model = example(name);
+        let model = model.to_str().expect("example path is UTF-8");
+        let checkpoint = temp_checkpoint_path(&format!("resume-horizon-{name}"));
+        let checkpoint_arg = checkpoint.to_str().expect("temp path is UTF-8");
+        let cpu = ["--backend", "cpu"];
+        let full = invoke(&["run", model, cpu[0], cpu[1], "--json"]);
+        assert!(full.status.success(), "{name}: {}", stderr(&full));
+        let part = invoke(&[
+            "run",
+            model,
+            cpu[0],
+            cpu[1],
+            "--steps",
+            steps,
+            "--checkpoint-out",
+            checkpoint_arg,
+        ]);
+        assert!(part.status.success(), "{name}: {}", stderr(&part));
+        let resumed = invoke(&["resume", checkpoint_arg, "--model", model, "--json"]);
+        assert!(resumed.status.success(), "{name}: {}", stderr(&resumed));
+        let (full, resumed) = (stdout(&full), stdout(&resumed));
+        let number = |text: &str, key: &str| -> f64 {
+            json_token(text, key)
+                .trim()
+                .parse()
+                .expect("numeric JSON value")
+        };
+        assert_eq!(
+            number(&resumed, "simulated_seconds"),
+            number(&full, "simulated_seconds"),
+            "{name} stopped short of the horizon"
+        );
+        assert_eq!(
+            number(&resumed, "steps") + steps.parse::<f64>().unwrap(),
+            number(&full, "steps"),
+            "{name}"
+        );
+        let mean = |text: &str| number(&text[text.find("\"fields\"").unwrap()..], "mean_si");
+        let (a, b) = (mean(&resumed), mean(&full));
+        assert!((a - b).abs() <= 1e-12 * b.abs(), "{name}: {a} vs {b}");
+        let _ = fs::remove_file(&checkpoint);
+    }
+}
+
 #[test]
 fn resume_with_model_reports_already_complete_and_rejects_past_horizon() {
     let checkpoint = temp_checkpoint_path("resume-complete");
@@ -314,13 +367,11 @@ fn resume_with_model_reports_already_complete_and_rejects_past_horizon() {
     );
 
     let text = fs::read_to_string(&checkpoint).expect("checkpoint is readable");
-    let step = json_token(&text, "step");
+    let time = json_token(&text, "time");
+    let past = text.replace(&format!("\"time\":{time}"), "\"time\":999999.0");
+    assert_ne!(past, text, "checkpoint time must be edited");
     let past_path = temp_checkpoint_path("resume-past");
-    fs::write(
-        &past_path,
-        text.replace(&format!("\"step\":{step}"), "\"step\":999999"),
-    )
-    .unwrap();
+    fs::write(&past_path, past).unwrap();
     let out = invoke(&[
         "resume",
         past_path.to_str().unwrap(),

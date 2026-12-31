@@ -108,17 +108,16 @@ fn negative_advection_moves_a_pulse_across_brick_faces() {
         solver.upload_state(&initial).unwrap();
         solver.step(0.25).unwrap();
         let field = solver.read_f64().unwrap();
-        // Each upwind half-step keeps 1 - 1.5/8 of the pulse and gives
-        // 2/8 to the adjacent downstream cell. These are binary fractions.
-        assert_eq!(field[grid.index(8, 8)], (13.0 / 16.0) * (13.0 / 16.0));
-        assert_eq!(field[neighbor], 2.0 * (13.0 / 16.0) * (2.0 / 8.0));
+        // The predictor leaves 5/8 of the pulse and puts 1/2 downstream, so the
+        // averaged rates are -39/32 and 5/4. These are binary fractions.
+        assert_eq!(field[grid.index(8, 8)], 1.0 - 39.0 / 128.0);
+        assert_eq!(field[neighbor], 5.0 / 16.0);
     }
 }
 
 #[test]
-fn all_fine_tiled_balance_counts_the_physical_walls() {
-    let Some((device, _guard)) = device_or_skip("all_fine_tiled_balance_counts_the_physical_walls")
-    else {
+fn tiled_balance_counts_the_physical_walls() {
+    let Some((device, _guard)) = device_or_skip("tiled_balance_counts_the_physical_walls") else {
         return;
     };
     let grid = Grid::new(16, 8).unwrap();
@@ -131,7 +130,7 @@ fn all_fine_tiled_balance_counts_the_physical_walls() {
         MAX_COURANT,
     );
     let mut solver = DsTiledTransportSolver::new(&device, grid, [2, 1], model).unwrap();
-    assert_eq!(solver.coarse_cells(), 0);
+    assert_eq!(solver.fine_cells(), 0, "a moving fluid takes whole steps");
     solver.upload_state(&vec![1.0; grid.len()]).unwrap();
     solver.step(0.125).unwrap();
     solver.read_f64().unwrap();
@@ -146,22 +145,28 @@ fn tiled_gpu_matches_dense_gpu_bit_for_bit() {
     };
     let grid = Grid::new(32, 32).expect("grid");
     let (capacity, diffusivity) = coefficient_fields(grid);
-    let mut model = TransportModel::new(
-        1.0 / 32.0,
-        1.0 / 32.0,
-        VELOCITY,
-        capacity,
-        diffusivity,
-        MAX_COURANT,
-    );
-    model.substep_threshold = 0.25;
+    // A fluid at rest splits into buckets and a moving one does not.
+    for velocity in [[0.0, 0.0], VELOCITY] {
+        let (capacity, diffusivity) = (capacity.clone(), diffusivity.clone());
+        let mut model = TransportModel::new(
+            1.0 / 32.0,
+            1.0 / 32.0,
+            velocity,
+            capacity,
+            diffusivity,
+            MAX_COURANT,
+        );
+        model.substep_threshold = 0.25;
+        compare_tiled_with_dense(&device, grid, &model);
+    }
+}
+
+fn compare_tiled_with_dense(device: &Device, grid: Grid, model: &TransportModel) {
     let initial = smooth_field(grid);
 
-    let mut dense = DsTransportSolver::new(&device, grid, model.clone()).expect("dense solver");
-    assert!(
-        dense.fine_cells() > 0 && dense.coarse_cells() > 0,
-        "fixture needs both time-step buckets"
-    );
+    let mut dense = DsTransportSolver::new(device, grid, model.clone()).expect("dense solver");
+    assert!(dense.coarse_cells() > 0);
+    assert_eq!(dense.fine_cells() > 0, model.velocity == [0.0, 0.0]);
     let dt = dense.stable_dt();
     dense.upload_state(&initial).expect("upload");
     for _ in 0..25 {
@@ -171,8 +176,8 @@ fn tiled_gpu_matches_dense_gpu_bit_for_bit() {
     let (dense_in, dense_out) = dense.boundary_totals();
 
     for bricks in [[1, 1], [2, 2], [4, 4]] {
-        let mut tiled = DsTiledTransportSolver::new(&device, grid, bricks, model.clone())
-            .expect("tiled solver");
+        let mut tiled =
+            DsTiledTransportSolver::new(device, grid, bricks, model.clone()).expect("tiled solver");
         assert_eq!(
             tiled.stable_dt().to_bits(),
             dt.to_bits(),

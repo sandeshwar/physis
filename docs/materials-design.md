@@ -5,7 +5,7 @@ bounded**): a molecular-dynamics estimate of elastic moduli for a model
 solid is recorded as a versioned material, assigned to a beam mesh,
 recovered by a continuum FEM solve, and used to size the beam against a
 stiffness requirement. The claim is **pipeline consistency only** — the
-MD-estimated modulus is recovered by FEM within 2.75% on the imposed-
+MD-estimated modulus is recovered by FEM within 2.78% on the imposed-
 extension check. It is not experimental validation of argon or of any
 real alloy (see [Honest limits](#honest-limits)).
 
@@ -48,8 +48,8 @@ components x singleton), C-order from the `physis-io` writer.
 
 ## Step 1 — MD virial estimate (static lattice)
 
-Setup: Lennard-Jones FCC solid, `3 x 3 x 3` conventional cells (108
-atoms), `epsilon/kB = 120 K`, `sigma = 3.4e-10 m`, cutoff `2.5 sigma`,
+Setup: Lennard-Jones FCC solid, `4 x 4 x 4` conventional cells (256
+atoms, so that half the box, 3.08 sigma, exceeds the cutoff), `epsilon/kB = 120 K`, `sigma = 3.4e-10 m`, cutoff `2.5 sigma`,
 reduced density `rho* = 1.09 sigma^-3` (lattice constant
 `a = (4/1.09)^(1/3) sigma`), zero velocities. `estimate_uniaxial_moduli`
 applies clamped uniaxial strains `-0.004, -0.002, 0.002, 0.004` along
@@ -59,16 +59,14 @@ strain; E, nu, K follow from the cubic-crystal relations. A regression
 intercept absorbs any prestress, so the slopes are strain-derivative
 (tangent) moduli at the reference state, not stresses themselves.
 
-Measured reduced values at `rho* = 1.09`: C11 = 109.4, C12 = 63.0,
-E = 63.4, nu = 0.365, K = 78.5, C11 slope standard error 0.638.
-Equilibrium pressure at this density is 1.268 (reduced units;
-1.268359 measured) — the reference lattice is prestressed, which the
+Measured reduced values at `rho* = 1.09`: C11 = 108.1, C12 = 62.6,
+E = 62.2, nu = 0.367, K = 77.7, C11 slope standard error 0.632.
+Equilibrium pressure at this density is 1.022 (reduced units) — the reference lattice is prestressed, which the
 slope estimator is designed to absorb. The unit test
 `uniaxial_moduli_literature_ranges_and_validation` documents why its
 C11 acceptance bound is the broad `[15, 180]`: the initially guessed
 ceiling of 90 does not hold for the static T = 0 lattice at
-`rho* = 1.09` with cutoff 2.5 (measured 109.43; a finite-difference
-energy-derivative cross-check during development gave 110.7), so the
+`rho* = 1.09` with cutoff 2.5 (measured 108.07), so the
 bound was widened around the measured value rather than forcing the
 physics. The same tests cover the analytic ideal-gas kinetic term of
 `pressure_tensor`, lattice counting, velocity-independence (the
@@ -86,11 +84,11 @@ disclaimer (below). SI values carried by the record:
 | Property | Value | Record uncertainty |
 | --- | --- | --- |
 | density | 1839.78 kg/m^3 | 0.0 |
-| Young's modulus E | 2.671948e9 Pa | 3.41e7 Pa (propagated C11 slope SE, C12 held fixed) |
-| Poisson ratio nu | 0.365382 | 0.02 |
-| bulk modulus K | 3.308054e9 Pa | slope SE / 3 (propagated) |
-| C11 (summary only) | 4.612670e9 Pa | — |
-| C12 (summary only) | 2.655746e9 Pa | — |
+| Young's modulus E | 2.620668e9 Pa | 3.38e7 Pa (propagated C11 slope SE, C12 held fixed) |
+| Poisson ratio nu | 0.366718 | 0.02 |
+| bulk modulus K | 3.277106e9 Pa | slope SE / 3 (propagated) |
+| C11 (summary only) | 4.555433e9 Pa | — |
+| C12 (summary only) | 2.637943e9 Pa | — |
 
 All temperature coefficients are zero, matching the T = 0 estimate.
 
@@ -111,8 +109,8 @@ in a P2 vector-elasticity solve: both ends clamped, far end displaced
 axially by `delta = 1e-3 * L`. The recovered modulus is computed from
 the strain energy, `E_check = 2U / (V * (delta/L)^2)`:
 
-- `E_check = 2.745338e9 Pa` vs MD `E = 2.671948e9 Pa` — relative
-  difference 2.75% (example self-check gate: 5%).
+- `E_check = 2.693447e9 Pa` vs MD `E = 2.620668e9 Pa` — relative
+  difference 2.78% (example self-check gate: 5%).
 - Mesh choice is documented in the example: at `n = 2` the recovered
   modulus sits about 8% high because the clamped-end boundary layer is
   under-resolved; `n = 6` is used for the verification solve for that
@@ -135,15 +133,15 @@ dims `[2197, 3, 1]` (2197 = 13^3 P2 nodes on the `n = 6` mesh).
 Beam height (aspect) is sized by BFGS (100-iteration cap) minimising
 mass plus a quadratic penalty on stiffness deficit and on leaving the
 aspect bounds `[0.5, 3]`; required stiffness is
-`k_req = E * 1.5 / L = 4.007922e8 N/m`. Stiffness at a trial aspect is
+`k_req = E * 1.5 / L = 3.931002e8 N/m`. Stiffness at a trial aspect is
 the coarse `n = 2` probe solve, `k = 2U/delta^2`. The raw objective
 gradient (~1e22) is unusable from an identity initial inverse Hessian,
 so the objective is divided by the positive constant
 `10 * (1e6 * k_req^2) = 1e7 * k_req^2`, which leaves the minimiser
 unchanged and makes the gradient O(1) (documented in the example).
 
-Measured optimum: aspect 1.388712, mass 25549.21 kg, stiffness
-4.008091e8 N/m against required 4.007922e8 N/m (aspect self-check gate
+Measured optimum: aspect 1.387502, mass 25526.94 kg, stiffness
+3.931157e8 N/m against required 3.931002e8 N/m (aspect self-check gate
 `[1.3, 1.7]`).
 
 ## Step 7 — Summary and driver verification
@@ -172,7 +170,7 @@ evidence only, never a substitute for the real cargo run.
   measurements of argon or any alloy, and the recorded uncertainties
   cover only slope-regression propagation, not potential-form error.
 - **FEM check is implementation consistency, not validation.**
-  Recovering the input modulus within 2.75% on an imposed-extension
+  Recovering the input modulus within 2.78% on an imposed-extension
   solve shows the MD-to-continuum transfer is wired correctly; it
   says nothing about agreement with experiment.
 - **Optimisation probe is coarse.** Trial stiffnesses come from an

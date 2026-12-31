@@ -124,10 +124,8 @@ pub fn face_fluxes(heads: &[f64], face_conductivity: &[f64], dx: f64) -> Vec<f64
 /// wave_speed is c, dt the time step and steps the number of steps to
 /// advance. Returns the displacement after steps steps.
 ///
-/// The Courant number r = c dt / dx should satisfy r <= 1 for stability.
-/// Larger values are not rejected up front: the scheme is run and an
-/// Err(NonFinite) is returned as soon as a non-finite value appears, so an
-/// unstable run is detectable rather than silently wrong.
+/// The Courant number r = c dt / dx must satisfy r <= 1: beyond that the
+/// scheme amplifies the shortest waves, and the step is rejected.
 pub fn wave1d_displacement(
     nx: usize,
     dx: f64,
@@ -152,6 +150,11 @@ pub fn wave1d_displacement(
         return Err(invalid("source must be finite"));
     }
     let r = wave_speed * dt / dx;
+    if r > 1.0 + 1e-12 {
+        return Err(EarthError::InvalidInput(format!(
+            "the Courant number c dt / dx = {r} must not exceed 1"
+        )));
+    }
     let r2 = r * r;
     let laplacian = |u: &[f64]| -> Vec<f64> {
         let mut out = vec![0.0; nx];
@@ -181,7 +184,7 @@ pub fn wave1d_displacement(
         }
         if next.iter().any(|v| !v.is_finite()) {
             return Err(EarthError::NonFinite(
-                "wave solution became non-finite (unstable Courant number?)".to_string(),
+                "wave solution became non-finite ".to_string(),
             ));
         }
         prev = cur;
@@ -308,23 +311,19 @@ mod tests {
     }
 
     #[test]
-    fn wave_blows_up_at_cfl_one_and_a_half() {
-        let nx = 201;
-        let dx = 1.0;
-        let c = 1000.0;
-        let dt = 1.5 * dx / c;
-        let src = gaussian_pulse(nx, 100, 3.0);
-        let result = wave1d_displacement(nx, dx, dt, 400, c, &src);
-        match result {
-            Err(EarthError::NonFinite(_)) => {}
-            Ok(u) => {
-                let amp = u.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-                assert!(
-                    !amp.is_finite() || amp > 100.0,
-                    "expected blow-up at CFL 1.5, got {amp}"
-                );
-            }
-            Err(e) => panic!("unexpected error kind: {e}"),
+    fn courant_numbers_above_one_are_rejected() {
+        let src = gaussian_pulse(201, 100, 3.0);
+        // Slightly unstable steps grow too slowly to become non-finite.
+        for r in [1.5, 1.05, 1.001] {
+            assert!(
+                matches!(
+                    wave1d_displacement(201, 1.0, r / 1000.0, 80, 1000.0, &src),
+                    Err(EarthError::InvalidInput(_))
+                ),
+                "r = {r}"
+            );
         }
+        let limit = wave1d_displacement(201, 1.0, 1.0 / 1000.0, 400, 1000.0, &src).unwrap();
+        assert!(limit.iter().all(|u| u.abs() <= 1.0 + 1e-9));
     }
 }

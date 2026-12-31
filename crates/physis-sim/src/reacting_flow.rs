@@ -23,9 +23,9 @@
 //! `h * k_max <= 0.05` for the fastest cell. Fuel is clamped to `[0, 1]`
 //! after every RK4 substep (and stage fuel values are clamped when the
 //! rate is evaluated): this guards against small RK4 overshoots driving
-//! `Y` negative near burnout, where `k(T)` is largest. The clamp is inactive
-//! whenever the RK4 substeps resolve the decay, and only truncates
-//! overshoot deeper than the physical bound.
+//! `Y` negative near burnout, where `k(T)` is largest. `k_max` is the rate at
+//! the temperature a cell reaches when all its fuel burns, so the substeps
+//! resolve an ignition inside the step and the clamp stays inactive.
 //!
 //! The Arrhenius factor is evaluated with [`physis_reaction::Arrhenius`],
 //! whose gas constant is the CODATA value in `physis-reaction` `rate.rs`;
@@ -324,16 +324,14 @@ impl ReactingFlow1d {
         )
     }
 
-    /// RK4 substep count for one reaction step of length `dt`, from the
-    /// fastest current cell. The pre-step maximum bounds the Strang
-    /// half-transport that precedes reaction (explicit diffusion with a
-    /// stable coefficient is a convex combination and cannot raise the
-    /// temperature maximum, and `k` is monotone in `T`), so the count is
-    /// determined before any state changes.
+    /// RK4 substep count for one reaction step of length `dt` from the current
+    /// state. The reaction keeps `T + Q Y` of each cell, so no cell gets hotter
+    /// than that during the step, and `k` is monotone in `T`.
     fn reaction_substeps(&self) -> Result<usize, ReactingError> {
         let mut k_max = 0.0_f64;
-        for &t in &self.temperature {
-            k_max = k_max.max(self.rate_constant(t));
+        let heat = self.params.heat_release.max(0.0);
+        for (&t, &y) in self.temperature.iter().zip(&self.fuel) {
+            k_max = k_max.max(self.rate_constant(t + heat * y));
         }
         if k_max == 0.0 {
             return Ok(1);
@@ -413,11 +411,15 @@ impl ReactingFlow1d {
     }
 
     /// Advances one configured `dt` with Strang splitting: half transport,
-    /// reaction, half transport.
+    /// reaction, half transport. An error leaves the state unchanged.
     pub fn step(&mut self) -> Result<(), ReactingError> {
-        let substeps = self.reaction_substeps()?;
         let half_step = 0.5 * self.params.dt;
         self.transport(half_step);
+        let substeps = self.reaction_substeps().inspect_err(|_| {
+            // The scratch fields still hold the state before the transport.
+            std::mem::swap(&mut self.temperature, &mut self.scratch_temperature);
+            std::mem::swap(&mut self.fuel, &mut self.scratch_fuel);
+        })?;
         self.react(substeps);
         self.transport(half_step);
         self.time += self.params.dt;
@@ -568,6 +570,46 @@ mod tests {
                     .all(|&t| t.is_finite() && (300.0..=1500.0 + 1e-6).contains(&t))
             );
         }
+    }
+
+    /// An ignition inside one step must not create heat: the gas cannot end
+    /// hotter than its start plus the heat of all its fuel.
+    #[test]
+    fn ignition_inside_a_step_conserves_the_heat_proxy() {
+        let ignite = |dt: f64| {
+            let params = ReactingFlowParams {
+                n_cells: 4,
+                dt,
+                thermal_diffusivity: 0.0,
+                species_diffusivity: 0.0,
+                pre_exponential: 1.0e10,
+                activation_energy: 150_000.0,
+                ..base_params()
+            };
+            let mut flow = ReactingFlow1d::new(params, vec![1000.0; 4], vec![1.0; 4]).unwrap();
+            let result = flow.run((2.0e-2 / dt).round() as usize);
+            (result, flow)
+        };
+        for dt in [1.0e-3, 1.0e-4, 1.0e-5] {
+            let (result, flow) = ignite(dt);
+            result.unwrap();
+            assert!(
+                (flow.temperature()[0] - 2200.0).abs() < 1e-3,
+                "dt {dt}: {:?}",
+                flow
+            );
+            let proxy = flow.temperature()[0] + 1200.0 * flow.fuel()[0];
+            assert!((proxy - 2200.0).abs() < 1e-6, "dt {dt}: {proxy}");
+        }
+        // A step too long to resolve is refused before it changes anything.
+        let params = ReactingFlowParams {
+            pre_exponential: 1.0e14,
+            ..*ignite(1.0e-3).1.params()
+        };
+        let fuel = vec![1.0, 0.5, 1.0, 0.5];
+        let mut flow = ReactingFlow1d::new(params, vec![1000.0; 4], fuel.clone()).unwrap();
+        assert!(flow.step().is_err());
+        assert_eq!((flow.fuel(), flow.time()), (&fuel[..], 0.0));
     }
 
     #[test]

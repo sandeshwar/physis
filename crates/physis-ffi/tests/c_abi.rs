@@ -559,11 +559,11 @@ fn compiled_equation_fields_are_available_to_hosts() {
     let path = repo_root().join("examples/equations/oscillator.phys");
     let json = run_report(&path).unwrap();
     for expected in [
-        "\"solver\": \"compiled finite volume (SSP-RK2)\"",
+        "\"solver\": \"compiled finite volume (SSP-RK3)\"",
         "\"steps\": 1571",
         "\"displacement\": {",
         "\"speed\": {",
-        "\"mean_si\": -1.000000",
+        "\"mean_si\": -0.9999999999",
     ] {
         assert!(json.contains(expected), "{json}");
     }

@@ -7,20 +7,19 @@
 //!
 //! ## Constitutive coupling
 //!
-//! The multiplicative plastic split `F = F_e F_p` is [`J2Plasticity`]'s, but
-//! the yield surface is softened by the accumulated damage (a Lemaitre-style
-//! `(1 − d)` coupling). The effective stress `τ₀ = τ(F_e)` yields at
-//! `(1 − d)(σ_y + H α)` and scalar damage degrades that stress
-//! isotropically,
+//! The multiplicative plastic split `F = F_e F_p` and the return map are
+//! [`J2Plasticity`]'s, applied to the effective stress `τ₀ = τ(F_e)` that the
+//! undamaged part of the section carries (Lemaitre's strain equivalence).
+//! Scalar damage then degrades that stress isotropically,
 //!
 //! ```text
 //! τ(F, F_p, d) = (1 − d) τ₀(F_e),
 //! ψ(F, F_p, d) = (1 − d) ψ₀(F_e),
 //! ```
 //!
-//! so the consistency condition in effective stress is
-//! `q(τ₀) ≤ (1 − d)(σ_y + H α)`. Damage therefore feeds back into the return
-//! map: a damaged material yields earlier and carries less plastic stress. At
+//! so the effective stress obeys `q(τ₀) ≤ σ_y + H α` and the stress the
+//! material carries obeys `q(τ) ≤ (1 − d)(σ_y + H α)`: a damaged material
+//! yields at a lower load but at the same strain. The factor enters once. At
 //! `d = 0` the model reduces exactly to [`J2Plasticity`], and at `α = 0` it
 //! reduces exactly to the scalar damage law.
 //!
@@ -41,13 +40,12 @@
 //! the elastic energy released by damage,
 //!
 //! ```text
-//! ΔD_p = (1 − d)² (σ_y + H α) Δα,
+//! ΔD_p = (1 − d) (σ_y + H α) Δα,
 //! ΔD_d = ψ₀(F_e) Δd.
 //! ```
 //!
-//! The extra `(1 − d)` in `ΔD_p` is the degradation of the effective plastic
-//! work `τ₀ : L_p` carried by the softened yield surface. At `d = 0` the
-//! plastic ledger is [`J2Plasticity`]'s and at `α = 0` the damage ledger is
+//! The `(1 − d)` in `ΔD_p` is the degradation of the effective plastic work
+//! `τ₀ : L_p`. At `d = 0` the plastic ledger is [`J2Plasticity`]'s and at `α = 0` the damage ledger is
 //! [`crate::damage::FractureParams`]'s.
 //!
 //! [`PlasticDamageReport::dissipated`] is `D_p + D_d`, the sum the CLI reports.
@@ -107,18 +105,15 @@ impl PlasticDamage {
         Some((1.0 - damage).max(0.0) * undamaged)
     }
 
-    /// Current softened yield stress `(1 − d)(σ_y + H α)` (Pa).
-    ///
-    /// This is the radius of the yield surface in effective-stress space, so
-    /// it drops linearly with damage; [`Self::stress`] additionally degrades
-    /// the returned stress by the same `(1 − d)`.
+    /// Current softened yield stress `(1 − d)(σ_y + H α)` (Pa): the largest
+    /// equivalent of the degraded stress [`Self::stress`] returns.
     pub fn current_yield_stress(&self, state: &PlasticState, damage: &PlasticDamageState) -> f64 {
         (1.0 - damage.damage).max(0.0) * self.plastic.current_yield_stress(state)
     }
 
-    /// Advances one material point: plastic return map against the softened
-    /// yield surface, then damage driven by the resulting elastic stretch,
-    /// then the degraded stress.
+    /// Advances one material point: plastic return map on the effective
+    /// stress, then damage driven by the resulting elastic stretch, then the
+    /// degraded stress.
     ///
     /// Both histories are committed to `state` and `damage`. Returns `None` if
     /// the deformation or elastic distortion is not invertible.
@@ -128,10 +123,7 @@ impl PlasticDamage {
         damage: &mut PlasticDamageState,
         deformation: &Mat3,
     ) -> Option<PlasticDamageUpdate> {
-        let yield_scale = (1.0 - damage.damage).max(0.0);
-        let plastic = self
-            .plastic
-            .return_map_scaled(state, deformation, yield_scale)?;
+        let plastic = self.plastic.return_map(state, deformation)?;
         let strain =
             equivalent_tensile_strain(self.plastic.elastic(), &plastic.elastic_deformation);
         let peak = damage.peak_strain.max(strain);

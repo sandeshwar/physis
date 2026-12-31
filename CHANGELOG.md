@@ -26,6 +26,43 @@ listed below.
 - Explicit co-reactants limit reaction extent during warm-up and measurement.
   Implicit reservoirs contribute to the element supply. Sparse stochastic
   channels retain fractional transfers as the active region grows.
+- 3D reactions exchange substrate between cells and walls at rates that depend on
+  the species, share it independently of channel order, and start from the settled
+  steady state. The published tissue figures changed (see `docs/claims-audit.md`).
+- Coupled fields that feed back on each other use SSP-RK3. Thermal stress in
+  `.phys` may be declared for plane stress or plane strain.
+- 2D heat carried by a moving fluid takes Heun steps on CPU and GPU, since the
+  former Euler half steps amplified the second-order upwind flux.
+- `physis resume` continues by simulated time. `--upscale` accounts for heat
+  capacity and box size. Soft bodies reject properties they would ignore, and
+  buoyancy follows the declared gravity.
+- Library solvers: PIC/FLIP takes its velocity change against the scattered
+  particles and closes the walls; lattice Boltzmann adds the full body force at any
+  `tau`; the k-omega SST blending and diffusion and the Spalart-Allmaras `fv2`
+  follow the published models; `reacting_flow` resolves an ignition inside a step;
+  `two_stream` solves the two-stream equations.
+- A run warns when its fracture energy is outside the calibrated range (see
+  [ADR 0013](docs/adr/0013-material-point-method.md#fracture-energy-of-a-crack)).
+- Soft bodies keep exact velocity gradients up to the faces of the domain and may
+  have walls (`boundary: free_slip` or `no_slip`); one that leaves the domain is
+  an error. Plastic-damage bodies apply `(1 − d)` once, not twice. Soft-body and
+  population modules reject declarations they would not run.
+- A local check in an energy law is evaluated against the result. One that is
+  false, or that cannot be evaluated, ends the run with an error.
+- A field that an algebraic law defines appears in reports, `--field` and exports.
+  Reports name the solver that ran. Algebraic, Helmholtz, BDF2, Newton-Krylov and
+  eigenvalue solves use tolerances relative to the state, so small values are
+  solved as well as large ones.
+- GPU sums are normalised after every addition, which stops a slow energy drift in
+  long runs. The tiled energy drift accounts for heat carried through the boundary,
+  and the GPU slip speed is measured relative to the moving body.
+- More library fixes: grid exchange conserves heat over substeps; the 2D cell
+  problem is solved exactly at any contrast; the reaction bridges bound their step
+  and do not save up reactions; insulated walls in electrostatics are second-order
+  accurate; radiation exchange takes unequal areas and view factors; the ocean
+  model has mortality below 0 °C; `wave1d_displacement` rejects unstable steps; and
+  molecular dynamics rejects a cutoff beyond half the box, which changed the
+  published figures of the materials-by-design example.
 - Additional checks cover field initialization, density bindings, derivative
   coordinates, unsupported mechanical conditions and surrogate input ranges.
   The FFI enables the same surrogate feature as the CLI by default.
@@ -36,7 +73,7 @@ describe the earlier branch and its measurements.
 
 - Accuracy and realism review (2026-12-29; [review](docs/reviews/accuracy-realism-2026-12-29.md)): flow pressure force/moment is delivered to immersed bodies in 2D and 3D on CPU and GPU (including the 3D device projection and its momentum/angular audits); CFL clamps include acceleration and temperature and report post-step Courant; pressure solves gate on absolute divergence (`1e-4 s^-1` default); `FlowConfig3D` defaults to TVD-limited upwind; 2D/3D momentum ledgers include boundary pressure/net momentum and the 3D outlet is a homogeneous Dirichlet pressure outlet; SST omega production uses the limited `P_k`. Checker: strict `conserves` rejects unaccounted sources and contradictory signs, reaction conservation is restricted to `atoms`/`mass`/`charge` with known formulas, integer charge expressions, real ATP/ADP/Pi formulas and material/species property validation (`atoms` rejects; optional wall `permeability` remains the documented fixed-concentration limit). MPM: total-work fracture calibration, multiaxial energy-equivalent tensile damage with a tension gate, gross grip work with separate kinetic/override components (override is a work surplus, not dissipation), reference-frame objective SLS with Maxwell free energy/dissipation, labelled shadow velocity and two-sided closures. Materials/validation: water/air density fits with physical admissibility and SI canonicalization; validation statistics renamed `tolerance_coverage`/`chi2_per_observation`/`reduced_chi2(p)`. Contact: opt-in manifolds, rolling/torsional friction, material pairs, impulse restitution and solver convergence diagnostics. Visual: 256-entry inferno LUT, annotated aspect-fit PNG figures, field-viewer axes/colorbar/range/sidecar, data-derived gallery scales/times/video settings, and an offline WebGL2 cinematic viewer for rigid, splash, reacting-gas and weather scenes. Evidence: all 91 entries at the `2026-12-29-review` revision (27 independently reviewed, 64 provisional), DOM01–DOM08 guards, tighter astro/reacting bounds, refreshed claims audit/test count (2630 listed) and dashboard. P11 (compiler DG initial data) and P16 (two top-level MPM examples still use 9.81) remain open, as do the bounded realism limits listed in the review.
 
-- Flagship materials-by-design loop (PM-31, E2 bounded pipeline demonstration; [docs/materials-design.md](docs/materials-design.md)): static T=0 MD virial elastic estimate for an argon-like LJ FCC model solid (`physis-sim` `md.rs`: reduced C11=109.4, C12=63.0, E=63.4, nu=0.365, K=78.5) recorded as `lj_fcc_argon_model` rev 1 (E=2.671948e9 Pa, nu=0.365382, K=3.308054e9 Pa) in a 21-material registry with validated beam-mesh assignment; P2 FEM imposed-extension check recovers the MD modulus within 2.75% (n=6; ~8% at n=2 documented as boundary layer); BFGS aspect optimisation meets required stiffness (aspect 1.388712, 4.008091e8 vs 4.007922e8 N/m); Python driver `examples/materials_design_loop.py` verifies outputs end to end. Pipeline consistency only — not experimental validation of any real material. Evidence registry grown to 91 entries / 84 areas.
+- Flagship materials-by-design loop (PM-31, E2 bounded pipeline demonstration; [docs/materials-design.md](docs/materials-design.md)): static T=0 MD virial elastic estimate for an argon-like LJ FCC model solid (`physis-sim` `md.rs`: reduced C11=108.1, C12=62.6, E=62.2, nu=0.367, K=77.7) recorded as `lj_fcc_argon_model` rev 1 (E=2.620668e9 Pa, nu=0.366718, K=3.277106e9 Pa) in a 21-material registry with validated beam-mesh assignment; P2 FEM imposed-extension check recovers the MD modulus within 2.78% (n=6; ~8% at n=2 documented as boundary layer); BFGS aspect optimisation meets required stiffness (aspect 1.387502, 3.931157e8 vs 3.931002e8 N/m); Python driver `examples/materials_design_loop.py` verifies outputs end to end. Pipeline consistency only — not experimental validation of any real material. Evidence registry grown to 91 entries / 84 areas.
 
 - Tiers 1-6 integration round: regression dashboard (`scripts/bench-dashboard.py` + generated `docs/dashboard.md`, 18 metrics, reproducible; NAFEMS-style beam/buckling/truss/thermal/pendulum tests within 2-3%); RANS Spalart-Allmaras + k-omega SST closures in discir (library source terms, honest eddy-viscosity coupling boundary, E1); implicit matrix-free Newton-Krylov BDF1/BDF2 GMRES (reaction-diffusion vs dense BDF2 9.6e-14, stiff manufactured 6.3e-5); reacting flow Strang species+heat in sim (flame-speed ratio 0.83 vs thermal-theory estimate, heat proxy conserved 1.5e-11); DG-in-compiler routing (DgAdvection1d fiber/DgAdvection2d bitwise, no-1D-domain fiber caveat, override rejection); Delaunay3D Bowyer-Watson + prism boundary layers (documented vertex-normal deviation) and 7-round Rivara adaptation loop; STEP planar-face meshing (cube volume 1.0 to 1e-9, skips counted); NetCDF Classic pure-Rust CDF-1 writer/reader; linked HDF5 writing behind the `hdf5` io feature (h5dump-verified); process pipe + MPI (feature `mpi`, real mpirun -n 3 bitwise) distributed transports (localhost weak eff 0.26-0.62 honest); published-correlation datasets (Whitaker, flat-plate, sphere drag, NACA0012) with compare() discrimination and no E4 claimed; CLI `sweep`/`optimize` (BFGS, bounds penalty, 30-iteration cap); studio `.npy` field viewer endpoints (heatmap/streamlines/Python raymarch under 64^3 guard, server-required offline); evidence registry grown to 90 entries / 83 areas with no E4 upgrade (docs: numerics/mesh/distributed/visualization/validation/domains/studio/dashboard, capability matrix, roadmap).
 

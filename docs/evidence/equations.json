@@ -495,7 +495,7 @@
       "area": "Implicit Newton-Krylov time integration",
       "evidence_level": "E2",
       "review_status": "provisional",
-      "level_scope": "E2 (bounded): Jacobian-free Newton-Krylov BDF1/BDF2 (matrix-free FD Jacobian-vector products, restarted GMRES, Eisenstat-Walker forcing, backtracking line search) matches a direct dense solve on a linear BDF2 step to 1.865e-14 (3 Newton, 4 Krylov, 14 rhs evals); 50-step reaction-diffusion matches the dense-Jacobian integrators BDF2 reference to 9.592e-14 (max 7 Newton/step, 583 total Krylov, 1239 rhs evals); stiff manufactured cos error 6.292e-5 at dt=0.1 (asserted <1e-3); blow-up ODE fails NonConverged naming Newton/Krylov/rhs counts (implicit).",
+      "level_scope": "E2 (bounded): Jacobian-free Newton-Krylov BDF1/BDF2 (matrix-free FD Jacobian-vector products, restarted GMRES, Eisenstat-Walker forcing, backtracking line search) matches a direct dense solve on a linear BDF2 step to 6.128e-14 (3 Newton, 4 Krylov, 14 rhs evals); 50-step reaction-diffusion matches the dense-Jacobian integrators BDF2 reference to 1.064e-11 (max 5 Newton/step, 482 total Krylov, 985 rhs evals); stiff manufactured cos error 6.292e-5 at dt=0.1 (asserted <1e-3); blow-up ODE fails NonConverged naming Newton/Krylov/rhs counts (implicit).",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-discir/src/implicit.rs"

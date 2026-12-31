@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use physis_space::{Cell, Key, Space};
 
 use crate::bridge::Wall;
+use crate::kinetics::Kinetics;
 use crate::network::{NetworkError, ReactionNetwork};
 use crate::rng::Rng;
 use crate::sampling::exponential;
 
+use super::edges::{Edge, exchange};
 use super::fenwick::Fenwick;
 
 /// The four von Neumann neighbour directions, in the order the hop channels are
@@ -658,7 +660,6 @@ pub struct SpatialSsa {
     neighbours: Vec<[Option<usize>; 4]>,
     stochastic: Vec<bool>,
     hop_rates: Vec<f64>,
-    diffusivities: Vec<f64>,
     propensities: Vec<f64>,
     tree: Fenwick,
     threshold: Option<u64>,
@@ -707,7 +708,6 @@ impl SpatialSsa {
             return Err(SpatialError::EmptyNetwork);
         }
         let hop_rates = grid.hop_rates(species)?;
-        let diffusivities = grid.diffusivities(species)?;
         let space = Space::new(1)?;
         Ok(Self {
             net,
@@ -718,7 +718,6 @@ impl SpatialSsa {
             neighbours: Vec::new(),
             stochastic: Vec::new(),
             hop_rates,
-            diffusivities,
             propensities: Vec::new(),
             tree: Fenwick::new(0),
             threshold,
@@ -1488,35 +1487,18 @@ impl SpatialSsa {
         let reactions = self.net.reactions().len();
         let volume = self.grid.cell_volume();
 
+        let mut kinetics = Kinetics::new(&self.net);
         for slot in 0..self.slots.len() {
             if self.slots[slot].total == 0 || self.stochastic[slot] || self.slots[slot].pinned {
                 continue;
             }
-            let concentrations: Vec<f64> = self.slots[slot]
-                .counts
-                .iter()
-                .map(|count| *count as f64 / volume)
-                .collect();
-            let rates = self.net.reaction_rates(&concentrations);
-            for (index, rate) in rates.iter().enumerate() {
-                let residual = &mut self.reaction_residual[slot * reactions + index];
-                *residual += volume * rate * dt;
-                let reaction = &self.net.reactions()[index];
-                let fired =
-                    (residual.floor() as u64).min(reaction.firing_limit(&self.slots[slot].counts));
-                // Keep rounding remainder only, never inaccessible events.
-                *residual = residual.fract();
-                if fired == 0 {
-                    continue;
-                }
-                for &(kind, delta) in reaction.net() {
-                    if delta >= 0 {
-                        self.slots[slot].counts[kind] += delta as u64 * fired;
-                    } else {
-                        self.slots[slot].counts[kind] -= delta.unsigned_abs() * fired;
-                    }
-                }
-                firings[index] += fired;
+            if kinetics.fire(
+                &mut self.slots[slot].counts,
+                volume,
+                dt,
+                &mut self.reaction_residual[slot * reactions..(slot + 1) * reactions],
+                firings,
+            )? {
                 touched.push(slot);
             }
             self.slots[slot].total = self.slots[slot].counts.iter().sum();
@@ -1572,62 +1554,40 @@ impl SpatialSsa {
         // Only the `+x` and `+y` directions are visited so that every interior
         // edge is integrated once: walking the negative directions as well
         // would apply the same diffusive transfer twice.
-        let spacing = self.grid.spacing();
-        let area = self.grid.section();
-        for slot in 0..self.slots.len() {
-            for axis in [0, 2] {
-                let Some(target) = self.neighbours[slot][axis] else {
+        let mut edges = Vec::with_capacity(2 * self.slots.len());
+        for (left, neighbours) in self.neighbours.iter().enumerate() {
+            for (axis, dir) in [0, 2].into_iter().enumerate() {
+                let Some(right) = neighbours[dir] else {
                     continue;
                 };
-                let left_pinned = self.slots[slot].pinned;
-                let right_pinned = self.slots[target].pinned;
-                if (left_pinned && right_pinned)
-                    || (self.stochastic[slot] && self.stochastic[target])
+                if (self.slots[left].pinned && self.slots[right].pinned)
+                    || (self.stochastic[left] && self.stochastic[right])
                 {
                     continue;
                 }
-                for kind in 0..species {
-                    let source = self.slots[slot].counts[kind];
-                    let sink = self.slots[target].counts[kind];
-                    if source == 0 && sink == 0 {
-                        continue;
-                    }
-                    let left = source as f64 / volume;
-                    let right = sink as f64 / volume;
-                    let flux = self.diffusivities[kind] * (left - right) / spacing;
-                    let residual = &mut self.edge_residual[(slot * 4 + axis) * species + kind];
-                    *residual += flux * area * dt;
-                    let mut moved = residual.trunc();
-                    if moved > 0.0 {
-                        moved = moved.min(source as f64);
-                    } else if moved < 0.0 {
-                        moved = -(-moved).min(sink as f64);
-                    }
-                    *residual -= moved;
-                    let moved = moved as i64;
-                    if moved == 0 {
-                        continue;
-                    }
-                    let amount = moved.unsigned_abs();
-                    if moved > 0 {
-                        if !left_pinned {
-                            self.slots[slot].counts[kind] -= amount;
-                        }
-                        if !right_pinned {
-                            self.slots[target].counts[kind] += amount;
-                        }
-                    } else {
-                        if !right_pinned {
-                            self.slots[target].counts[kind] -= amount;
-                        }
-                        if !left_pinned {
-                            self.slots[slot].counts[kind] += amount;
-                        }
-                    }
-                    touched.push(slot);
-                    touched.push(target);
-                }
+                let residual = (left * 4 + dir) * species;
+                edges.push(Edge {
+                    axis,
+                    left,
+                    right,
+                    residual,
+                });
             }
+        }
+        let alpha: Vec<f64> = self
+            .hop_rates
+            .iter()
+            .map(|rate| rate * dt / volume)
+            .collect();
+        let pinned: Vec<bool> = self.slots.iter().map(|state| state.pinned).collect();
+        let mut counts: Vec<u64> = Vec::with_capacity(self.slots.len() * species);
+        for state in &self.slots {
+            counts.extend_from_slice(&state.counts);
+        }
+        let residuals = &mut self.edge_residual;
+        exchange(&edges, &alpha, &pinned, &mut counts, residuals, touched);
+        for (state, counts) in self.slots.iter_mut().zip(counts.chunks_exact(species)) {
+            state.counts.copy_from_slice(counts);
         }
         for state in &mut self.slots {
             state.total = state.counts.iter().sum();

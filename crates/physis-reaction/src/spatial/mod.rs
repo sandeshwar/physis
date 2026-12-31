@@ -92,6 +92,7 @@
 //! assert!(report.steps.iter().all(|step| step.active_cells > 0));
 //! ```
 
+pub(crate) mod edges;
 pub(crate) mod fenwick;
 mod solver;
 

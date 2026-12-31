@@ -14,7 +14,7 @@
 //! cell-centred grid with harmonic face conductivities, Dirichlet faces on
 //! the left and right, and insulated (mirror) top and bottom edges. The
 //! harmonic face means are what make the discrete problem reproduce the
-//! laminate identities above to solver tolerance.
+//! laminate identities above to rounding.
 
 use std::fmt;
 
@@ -34,18 +34,6 @@ impl fmt::Display for ScaleError {
 }
 
 impl std::error::Error for ScaleError {}
-
-/// Convergence tolerance for the cell-problem sweeps: the largest change of
-/// any cell temperature over one sweep, relative to the temperature scale.
-const SOLVER_TOLERANCE: f64 = 1e-10;
-
-/// Sweep budget for [`effective_conductivity_2d`] before it reports failure.
-const MAX_SWEEPS: usize = 200_000;
-
-/// Successive over-relaxation factor. The discrete operator is symmetric
-/// positive definite, so any factor in (0, 2) converges; 1.5 is a
-/// conservative accelerator over plain Gauss-Seidel.
-const SOR_OMEGA: f64 = 1.5;
 
 /// Effective conductivities of a laminate: `(parallel_k, series_k)`.
 ///
@@ -100,10 +88,10 @@ fn harmonic_mean(a: f64, b: f64) -> f64 {
 /// `grid[y][x]` is the conductivity of that cell (unit cell size). The left
 /// and right faces are held at `left_temp` and `right_temp`; the top and
 /// bottom faces are insulated (a mirror ghost cell, i.e. no flux). The
-/// discrete Laplace equation with harmonic face conductivities is solved by
-/// successive over-relaxation sweeps until the largest per-sweep change is
-/// at most 1e-10 of the temperature scale, and the effective conductivity
-/// is recovered from the mean boundary flux:
+/// problem is a resistor network, with harmonic face conductances. It is
+/// reduced exactly to the one conductance between the two held faces, which
+/// is the total flux per unit temperature difference, so the temperatures
+/// themselves do not matter:
 ///
 /// ```text
 /// k_eff = (mean face flux) * (domain width) / (left_temp - right_temp)
@@ -111,14 +99,16 @@ fn harmonic_mean(a: f64, b: f64) -> f64 {
 ///
 /// For layers perpendicular to the flux this reproduces the series
 /// harmonic mean, for layers parallel to it the arithmetic mean, and for a
-/// uniform grid the uniform conductivity, each to solver tolerance.
+/// uniform grid the uniform conductivity, each to rounding whatever the
+/// contrast between the cells. The time grows as the number of cells times
+/// the square of the smaller side.
 ///
 /// # Errors
 ///
 /// Returns [`ScaleError::InvalidInput`] when the grid is empty or ragged,
 /// when any conductivity is non-finite or not positive, when a temperature
 /// is non-finite or the two temperatures are equal (zero macroscopic
-/// gradient), or when the sweeps do not converge within the sweep budget.
+/// gradient).
 pub fn effective_conductivity_2d(
     grid: &[Vec<f64>],
     left_temp: f64,
@@ -166,100 +156,82 @@ pub fn effective_conductivity_2d(
     // mean of the neighbouring cells; the Dirichlet faces sit half a cell
     // from the first and last cell centres, hence the factor two there.
     // Insulated top and bottom edges carry no conductance.
-    let mut gw = vec![vec![0.0; nx]; ny];
-    let mut ge = vec![vec![0.0; nx]; ny];
-    let mut gn = vec![vec![0.0; nx]; ny];
-    let mut gs = vec![vec![0.0; nx]; ny];
-    for y in 0..ny {
-        for x in 0..nx {
-            let k = grid[y][x];
-            gw[y][x] = if x == 0 {
-                2.0 * k
-            } else {
-                harmonic_mean(k, grid[y][x - 1])
-            };
-            ge[y][x] = if x + 1 == nx {
-                2.0 * k
-            } else {
-                harmonic_mean(k, grid[y][x + 1])
-            };
-            gn[y][x] = if y == 0 {
-                0.0
-            } else {
-                harmonic_mean(k, grid[y - 1][x])
-            };
-            gs[y][x] = if y + 1 == ny {
-                0.0
-            } else {
-                harmonic_mean(k, grid[y + 1][x])
-            };
+    //
+    // Eliminate the cells one by one (the star-mesh transform): a cell with
+    // conductances g_i to its neighbours and total d is replaced by direct
+    // conductances g_i g_j / d between them. Every operation adds or
+    // multiplies positive numbers, so nothing cancels at any contrast.
+    // Numbered along the shorter side, a cell only reaches `band` cells on.
+    let along_y = ny <= nx;
+    let band = nx.min(ny);
+    let cells = nx * ny;
+    let conductivity = |cell: usize| {
+        if along_y {
+            grid[cell % band][cell / band]
+        } else {
+            grid[cell / band][cell % band]
         }
+    };
+    // Conductance from a cell to the next one along the band and across it.
+    let next_in_band = |cell: usize| {
+        if (cell + 1).is_multiple_of(band) {
+            0.0
+        } else {
+            harmonic_mean(conductivity(cell), conductivity(cell + 1))
+        }
+    };
+    let next_across = |cell: usize| {
+        if cell + band >= cells {
+            0.0
+        } else {
+            harmonic_mean(conductivity(cell), conductivity(cell + band))
+        }
+    };
+    let to_faces = |cell: usize| {
+        let x = if along_y { cell / band } else { cell % band };
+        let held = |at: bool| if at { 2.0 * conductivity(cell) } else { 0.0 };
+        [held(x == 0), held(x + 1 == nx)]
+    };
+    // Row `cell % (band + 1)` holds the conductances of `cell` to the cells
+    // 1, 2, ... `band` after it.
+    let rows = band + 1;
+    let mut links = vec![vec![0.0; rows]; rows];
+    let mut faces = vec![[0.0; 2]; rows];
+    let enter = |links: &mut [Vec<f64>], faces: &mut [[f64; 2]], cell: usize| {
+        let row = &mut links[cell % rows];
+        row.fill(0.0);
+        faces[cell % rows] = [0.0; 2];
+        if cell < cells {
+            row[1] = next_in_band(cell);
+            row[band] += next_across(cell);
+            faces[cell % rows] = to_faces(cell);
+        }
+    };
+    for cell in 0..rows {
+        enter(&mut links, &mut faces, cell);
     }
-
-    // Start from the linear profile a uniform grid would carry.
-    let mut temp: Vec<Vec<f64>> = (0..ny)
-        .map(|_| {
-            (0..nx)
-                .map(|x| left_temp + (right_temp - left_temp) * ((x as f64 + 0.5) / nx as f64))
-                .collect()
-        })
-        .collect();
-
-    let scale = 1.0f64.max(left_temp.abs()).max(right_temp.abs());
-    let tolerance = SOLVER_TOLERANCE * scale;
-    let mut converged = false;
-    for _sweep in 0..MAX_SWEEPS {
-        let mut max_change: f64 = 0.0;
-        for y in 0..ny {
-            for x in 0..nx {
-                let west_temp = if x == 0 { left_temp } else { temp[y][x - 1] };
-                let east_temp = if x + 1 == nx {
-                    right_temp
-                } else {
-                    temp[y][x + 1]
-                };
-                let numerator = gw[y][x] * west_temp
-                    + ge[y][x] * east_temp
-                    + if y == 0 {
-                        0.0
-                    } else {
-                        gn[y][x] * temp[y - 1][x]
-                    }
-                    + if y + 1 == ny {
-                        0.0
-                    } else {
-                        gs[y][x] * temp[y + 1][x]
-                    };
-                let denominator = gw[y][x] + ge[y][x] + gn[y][x] + gs[y][x];
-                let gauss_seidel = numerator / denominator;
-                let updated = temp[y][x] + SOR_OMEGA * (gauss_seidel - temp[y][x]);
-                max_change = max_change.max((updated - temp[y][x]).abs());
-                temp[y][x] = updated;
+    let mut through = 0.0;
+    for cell in 0..cells {
+        let row = std::mem::take(&mut links[cell % rows]);
+        let [left, right] = faces[cell % rows];
+        let total = left + right + row.iter().sum::<f64>();
+        through += left / total * right;
+        for (offset, &link) in row.iter().enumerate().skip(1) {
+            if link == 0.0 {
+                continue;
+            }
+            let share = link / total;
+            let other = (cell + offset) % rows;
+            faces[other][0] += share * left;
+            faces[other][1] += share * right;
+            for (further, &next) in row.iter().enumerate().skip(offset + 1) {
+                links[other][further - offset] += share * next;
             }
         }
-        if max_change <= tolerance {
-            converged = true;
-            break;
-        }
+        links[cell % rows] = row;
+        enter(&mut links, &mut faces, cell + rows);
     }
-    if !converged {
-        return Err(ScaleError::InvalidInput(
-            "the cell problem did not converge within the sweep budget".to_string(),
-        ));
-    }
-
-    // Mean flux density through the left face and through the right face
-    // (both in the +x direction); average the two estimates.
-    let left_flux: f64 = (0..ny)
-        .map(|y| gw[y][0] * (left_temp - temp[y][0]))
-        .sum::<f64>()
-        / ny as f64;
-    let right_flux: f64 = (0..ny)
-        .map(|y| ge[y][nx - 1] * (temp[y][nx - 1] - right_temp))
-        .sum::<f64>()
-        / ny as f64;
-    let mean_flux = 0.5 * (left_flux + right_flux);
-    let effective = mean_flux * nx as f64 / (left_temp - right_temp);
+    let effective = through * nx as f64 / ny as f64;
     if !effective.is_finite() || effective <= 0.0 {
         return Err(ScaleError::InvalidInput(format!(
             "the cell problem produced a non-positive effective conductivity {effective}",
@@ -353,6 +325,45 @@ mod tests {
             close(effective, parallel, 1e-6),
             "effective {effective} vs parallel {parallel}"
         );
+    }
+
+    #[test]
+    fn barriers_of_any_contrast_match_the_series_mean() {
+        // Thin barriers across the flux, with well-conducting blocks between
+        // them whose temperature only the barriers set.
+        for (ny, nx) in [(2, 64), (40, 24)] {
+            for low in [1e-2, 1e-8, 1e-14] {
+                let column = |x: usize| match x {
+                    x if x == nx / 8 => low,
+                    x if x == nx / 2 => 10.0 * low,
+                    _ => 1.0,
+                };
+                let grid = vec![(0..nx).map(column).collect::<Vec<_>>(); ny];
+                let layers: Vec<_> = (0..nx).map(|x| (1.0, column(x))).collect();
+                let (_, series) = laminate_conductivity(&layers).unwrap();
+                let effective = effective_conductivity_2d(&grid, 1.0, 0.0).unwrap();
+                assert!(
+                    (effective / series - 1.0).abs() < 1e-12,
+                    "{ny}x{nx}, low {low:e}: {effective:e} vs {series:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_two_by_two_cell_matches_the_network_by_hand() {
+        // Swapping rows, or turning the flux around, changes nothing.
+        let solve = |g: [[f64; 2]; 2]| {
+            effective_conductivity_2d(&g.map(|row| row.to_vec()), 1.0, 0.0).unwrap()
+        };
+        let k = solve([[1.0, 2.0], [3.0, 4.0]]);
+        assert!(close(k, solve([[3.0, 4.0], [1.0, 2.0]]), 1e-14));
+        assert!(close(k, solve([[2.0, 1.0], [4.0, 3.0]]), 1e-14));
+        // Two node equations for a grid that is one cell wide in x:
+        // rows k = 1 and 3, each with 2k to either face, so both nodes sit
+        // at one half and the rows conduct in parallel.
+        let column = effective_conductivity_2d(&[vec![1.0], vec![3.0]], 1.0, 0.0).unwrap();
+        assert!(close(column, 2.0, 1e-14), "{column}");
     }
 
     #[test]

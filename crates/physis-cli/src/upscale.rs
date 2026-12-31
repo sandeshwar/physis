@@ -28,11 +28,12 @@ use physis_scale::field3d::FineField3D;
 use physis_scale::grid::{Edge, IsotropicProblem, Sides};
 use physis_scale::grid3d::{IsotropicProblem3, Sides3, relative_l2_3d};
 use physis_scale::runtime::{
-    RunReport, Runtime, RuntimeConfig, fine_reference, relative_l2 as runtime_relative_l2,
+    RunReport, Runtime, RuntimeConfig, fine_reference_with_capacity,
+    relative_l2_with_capacity as runtime_relative_l2,
 };
 use physis_scale::runtime3d::{
-    RunReport3, Runtime3, RuntimeConfig3, fine_reference3d,
-    relative_l2_3d as runtime_relative_l2_3d,
+    RunReport3, Runtime3, RuntimeConfig3, fine_reference3d_with_capacity,
+    relative_l2_3d_with_capacity as runtime_relative_l2_3d,
 };
 use physis_scale::zoom::{Model, ZoomConfig, relative_l2};
 use physis_scale::zoom3d::ZoomConfig3;
@@ -143,6 +144,7 @@ pub fn execute(config: &ThermalConfig, options: UpscaleOptions) -> Result<Upscal
             "--upscale needs a square conduction grid; got {nx} x {ny}"
         ));
     }
+    check_spacing(&[config.grid.dx(), config.grid.dy()])?;
     if !nx.is_multiple_of(ratio) {
         return Err(format!(
             "--upscale {ratio} needs grid dimensions divisible by {ratio}; got {nx} x {ny}"
@@ -276,6 +278,7 @@ pub fn execute_3d(
             "--upscale needs a cubic conduction grid; got {nx} x {ny} x {nz}"
         ));
     }
+    check_spacing(&[config.grid.dx(), config.grid.dy(), config.grid.dz()])?;
     if !nx.is_multiple_of(ratio) {
         return Err(format!(
             "--upscale {ratio} needs grid dimensions divisible by {ratio}; got {nx} x {ny} x {nz}"
@@ -423,6 +426,47 @@ fn runtime_steps(options: RuntimeOptions) -> Result<usize, String> {
     Ok(steps)
 }
 
+/// The multiscale lattice is a unit box of cubic cells, so a lattice time is
+/// the physical one over the squared box side.
+fn lattice_dt(dt: f64, cells: usize, spacing: f64) -> f64 {
+    let side = cells as f64 * spacing;
+    dt / (side * side)
+}
+
+/// Volumetric heat capacity `rho cp` of every fine cell.
+fn heat_capacity(config: &ThermalConfig) -> Vec<f64> {
+    let (nx, ny) = (config.grid.nx(), config.grid.ny());
+    (0..nx * ny)
+        .map(|p| config.capacity.at((p % nx) as isize, (p / nx) as isize))
+        .collect()
+}
+
+fn heat_capacity_3d(config: &Thermal3DConfig) -> Vec<f64> {
+    let (nx, ny, nz) = (config.grid.nx(), config.grid.ny(), config.grid.nz());
+    (0..nx * ny * nz)
+        .map(|p| {
+            config.capacity.at(
+                (p % nx) as isize,
+                (p / nx % ny) as isize,
+                (p / (nx * ny)) as isize,
+            )
+        })
+        .collect()
+}
+
+/// The lattice has one spacing, so stretched cells would be a different problem.
+fn check_spacing(spacing: &[f64]) -> Result<(), String> {
+    if spacing
+        .iter()
+        .any(|d| (d - spacing[0]).abs() > 1e-9 * spacing[0])
+    {
+        return Err(format!(
+            "--upscale needs equal cell spacing on every axis; got {spacing:?} m"
+        ));
+    }
+    Ok(())
+}
+
 fn initial_temperature(config: &ThermalConfig) -> Vec<f64> {
     let (nx, ny) = (config.grid.nx(), config.grid.ny());
     let mut values = Vec::with_capacity(nx * ny);
@@ -514,42 +558,48 @@ pub fn execute_runtime(
             "--upscale needs a square conduction grid; got {nx} x {ny}"
         ));
     }
+    check_spacing(&[config.grid.dx(), config.grid.dy()])?;
     if !nx.is_multiple_of(ratio) {
         return Err(format!(
             "--upscale {ratio} needs grid dimensions divisible by {ratio}; got {nx} x {ny}"
         ));
     }
     let dt = config.duration / steps as f64;
+    let lattice_dt = lattice_dt(dt, nx, config.grid.dx());
     let coarse_n = nx / ratio;
     let h = 1.0 / coarse_n as f64;
     let create_tol = (threshold * h).max(f64::EPSILON);
     let retire_tol = 0.2 * create_tol;
     let initial = initial_temperature(config);
+    let capacity = heat_capacity(config);
 
-    let mut runtime = Runtime::new(
+    let mut runtime = Runtime::with_capacity(
         fine.clone(),
+        capacity.clone(),
         initial.clone(),
         RuntimeConfig {
             ratio,
-            dt,
+            dt: lattice_dt,
             create_tol,
             retire_tol,
             ..RuntimeConfig::default()
         },
     )
     .map_err(|error| format!("zoom runtime rejected the field: {error}"))?;
-    let mut baseline = Runtime::new(
+    let mut baseline = Runtime::with_capacity(
         fine.clone(),
+        capacity.clone(),
         initial.clone(),
         RuntimeConfig {
-            dt,
+            dt: lattice_dt,
             ..RuntimeConfig::coarse_only(ratio)
         },
     )
     .map_err(|error| format!("coarse runtime rejected the field: {error}"))?;
 
-    let fine_run = fine_reference(&fine, &initial, dt, steps, 1e-12)
-        .map_err(|error| format!("fine runtime reference failed: {error}"))?;
+    let fine_run =
+        fine_reference_with_capacity(&fine, &capacity, &initial, lattice_dt, steps, 1e-12)
+            .map_err(|error| format!("fine runtime reference failed: {error}"))?;
     let report = runtime
         .run(steps)
         .map_err(|error| format!("zoom runtime failed: {error}"))?;
@@ -560,10 +610,17 @@ pub fn execute_runtime(
     let coarse_l2 = runtime_relative_l2(
         &coarse_report.final_state,
         &fine_run.values,
+        &capacity,
         (nx, ny),
         ratio,
     );
-    let zoom_l2 = runtime_relative_l2(&report.final_state, &fine_run.values, (nx, ny), ratio);
+    let zoom_l2 = runtime_relative_l2(
+        &report.final_state,
+        &fine_run.values,
+        &capacity,
+        (nx, ny),
+        ratio,
+    );
 
     Ok(RuntimeOutcome {
         ratio,
@@ -602,42 +659,48 @@ pub fn execute_runtime_3d(
             "--upscale needs a cubic conduction grid; got {nx} x {ny} x {nz}"
         ));
     }
+    check_spacing(&[config.grid.dx(), config.grid.dy(), config.grid.dz()])?;
     if !nx.is_multiple_of(ratio) {
         return Err(format!(
             "--upscale {ratio} needs grid dimensions divisible by {ratio}; got {nx} x {ny} x {nz}"
         ));
     }
     let dt = config.duration / steps as f64;
+    let lattice_dt = lattice_dt(dt, nx, config.grid.dx());
     let coarse_n = nx / ratio;
     let h = 1.0 / coarse_n as f64;
     let create_tol = (threshold * h).max(f64::EPSILON);
     let retire_tol = 0.2 * create_tol;
     let initial = initial_temperature_3d(config);
+    let capacity = heat_capacity_3d(config);
 
-    let mut runtime = Runtime3::new(
+    let mut runtime = Runtime3::with_capacity(
         fine.clone(),
+        capacity.clone(),
         initial.clone(),
         RuntimeConfig3 {
             ratio,
-            dt,
+            dt: lattice_dt,
             create_tol,
             retire_tol,
             ..RuntimeConfig3::default()
         },
     )
     .map_err(|error| format!("zoom runtime rejected the field: {error}"))?;
-    let mut baseline = Runtime3::new(
+    let mut baseline = Runtime3::with_capacity(
         fine.clone(),
+        capacity.clone(),
         initial.clone(),
         RuntimeConfig3 {
-            dt,
+            dt: lattice_dt,
             ..RuntimeConfig3::coarse_only3(ratio)
         },
     )
     .map_err(|error| format!("coarse runtime rejected the field: {error}"))?;
 
-    let fine_run = fine_reference3d(&fine, &initial, dt, steps, 1e-10)
-        .map_err(|error| format!("fine runtime reference failed: {error}"))?;
+    let fine_run =
+        fine_reference3d_with_capacity(&fine, &capacity, &initial, lattice_dt, steps, 1e-10)
+            .map_err(|error| format!("fine runtime reference failed: {error}"))?;
     let report = runtime
         .run(steps)
         .map_err(|error| format!("zoom runtime failed: {error}"))?;
@@ -648,11 +711,17 @@ pub fn execute_runtime_3d(
     let coarse_l2 = runtime_relative_l2_3d(
         &coarse_report.final_state,
         &fine_run.values,
+        &capacity,
         (nx, ny, nz),
         ratio,
     );
-    let zoom_l2 =
-        runtime_relative_l2_3d(&report.final_state, &fine_run.values, (nx, ny, nz), ratio);
+    let zoom_l2 = runtime_relative_l2_3d(
+        &report.final_state,
+        &fine_run.values,
+        &capacity,
+        (nx, ny, nz),
+        ratio,
+    );
 
     Ok(Runtime3DOutcome {
         ratio,

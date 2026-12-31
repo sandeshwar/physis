@@ -107,7 +107,7 @@ fn a_leap_cannot_consume_the_last_required_catalyst() {
 
 #[test]
 fn a_reservoir_injects_into_an_unallocated_face() {
-    let grid = SpatialGrid3::uniform(1, 1, 1, 1., 0.).unwrap();
+    let grid = SpatialGrid3::uniform(1, 1, 1, 1., 1.).unwrap();
     let solve = |initialize| {
         let mut solver = SpatialSsa3::new(one_species(), grid.clone(), 1).unwrap();
         if initialize {
@@ -143,11 +143,12 @@ fn integrate_up_to_the_wall_event_before_removing_a_molecule() {
     solver
         .set_wall(WallSide::Left, Wall::permeable(1, 0., 1.))
         .unwrap();
-    let grid = SpatialGrid3::uniform(1, 1, 1, 1., 0.).unwrap();
+    // The 3D wall acts through the half cell: 1/2 + 1/(2 D) = 1.
+    let grid = SpatialGrid3::uniform(1, 1, 1, 1., 1.).unwrap();
     let mut solver3 = SpatialSsa3::new(one_species(), grid, 1).unwrap();
     solver3.seed_all(&[1]).unwrap();
     solver3
-        .set_wall(WallSide3::Left, Wall::permeable(1, 0., 1.))
+        .set_wall(WallSide3::Left, Wall::permeable(1, 0., 2.))
         .unwrap();
     let expected = exponential(&mut Rng::from_seed(1), 1.) / 10.;
     assert_eq!(solver.step(10.).unwrap().wall_outflow, vec![1]);
@@ -161,13 +162,15 @@ fn integrate_up_to_the_wall_event_before_removing_a_molecule() {
 
 #[test]
 fn an_empty_continuum_cell_receives_the_reservoir_flux() {
-    let grid = SpatialGrid3::uniform(1, 1, 1, 1., 0.).unwrap();
+    // In series with the half cell, 1/0.5 + 1/(2 D) = 1/0.25: the flux into an
+    // empty cell is 200/s, then 0.25 (800 - 50) = 187.5/s.
+    let grid = SpatialGrid3::uniform(1, 1, 1, 1., 0.25).unwrap();
     let mut solver = SpatialSsa3::with_threshold(one_species(), grid, 1, 1).unwrap();
     solver
-        .set_wall(WallSide3::Left, Wall::permeable(1, 100., 1.))
+        .set_wall(WallSide3::Left, Wall::permeable(1, 800., 0.5))
         .unwrap();
-    assert_eq!(solver.step(0.5).unwrap().totals_after, vec![50]);
-    assert_eq!(solver.tau_step(0.5).unwrap().totals_after, vec![75]);
+    assert_eq!(solver.step(0.25).unwrap().totals_after, vec![50]);
+    assert_eq!(solver.tau_step(0.25).unwrap().totals_after, vec![96]);
     let grid = SpatialGrid::uniform(1, 1, 1., 1., 0.).unwrap();
     let mut solver = SpatialSsa::with_threshold(one_species(), grid, 1, 1).unwrap();
     solver

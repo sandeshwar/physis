@@ -1860,11 +1860,11 @@ impl PicFlip2d {
 
     /// Advance the state by `dt`.
     ///
-    /// 1. **Particle-to-grid.** The previous grid velocity is saved,
-    ///    then particle velocities are scattered to the faces
-    ///    (weighted average per face; faces with zero weight keep
+    /// 1. **Particle-to-grid.** Particle velocities are scattered to the
+    ///    faces (weighted average per face; faces with zero weight keep
     ///    their previous velocity) via
-    ///    [`scatter_particles_to_grid`](PicFlip2d::scatter_particles_to_grid).
+    ///    [`scatter_particles_to_grid`](PicFlip2d::scatter_particles_to_grid),
+    ///    and the result is saved.
     /// 2. **Grid forces.** Gravity adds `dt * gravity` to the
     ///    respective faces (`u += dt*gx`, `v += dt*gy`; non-finite
     ///    gravity components act as `0`). Then explicit viscosity
@@ -1884,16 +1884,17 @@ impl PicFlip2d {
     ///    unless multiphase is enabled and it is finite and
     ///    positive) is then added to the faces. The full step order
     ///    is therefore: scatter, grid forces (gravity, viscosity),
-    ///    vorticity confinement, surface tension, pressure
-    ///    projection, PIC/FLIP blend, advection.
+    ///    vorticity confinement, surface tension, walls, pressure
+    ///    projection, PIC/FLIP blend, advection. The walls set the
+    ///    velocity through the faces on the domain boundary to zero.
     /// 3. **Pressure projection.** When projection is enabled, the
     ///    face velocities are projected to divergence-free form via
     ///    [`project_incompressible`](PicFlip2d::project_incompressible)
     ///    (see the module documentation), so the grid velocity used
     ///    for the blend and advection below — and hence the FLIP
-    ///    delta, which is measured against the saved previous grid
+    ///    delta, which is measured against the scattered particle
     ///    velocity — is the projected one.
-    /// 4. **PIC/FLIP blend.** With `delta = new_grid - prev_grid`,
+    /// 4. **PIC/FLIP blend.** With `delta = new_grid - scattered_grid`,
     ///    each particle velocity becomes
     ///    `(1 - alpha) * sample(new_grid) + alpha * (v_p + sample(delta))`,
     ///    both samples bilinear at the particle position.
@@ -1912,10 +1913,10 @@ impl PicFlip2d {
             return;
         }
         self.projection_dt = dt;
-        // 1) Save the previous grid velocity, then scatter particles to it.
+        // 1) Scatter the particles to the grid and save what they gave it.
+        self.scatter_particles_to_grid();
         let prev_u = self.u.clone();
         let prev_v = self.v.clone();
-        self.scatter_particles_to_grid();
 
         // 2) Grid forces: gravity, then explicit viscosity diffusion.
         let gx = if self.gravity[0].is_finite() {
@@ -1959,6 +1960,15 @@ impl PicFlip2d {
         if self.multiphase && self.surface_tension.is_finite() && self.surface_tension > 0.0 {
             self.apply_surface_tension(dt);
         }
+
+        // 2d) Nothing flows through the walls of the domain.
+        for row in self.u.chunks_exact_mut(self.nx + 1) {
+            row[0] = 0.0;
+            row[self.nx] = 0.0;
+        }
+        let top = self.nx * self.ny;
+        self.v[..self.nx].fill(0.0);
+        self.v[top..].fill(0.0);
 
         // 3) Pressure projection of the grid velocities (if enabled),
         //    before the blend so the FLIP delta below is measured
@@ -2092,6 +2102,7 @@ mod tests {
 
     #[test]
     fn uniform_translation_exact_pic_and_flip() {
+        // No projection, since no uniform flow is possible in a closed box.
         // Uniform grid + uniform particle velocities: both the PIC sample
         // and the FLIP delta update reproduce the velocity exactly, and
         // RK2 advection through a constant field is exact, so after
@@ -2102,7 +2113,7 @@ mod tests {
                 .iter()
                 .map(|&position| particle(position, [1.0, 0.5]))
                 .collect();
-            let mut sim = PicFlip2d::new(10, 10, 0.1, particles, alpha).unwrap();
+            let mut sim = PicFlip2d::with_projection(10, 10, 0.1, particles, alpha, false).unwrap();
             sim.set_uniform_grid_velocity(1.0, 0.5);
             for _ in 0..10 {
                 sim.step(0.02);
@@ -2128,15 +2139,15 @@ mod tests {
     fn gravity_fall_mean_velocity() {
         // Tall domain (4 x 40 cells of 0.2 => 0.8 x 8) so the particles
         // fall ~0.5*g*t^2 = 4.9 units in 1 s without reaching the floor.
-        // With zero viscosity the grid velocity stays spatially uniform,
-        // so every particle must reach vy ~= -9.81 * 1 s.
+        // With a free surface nothing holds them up, so every particle must
+        // reach vy ~= -9.81 * 1 s.
         let mut particles = Vec::new();
         for &x in &[0.2, 0.4, 0.6] {
             for &y in &[7.2, 7.5, 7.8] {
                 particles.push(particle([x, y], [0.0, 0.0]));
             }
         }
-        let mut sim = PicFlip2d::new(4, 40, 0.2, particles, 0.5).unwrap();
+        let mut sim = PicFlip2d::with_free_surface(4, 40, 0.2, particles, 0.5, true).unwrap();
         sim.gravity = [0.0, -9.81];
         sim.viscosity = 0.0;
         for _ in 0..100 {
@@ -2161,9 +2172,7 @@ mod tests {
     /// stays stable and simply retains its energy, while PIC still
     /// dissipates the vortex through 300 scatter/interpolate
     /// transfers. Scaling the velocities by 5 (amplitude 0.25) is
-    /// the vigorous case used by the projection test: unprojected
-    /// pure FLIP amplifies divergent grid noise and blows up there
-    /// over 300 steps, whereas the projected run stays bounded.
+    /// the vigorous case, in which pure FLIP must stay stable too.
     fn vortex_particles_with_scale(scale: f64) -> Vec<Particle> {
         let dx = 0.1;
         let centre = [0.8, 0.8];
@@ -2225,11 +2234,11 @@ mod tests {
             e_flip > 1.5 * e_pic,
             "FLIP retained KE {e_flip} should exceed 1.5 * PIC retained KE {e_pic} (initial {e0_pic}; FLIP initial {e0_flip})"
         );
-        // Both energies are physical dissipations here, not a FLIP blow-up:
-        // FLIP ends below its initial energy and PIC far below its own.
+        // FLIP keeps its energy to a few percent, without a blow-up, and PIC
+        // ends far below its own.
         assert!(
-            e_flip < e0_flip,
-            "FLIP gained energy: {e0_flip} -> {e_flip}"
+            (e_flip / e0_flip - 1.0).abs() < 0.05,
+            "FLIP energy changed: {e0_flip} -> {e_flip}"
         );
         assert!(
             e_pic < 0.01 * e0_pic,
@@ -2271,6 +2280,71 @@ mod tests {
         assert_eq!(sim.particles[0].velocity[0], 0.0);
         assert_eq!(sim.particles[1].position[1], 0.0);
         assert_eq!(sim.particles[1].velocity[1], 0.0);
+    }
+
+    fn filled(nx: usize, rows: usize, dx: f64) -> Vec<Particle> {
+        let offsets = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+        (0..nx * rows)
+            .flat_map(|cell| {
+                offsets.map(|o| [(cell % nx) as f64 + o[0], (cell / nx) as f64 + o[1]])
+            })
+            .map(|p| particle(p.map(|x| x * dx), [0.0, 0.0]))
+            .collect()
+    }
+
+    /// A Taylor-Green cell in a closed box solves the Euler equations, so each
+    /// particle keeps following the initial flow field.
+    #[test]
+    fn steady_vortex_particles_keep_following_the_flow() {
+        use std::f64::consts::PI;
+        let flow = |p: [f64; 2]| {
+            let [(sx, cx), (sy, cy)] = p.map(|x| (PI * x).sin_cos());
+            [sx * cy, -cx * sy]
+        };
+        let n = 32;
+        for (alpha, limit) in [(0.0, 0.25), (0.95, 0.1), (1.0, 0.1)] {
+            let dx = 1.0 / n as f64;
+            let mut particles = filled(n, n, dx);
+            for p in &mut particles {
+                p.velocity = flow(p.position);
+            }
+            let mut sim = PicFlip2d::new(n, n, dx, particles, alpha).unwrap();
+            for _ in 0..2 * n {
+                sim.step(0.5 * dx);
+            }
+            let (mut error, mut total) = (0.0, 0.0);
+            for p in &sim.particles {
+                let exact = flow(p.position);
+                for (got, want) in p.velocity.iter().zip(exact) {
+                    error += (got - want).powi(2);
+                    total += want.powi(2);
+                }
+            }
+            let relative = (error / total).sqrt();
+            assert!(relative < limit, "alpha {alpha}: {relative}");
+        }
+    }
+
+    /// Water at rest stays at rest, in an open pool and in a full tank.
+    #[test]
+    fn water_at_rest_does_not_sink_into_the_floor() {
+        for (free_surface, rows) in [(true, 8), (false, 16)] {
+            for alpha in [0.5, 0.95] {
+                let particles = filled(16, rows, 0.1);
+                let start: Vec<_> = particles.iter().map(|p| p.position).collect();
+                let mut sim =
+                    PicFlip2d::with_free_surface(16, 16, 0.1, particles, alpha, free_surface)
+                        .unwrap();
+                sim.gravity = [0.0, -9.81];
+                for _ in 0..300 {
+                    sim.step(0.01);
+                }
+                for (now, before) in sim.positions().iter().zip(&start) {
+                    let moved = (now[0] - before[0]).hypot(now[1] - before[1]);
+                    assert!(moved < 1e-3, "free surface {free_surface}: moved {moved}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2327,15 +2401,14 @@ mod tests {
 
     #[test]
     fn uniform_flow_divergence_zero_before_and_after_projection() {
-        // Empty particle list: step is a grid-only projection, and a
-        // uniform field is already divergence-free (zero pressure
+        // A uniform field is already divergence-free (zero pressure
         // gradient), so projection must leave it unchanged.
         let mut sim = PicFlip2d::new(10, 10, 0.1, Vec::new(), 0.5).unwrap();
         sim.set_uniform_grid_velocity(1.0, 0.5);
         let before = sim.divergence_l2();
         assert!(before < 1e-12, "uniform divergence before {before}");
         for _ in 0..5 {
-            sim.step(0.01);
+            sim.project_incompressible();
         }
         let after = sim.divergence_l2();
         assert!(after < 1e-12, "uniform divergence after {after}");
@@ -2404,16 +2477,16 @@ mod tests {
     }
 
     #[test]
-    fn vigorous_vortex_with_projection_is_bounded() {
-        // Five times the gentle fixture amplitude: unprojected pure
-        // FLIP amplifies divergent grid noise and blows up over
-        // 300 steps at this amplitude (see the fixture comment),
-        // whereas the projected grid velocity stays bounded.
-        let (initial, retained) = vortex_run(1.0, 5.0, true);
-        assert!(
-            initial > 0.0 && retained < 5.0 * initial,
-            "vigorous projected FLIP KE {initial} -> {retained} should stay below 5x initial"
-        );
+    fn vigorous_vortex_keeps_its_energy() {
+        // Five times the gentle fixture amplitude. Pure FLIP keeps the
+        // energy to a few percent with or without the projection.
+        for projection in [true, false] {
+            let (initial, retained) = vortex_run(1.0, 5.0, projection);
+            assert!(
+                (retained / initial - 1.0).abs() < 0.05,
+                "vigorous FLIP KE {initial} -> {retained}"
+            );
+        }
     }
 
     fn pool_particles(
@@ -2518,11 +2591,7 @@ mod tests {
         // still inside, the mean particle speed stays small, and the
         // divergence over liquid cells (the cells the packed solve
         // constrains; air cells are unconstrained by design) stays
-        // near zero. dt = 0.002 is used because this solver's
-        // homogeneous-Neumann walls leave wall faces uncorrected, so
-        // the residual gravity drift is O(g*dt) per step (measured
-        // mean speed approx 0.03 at this dt, approx 0.12 at dt=0.01) -
-        // the assertion guards boundedness, not exact rest.
+        // near zero.
         let ps = pool_particles(16, 8, 0.1, |_, _| [0.0, 0.0]);
         let mut sim = PicFlip2d::with_free_surface(16, 16, 0.1, ps, 0.5, true).unwrap();
         sim.gravity = [0.0, -9.81];
@@ -2593,11 +2662,11 @@ mod tests {
         // Gentle vortex fixture (see vortex_particles_with_scale),
         // PIC/FLIP blend 0.5, 300 steps: without confinement the
         // scatter/interpolate transfers dissipate almost all KE
-        // (measured retained approx 0.06% of initial); with
+        // (measured retained approx 2% of initial); with
         // epsilon = 2 the Fedkiw force f = eps*h*(N x omega),
         // N = grad|omega|/|grad|omega|| (applied before projection),
-        // retains measurably more (measured approx 35x the
-        // unconfined retained KE, still only approx 2% of initial,
+        // retains measurably more (measured approx 25x the
+        // unconfined retained KE, approx 46% of initial,
         // i.e. confinement counteracts dissipation here without
         // net energy gain at this epsilon). The sign follows
         // Fedkiw et al.: with omega = (0, 0, w) the force is
@@ -2798,8 +2867,8 @@ mod tests {
         // background filling a 32x32 grid (dx=0.1, domain 3.2) at
         // rest, equal densities, CSF sigma=0.8. Young-Laplace in 2D
         // predicts p_inside - p_outside = sigma/R = 1. MEASURED
-        // Measured on this grid: jump = 0.936 vs sigma/R = 1.0
-        // (ratio 0.936, about 6 percent low from CSF smearing and
+        // Measured on this grid: jump = 0.948 vs sigma/R = 1.0
+        // (ratio 0.948, about 5 percent low from CSF smearing and
         // the coarse curvature), inside the 25 percent bound.
         let (nx, ny, dx) = (32_usize, 32_usize, 0.1);
         let centre = [1.6_f64, 1.6_f64];
@@ -2845,15 +2914,7 @@ mod tests {
         // tension. The variable-density pressure must balance
         // rho*g per layer, so each phase mean height drifts by
         // less than one cell over 200 steps at dt=0.002 and speeds
-        // stay small. (A pool resting on the floor is used, as in
-        // free_surface_static_pool_stays_bounded, because this
-        // solver homogeneous-Neumann wall faces are otherwise
-        // through-flow: a uniform gravity field is divergence-free
-        // and no pressure develops. The floor clamp plus the
-        // free-surface anchor is what lets hydrostatic pressure
-        // form here, for either density assignment.)
-        // Measured: phase-mean drift 0.037 (A) / 0.036 (B) over
-        // 200 steps (0.37 cell), mean speed 0.033.
+        // stay small. Measured: no drift and no speed.
         let (nx, ny, dx) = (16_usize, 16_usize, 0.1);
         let mut particles = Vec::new();
         let mut phases = Vec::new();

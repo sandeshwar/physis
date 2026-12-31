@@ -34,7 +34,8 @@ const SIGMA_M: f64 = 3.4e-10;
 const ATOM_MASS_KG: f64 = 6.634e-26;
 const CUTOFF_OVER_SIGMA: f64 = 2.5;
 const REDUCED_DENSITY: f64 = 1.09;
-const N_CELLS: usize = 3;
+/// Four cells: with three, half the box (2.31 sigma) is below the cutoff.
+const N_CELLS: usize = 4;
 const BEAM_LENGTH_M: f64 = 10.0;
 const BEAM_WIDTH_M: f64 = 1.0;
 const BEAM_HEIGHT_M: f64 = 1.0;
@@ -180,7 +181,7 @@ fn run(output_dir: &Path) -> Result<(), String> {
         name: "LJ FCC argon-like model solid".to_string(),
         class: MaterialClass::Metal,
         revision: 1,
-        source: "Static (T=0) Lennard-Jones MD virial estimate (physis-sim estimate_uniaxial_moduli): clamped uniaxial strains -0.004, -0.002, 0.002, 0.004 on a 3x3x3 FCC lattice at reduced density 1.09 sigma^-3, epsilon/kB = 120 K, sigma = 3.4e-10 m, cutoff 2.5 sigma, zero velocities; C11, C12 from virial stress slopes, E, nu, K from the cubic-crystal relations.".to_string(),
+        source: "Static (T=0) Lennard-Jones MD virial estimate (physis-sim estimate_uniaxial_moduli): clamped uniaxial strains -0.004, -0.002, 0.002, 0.004 on a 4x4x4 FCC lattice at reduced density 1.09 sigma^-3, epsilon/kB = 120 K, sigma = 3.4e-10 m, cutoff 2.5 sigma, zero velocities; C11, C12 from virial stress slopes, E, nu, K from the cubic-crystal relations.".to_string(),
         properties: vec![
             property("density", density, "kg/m^3", 0.0),
             property("youngs_modulus", youngs, "Pa", youngs_uncertainty),

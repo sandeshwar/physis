@@ -155,7 +155,7 @@ fn combined_model_degrades_stress_and_keeps_one_ledger() {
     let mut state = PlasticState::virgin();
     let mut damage = PlasticDamageState::virgin();
 
-    let steps = 24000;
+    let steps = 96000;
     let peak_stretch = 1.12;
     let mut deformation = stretch(1.0);
     let mut previous_stress = combined.stress(&state, &damage, &deformation).unwrap();
@@ -254,43 +254,38 @@ fn yield_stress_drops_with_damage() {
         (combined.current_yield_stress(&fresh_state, &damaged) - 0.5 * YIELD_STRESS).abs() < 1e-12
     );
 
-    // A stretch whose trial von Mises stress lies between the softened and
-    // undamaged surfaces: the damaged material must yield and the virgin one
-    // must stay elastic.
-    let deformation = stretch(1.06);
-    let trial = plastic.stress(&fresh_state, &deformation).unwrap();
-    let trial_equivalent = equivalent(&trial);
-    assert!(
-        trial_equivalent > 0.5 * YIELD_STRESS && trial_equivalent < YIELD_STRESS,
-        "trial stress {trial_equivalent} must lie between the two yield surfaces"
-    );
-
-    let mut elastic_state = PlasticState::virgin();
-    let mut elastic_damage = PlasticDamageState::virgin();
-    let elastic_update = combined
-        .update(&mut elastic_state, &mut elastic_damage, &deformation)
-        .unwrap();
-    assert!(!elastic_update.yielded);
-    assert_eq!(elastic_update.delta_alpha, 0.0);
-
-    let mut plastic_state = PlasticState::virgin();
-    let mut damaged_damage = damaged;
-    let plastic_update = combined
-        .update(&mut plastic_state, &mut damaged_damage, &deformation)
-        .unwrap();
-    assert!(plastic_update.yielded);
-    assert!(plastic_update.delta_alpha > 0.0);
-    assert_eq!(plastic_update.damage, 0.5);
-    assert!(
-        equivalent(&plastic_update.stress) < equivalent(&elastic_update.stress),
-        "damage must lower the yield stress"
-    );
-    let softened = 0.5 * combined.current_yield_stress(&plastic_state, &damaged_damage);
-    assert!(
-        (equivalent(&plastic_update.stress) - softened).abs() <= 1e-5 * softened,
-        "degraded stress {} did not land on the softened yield surface {softened}",
-        equivalent(&plastic_update.stress)
-    );
+    // Damage is a loss of load-bearing section, so it scales the stress once:
+    // both materials yield at the same strain, and the damaged one carries
+    // exactly half the stress and dissipates half the plastic work.
+    for (axial, yields) in [(1.06, false), (1.12, true)] {
+        let deformation = stretch(axial);
+        let advance = |mut damage: PlasticDamageState| {
+            let mut state = PlasticState::virgin();
+            let update = combined
+                .update(&mut state, &mut damage, &deformation)
+                .unwrap();
+            assert_eq!(update.damage, damage.damage);
+            let limit = combined.current_yield_stress(&state, &damage);
+            (update, limit)
+        };
+        let (whole, whole_limit) = advance(virgin);
+        let (half, half_limit) = advance(damaged);
+        assert_eq!((whole.yielded, half.yielded), (yields, yields));
+        assert_eq!(half.delta_alpha, whole.delta_alpha);
+        assert_eq!(half.stress, whole.stress.scale(0.5));
+        assert_eq!(half.plastic_dissipation, 0.5 * whole.plastic_dissipation);
+        for (update, limit) in [(whole, whole_limit), (half, half_limit)] {
+            let carried = equivalent(&update.stress);
+            if yields {
+                assert!(
+                    (carried - limit).abs() <= 1e-5 * limit,
+                    "{carried} vs {limit}"
+                );
+            } else {
+                assert!(carried < limit, "{carried} vs {limit}");
+            }
+        }
+    }
 }
 
 #[test]

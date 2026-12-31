@@ -169,6 +169,67 @@ fn cpu_and_gpu_conserve_the_same_quantities() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Heat carried through the open edges of the tank is no drift: every solver
+/// has to count it.
+#[test]
+fn energy_carried_through_the_boundary_is_counted() {
+    if !has_adapter("energy_carried_through_the_boundary_is_counted") {
+        return;
+    }
+    // A hot patch of fluid, drifting past the edges.
+    let flat = replaced(
+        &example("conduction_2d"),
+        "rho: 7850.0<kg/m³>, cp: 490.0<J/(kg*K)>, k: 45.0<W/(m*K)>",
+        "rho: 998.0<kg/m³>, cp: 4184.0<J/(kg*K)>, k: 0.60<W/(m*K)>",
+    );
+    let source = replaced(&flat, "Tank = (0, 0)<m/s>", "Tank = (0.02, -0.01)<m/s>");
+    let mut failures = Vec::new();
+    let dense = ["--grid", "64", "--steps", "20"];
+    let tiled = [&dense[..], &["--tiles", "4", "4"]].concat();
+    for (name, args) in [("through-dense", &dense[..]), ("through-tiled", &tiled)] {
+        let [drifts, differences] = conservation_and_agreement(name, &source, args);
+        failures.extend(drifts);
+        failures.extend(differences);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The slip is measured against the body, so a moving body that carries the
+/// fluid at its surface along has none, on either backend.
+#[test]
+fn cpu_and_gpu_measure_slip_relative_to_the_body() {
+    if !has_adapter("cpu_and_gpu_measure_slip_relative_to_the_body") {
+        return;
+    }
+    for (example_name, still, moving, args) in [
+        (
+            "hot_sphere_2d",
+            "vel: (0, 0)<m/s>",
+            "vel: (0.2, -0.5)<m/s>",
+            ["--grid", "32", "--steps", "5"],
+        ),
+        (
+            "hot_sphere_3d",
+            "vel: (0, 0, 0)<m/s>",
+            "vel: (0.2, 0.1, -0.5)<m/s>",
+            ["--grid", "32", "--steps", "2"],
+        ),
+    ] {
+        let source = replaced(&example(example_name), still, moving);
+        let source = source.replace("radius: 5<cm>", "radius: 15<cm>");
+        let name = format!("{example_name}-slip");
+        for backend in ["cpu", "gpu"] {
+            let json = report(&name, &source, backend, &args);
+            assert!(
+                json.contains(&format!("\"backend\": \"{backend}")),
+                "{json}"
+            );
+            let slip = number(&json, "max_slip_speed").expect("a slip speed");
+            assert!(slip < 1e-3, "{name} on the {backend}: slip {slip} m/s");
+        }
+    }
+}
+
 #[test]
 fn cpu_and_gpu_3d_reaction_both_conserve_elements() {
     if !has_adapter("cpu_and_gpu_3d_reaction_both_conserve_elements") {
@@ -181,21 +242,20 @@ fn cpu_and_gpu_3d_reaction_both_conserve_elements() {
 }
 
 #[test]
-#[ignore = "H9: the CPU 3D diffusion sweeps in place, the GPU does not"]
 fn cpu_and_gpu_3d_reaction_hold_the_same_amounts() {
     if !has_adapter("cpu_and_gpu_3d_reaction_hold_the_same_amounts") {
         return;
     }
     let source = example("tissue_oxygen_3d");
-    let args = ["--grid", "16", "--steps", "3"];
+    // A cell can be one whole firing ahead on either backend, 6 O2 in each of
+    // 1024 cells; over this window that is under 1e-6 of what is consumed.
+    let args = ["--grid", "16", "--steps", "250"];
     let [_, differences] = conservation_and_agreement("reaction-3d-amounts", &source, &args);
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
-/// Conservation must not wear off with the number of steps. About 60,000
-/// steps; run it with `--release`.
+/// Conservation must not wear off with the number of steps.
 #[test]
-#[ignore = "M1: the GPU's ds_add stores a non-canonical pair, so energy drifts with step count"]
 fn cpu_and_gpu_still_conserve_after_many_steps() {
     if !has_adapter("cpu_and_gpu_still_conserve_after_many_steps") {
         return;

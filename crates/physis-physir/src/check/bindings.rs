@@ -200,11 +200,13 @@ pub(crate) fn check_domain_attributes(domain: &Domain) -> Vec<CheckDiagnostic> {
                 let problem = if has_boundary {
                     Some("can only be set once")
                 } else if matches!(&attribute.value.kind, ExprKind::Ident(mode)
-                    if matches!(mode.as_str(), "periodic" | "no_flux"))
+                    if matches!(mode.as_str(), "periodic" | "no_flux" | "free_slip" | "no_slip"))
                 {
                     None
                 } else {
-                    Some("must be `periodic` or `no_flux`")
+                    Some(
+                        "must be `periodic` or `no_flux`, or `free_slip` or `no_slip` around a `SoftBody`",
+                    )
                 };
                 has_boundary = true;
                 if let Some(problem) = problem {

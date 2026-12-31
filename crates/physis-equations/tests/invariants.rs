@@ -22,15 +22,22 @@ impl Random {
     }
 }
 
-/// Every field's final values by name, or the compiler's or runtime's refusal.
+/// Every field's final values by name, derived ones included, or the compiler's or runtime's refusal.
 fn outcome(source: &str, cells: usize) -> Result<Vec<(String, Vec<f64>)>, String> {
     let items = parse(source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
     let program = compile(&items, Some(cells)).map_err(|e| e.to_string())?;
     let solution = run(&program, None, |_, _, _| Ok(())).map_err(|e| e.to_string())?;
+    let derived = (0..program.derived().len())
+        .map(|i| {
+            let values = program.derived_values(i, &solution.values, solution.time)?;
+            Ok((program.derived()[i].name.clone(), values))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(program
         .field_names()
         .map(str::to_owned)
         .zip(solution.values)
+        .chain(derived)
         .collect())
 }
 
@@ -145,10 +152,8 @@ fn every_algebraic_term_changes_the_result_or_is_rejected() {
     check(&cases, 4, 5, 1);
 }
 
-/// A definition of a field that nothing reads. The solve is right, but
-/// eliminated fields are not part of the solution, so it cannot be seen.
+/// A definition of a field that nothing reads: the field is an output.
 #[test]
-#[ignore = "N1: eliminated fields are not written out, so an unread definition has no effect"]
 fn a_definition_nothing_reads_changes_the_result_or_is_rejected() {
     let laws = "law A() over D { r == {k} * z }\nlaw B() over D { d/dt(u) == z / 1<s> }";
     check(&[("r == {k} * z", scalar_program(laws))], 4, 5, 4);

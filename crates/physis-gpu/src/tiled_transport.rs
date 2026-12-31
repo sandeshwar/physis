@@ -206,20 +206,22 @@ impl<'a> DsTiledTransportSolver<'a> {
             f64::INFINITY
         };
         let mut fine_cells = 0usize;
-        let mask_plane = {
-            let mut plane = vec![0.0_f64; tiled_len];
+        let (mask_plane, stage_mask_plane) = {
+            let mut plane = vec![0.0_f32; tiled_len];
+            let mut stage_plane = plane.clone();
             for y in 0..ny as usize {
                 for x in 0..nx as usize {
-                    let is_fine = rates[y * nx as usize + x] * dt_limit >= model.substep_threshold;
-                    if is_fine {
-                        fine_cells += 1;
-                        let tx = (x as u32 / side[0]) * tile[0] + HALO + (x as u32 % side[0]);
-                        let ty = (y as u32 / side[1]) * tile[1] + HALO + (y as u32 % side[1]);
-                        plane[slot(tx, ty, tiled_stride)] = 1.0;
-                    }
+                    let is_fine = model.splits()
+                        && rates[y * nx as usize + x] * dt_limit >= model.substep_threshold;
+                    fine_cells += usize::from(is_fine);
+                    let tx = (x as u32 / side[0]) * tile[0] + HALO + (x as u32 % side[0]);
+                    let ty = (y as u32 / side[1]) * tile[1] + HALO + (y as u32 % side[1]);
+                    let index = slot(tx, ty, tiled_stride);
+                    plane[index] = f32::from(u8::from(is_fine));
+                    stage_plane[index] = f32::from(u8::from(is_fine || !model.splits()));
                 }
             }
-            plane
+            (plane, stage_plane)
         };
         let coarse_cells = (nx as usize * ny as usize) - fine_cells;
         let mixed = coarse_cells > 0;
@@ -379,12 +381,19 @@ impl<'a> DsTiledTransportSolver<'a> {
         let capacity = plane_buffer("physis tiled transport capacity");
         let conductivity = plane_buffer("physis tiled transport conductivity");
         let inv_capacity = plane_buffer("physis tiled transport inverse capacity");
-        let mask = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("physis tiled transport mask"),
-            size: (tiled_len as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let mask_buffer = |values: &[f32]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let buffer = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("physis tiled transport mask"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            device.queue().write_buffer(&buffer, 0, &bytes);
+            buffer
+        };
+        let mask = mask_buffer(&mask_plane);
+        let stage_mask = mask_buffer(&stage_mask_plane);
 
         let write_plane = |buffer: &wgpu::Buffer, values: &[f64]| {
             device.queue().write_buffer(buffer, 0, &interleave(values));
@@ -392,11 +401,6 @@ impl<'a> DsTiledTransportSolver<'a> {
         write_plane(&capacity, &capacity_plane);
         write_plane(&conductivity, &conductivity_plane);
         write_plane(&inv_capacity, &inv_capacity_plane);
-        let mask_bytes: Vec<u8> = mask_plane
-            .iter()
-            .flat_map(|value| (*value as f32).to_le_bytes())
-            .collect();
-        device.queue().write_buffer(&mask, 0, &mask_bytes);
 
         let dims = [tiled_width, tiled_height, tiled_stride, 0];
         let geometry = [model.dx as f32, model.dy as f32, 0.0, 1.0];
@@ -455,7 +459,7 @@ impl<'a> DsTiledTransportSolver<'a> {
                     bind(2, &capacity),
                     bind(3, &conductivity),
                     bind(4, &inv_capacity),
-                    bind(5, &mask),
+                    bind(5, &stage_mask),
                     bind(6, &flux_first_x),
                     bind(7, &flux_first_y),
                     bind(8, &fine_first),
@@ -478,7 +482,7 @@ impl<'a> DsTiledTransportSolver<'a> {
                     bind(2, &capacity),
                     bind(3, &conductivity),
                     bind(4, &inv_capacity),
-                    bind(5, &mask),
+                    bind(5, &stage_mask),
                     bind(6, &flux_second_x),
                     bind(7, &flux_second_y),
                     bind(8, target),
@@ -733,7 +737,9 @@ impl<'a> DsTiledTransportSolver<'a> {
                 (HALO << 1) | u32::from(self.mixed),
             ];
             let speed = [self.speed[0], self.speed[1], self.speed[2], self.speed[3]];
-            let geometry = [self.dx as f32, self.dy as f32, fine_dt as f32, 1.0];
+            let moving = self.speed[0] != 0.0 || self.speed[1] != 0.0;
+            let stage_dt = if moving { coarse_dt } else { fine_dt };
+            let geometry = [self.dx as f32, self.dy as f32, stage_dt as f32, 1.0];
             self.device.queue().write_buffer(
                 &self.params_stage,
                 0,

@@ -27,7 +27,7 @@
 | `pressure_3d_warm_iterations` | 7 | ±3.0 iterations absolute | recorded |
 | `rayleigh_benard3d_critical_ra` | 1677.04 | ±5% of baseline | recorded |
 | `ssa_diffusion_length` | 3.00294 | ±10% of baseline | recorded |
-| `tau_leap_accuracy` | 0.00378726 | ±0.01 absolute | recorded |
+| `tau_leap_accuracy` | 0.000667403 | ±0.01 absolute | recorded |
 | `tau_leap_speedup` | 6.28422 | ±50% of baseline | recorded |
 | `tissue_oxygen_drift` | 2.76797e-16 | ≤ max(10× baseline, 1e-12) | recorded |
 

@@ -15,11 +15,10 @@ Blackbody emission `E = sigma T^4` with the exact SI Stefan-Boltzmann
 constant `sigma = 5.670374419e-8 W/(m^2 K^4)`, Wien displacement
 `lambda_max T = 2.897771955e-3 m K`, and net radiative exchange
 between the two diffuse-gray surfaces of a complete enclosure. The
-exchange formula is the textbook two-surface enclosure result
-(view factor `F12 = 1`, equal areas, no third surface); the stored
-view factor is validated and reported but does **not** rescale the
-formula, so unequal areas or a reradiating third surface need the
-general three-resistance form, intentionally out of scope here.
+exchange is that of three resistances in series,
+`q = sigma (T1^4 - T2^4) / ((1-e1)/(e1 A1) + 1/(A1 F12) + (1-e2)/(e2 A2))`,
+for any two areas and view factor with `A1 F12 <= A2` (reciprocity). A
+reradiating third surface is out of scope.
 
 ## Equations of state (`eos.rs`)
 
@@ -63,11 +62,11 @@ rotation, horizontal/vertical/angled polarizers, intensity
 (`fresnel_rt_polarized`, s and p separately). Two-stream radiative
 transfer: hemispheric reflect/transmit for asymmetry factor `g` and
 optical depth `tau` (`two_stream`, `two_stream_atmosphere`). The absorbing
-model enforces the exact Beer–Lambert pure-absorption limit (`omega = 0`,
-`T = exp(-tau)`) and the pure-forward-scattering limit (`g = 1`, where only
-absorption attenuates); intermediate cases use the documented
-similarity-scaled two-stream approximation, not a delta-Eddington or
-discrete-ordinates solver. Complements the unpolarized geometric rays in `optics.rs`, which
+model solves the two-stream equations with the back-scattering rate
+`omega (1 - g)`. It gives the Beer–Lambert pure-absorption limit (`omega = 0`,
+`T = exp(-tau)`), the pure-forward-scattering limit (`g = 1`, where only
+absorption attenuates) and `T = 1/(1 + (1 - g) tau)` without absorption. It is
+not a delta-Eddington or discrete-ordinates solver. Complements the unpolarized geometric rays in `optics.rs`, which
 carry no polarization state.
 
 ## Earth, atmosphere and ocean (`earth.rs`, `atmosphere.rs`, `ocean.rs`)
@@ -75,7 +74,8 @@ carry no polarization state.
 - **Groundwater (`earth.rs`):** Darcy flux `q = -K dh/dx` in a
   confined aquifer, a 1D head solver (`solve_head_1d`) with face
   fluxes, and the 1D elastic wave equation used for seismic-wave
-  checks (`wave1d_displacement`). Confined, saturated, 1D only.
+  checks (`wave1d_displacement`, which rejects a Courant number above
+  one). Confined, saturated, 1D only.
 - **Atmosphere (`atmosphere.rs`):** planetary emission temperature
   `Te = (S (1 - a) / (4 sigma eps))^(1/4)`, dry adiabatic lapse rate
   `g / cp`, potential temperature
@@ -131,7 +131,8 @@ hand-set constant parameters and an internal balance or analytic
 check: coastal flooding (rain to flood load), earthquake response
 (shaking to roof motion), bridge failure, landslide (slope
 saturation), aircraft flight (gust displacement), ocean ecosystem
-(temperature-dependent), planetary environment (orbital heating with
+(temperature-dependent; logistic growth above 0 °C, plain mortality
+below), planetary environment (orbital heating with
 eclipse), and wildfire (wind-biased spread). **Honesty scope:** these
 are deliberately reduced toy couplings (one to four state variables)
 demonstrating the direction of an interaction. None is a validated
@@ -150,8 +151,8 @@ the cutoff (2.5 sigma by default) and shifted so `U(cutoff) = 0`; the
 force is the unshifted LJ force, also truncated, so it jumps at the
 cutoff (the shifted potential stays continuous; pairs crossing the
 cutoff cost some integrator accuracy on that step). Minimum-image
-convention (meaningful when the cutoff is at most half the shortest
-box length); positions are unwrapped for mean-squared displacement.
+convention, so a cutoff above half the shortest box length is
+rejected; positions are unwrapped for mean-squared displacement.
 Velocity-Verlet integration; temperature counts `3N - 3` degrees of
 freedom (centre-of-mass motion removed analytically). Measured
 check: NVE argon-like system, relative energy drift **3.3e-5 over
@@ -213,9 +214,9 @@ planar laminar premixed flame in a quiescent mixture. Time integration
 uses **Strang splitting** (half diffusion / full reaction / half
 diffusion): explicit FTCS diffusion under the `dt * max(alpha_T, D_Y) /
 dx^2 <= 1/2` bound enforced by the constructor, and a pointwise RK4
-reaction step substepped so `h * k_max <= 0.05` for the fastest cell
-(fuel clamped to `[0, 1]` after every substep to guard burnout
-overshoot; the clamp is inactive when substeps resolve the decay).
+reaction step substepped so `h * k_max <= 0.05`, with `k_max` the rate at
+the hottest temperature a cell can reach by burning all its fuel, so an
+ignition inside a step stays resolved.
 The heat proxy `H = T + Q (1 - Y)` is invariant under the reaction step
 and conserved by periodic diffusion.
 

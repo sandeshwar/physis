@@ -4,7 +4,9 @@
 //! belongs to, in declaration order, and returns a volumetric rate in
 //! `mol / (m³ s)`. The same law therefore serves the deterministic solver, which
 //! works with concentrations, and the stochastic solver, which works with
-//! molecule counts and a system volume (see [`RateLaw::propensity`]).
+//! molecule counts and a system volume (see [`RateLaw::propensity`]). The
+//! latter's concentrations are `molecule/m³`, so its network must first go
+//! through [`crate::ReactionNetwork::in_molecule_units`].
 //!
 //! | Law | Rate | Parameters |
 //! | --- | --- | --- |
@@ -19,6 +21,9 @@
 
 /// Molar gas constant, `J / (mol K)` (CODATA 2018).
 pub const GAS_CONSTANT: f64 = 8.314_462_618_153_24;
+
+/// Avogadro constant, `1/mol` (exact in the SI).
+pub const AVOGADRO: f64 = 6.022_140_76e23;
 
 /// Errors raised when a rate law does not match its reaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,7 +313,8 @@ impl RateLaw {
 
     /// Event rate in `1/s` for a well-mixed volume holding `counts` molecules.
     ///
-    /// The law is evaluated at `counts / volume` and scaled by the volume.
+    /// The law is evaluated at `counts / volume`, in `molecule/m³`, and scaled
+    /// by the volume; its constants must use the same unit.
     /// Because `counts` carries one entry per substrate slot without species
     /// identity, callers evaluating reactions with repeated reactant species
     /// (such as `2 A -> B`) should prefer [`crate::network::ReactionNetwork::propensities`],
@@ -369,6 +375,23 @@ impl RateLaw {
                 self.propensity(&substrate_counts, volume)
             }
         }
+    }
+
+    /// The law with concentrations in `molecule/m³` in place of `mol/m³`, for a
+    /// reaction with `substrates` substrate slots.
+    pub(crate) fn in_molecule_units(&self, substrates: usize) -> Self {
+        let scale = |order: f64| AVOGADRO.powf(1.0 - order);
+        let mut law = self.clone();
+        match &mut law {
+            Self::MassAction(law) => law.rate_constant *= scale(substrates as f64),
+            Self::Arrhenius(law) => law.pre_exponential *= scale(law.order as f64),
+            Self::PowerLaw(law) => law.rate_constant *= scale(law.exponents.iter().sum()),
+            Self::MichaelisMenten(law) => {
+                law.vmax *= AVOGADRO;
+                law.km *= AVOGADRO;
+            }
+        }
+        law
     }
 
     /// Checks the law against a reaction with `substrates` substrates.

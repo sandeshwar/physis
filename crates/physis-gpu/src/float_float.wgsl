@@ -76,14 +76,13 @@ fn ds_two_prod(a: f32, b: f32) -> vec2<f32> {
     return vec2<f32>(p, err);
 }
 
-// Adds two pairs. The result is deliberately left non-canonical (`|lo|` may be a
-// few `ulp(hi)` wide): adding the low parts is exact enough at that scale, and a
-// second `ds_quick_two_sum` here would be redundant work. The stencil
-// renormalises once per step, in the low pass.
+// Adds two pairs and renormalises. Many callers store the result as state, and
+// the low word of a pair that is never renormalised grows with every step until
+// its own rounding is as large as the update.
 fn ds_add(a: Ds, b: Ds, one: f32) -> Ds {
     let s = ds_two_sum(a.hi, b.hi, one);
-    let t = a.lo + b.lo;
-    return Ds(s.x, s.y + t);
+    let r = ds_quick_two_sum(s.x, s.y + (a.lo + b.lo), one);
+    return Ds(r.x, r.y);
 }
 
 fn ds_sub(a: Ds, b: Ds, one: f32) -> Ds {

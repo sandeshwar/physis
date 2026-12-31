@@ -365,3 +365,60 @@ fn failing_adapter_rolls_back_failed_round_to_pre_exchange_temps() {
     assert_eq!(left.temps(), ref_left.as_slice());
     assert_eq!(right.inner.temps(), ref_right.as_slice());
 }
+
+/// Heat moves between the two sides and is never lost, however many substeps
+/// a round takes and whichever side needs them.
+#[test]
+fn grid_exchange_conserves_heat_over_substeps() {
+    // A: two 0.5 m cells, capacity 1000, 300 K. B: one 1 m cell, 2000, 290 K.
+    let halves = vec![0.0, 0.5, 1.0];
+    let whole = vec![0.0, 1.0];
+    for (diffusivity, rounds, dt) in [
+        (0.0, 100, 0.1),
+        (0.125, 100, 0.1),
+        (5.0, 100, 0.1),
+        (5.0, 10, 1.0),
+        (50.0, 2, 1.0),
+    ] {
+        let side = |id: &str, partner: &str, a_side: bool| {
+            let pick = |a: &Vec<f64>, b: &Vec<f64>| if a_side { a.clone() } else { b.clone() };
+            let (hot, cold) = (vec![300.0; 2], vec![290.0]);
+            let pair = |a: f64, b: f64| if a_side { (a, b) } else { (b, a) };
+            let (own_d, partner_d) = pair(diffusivity, 0.0);
+            let (own_c, partner_c) = pair(1000.0, 2000.0);
+            GridExchangeParticipant::new(
+                id,
+                &format!("{id}.temp"),
+                &format!("{partner}.temp"),
+                GridExchangeConfig {
+                    edges: pick(&halves, &whole),
+                    partner_edges: pick(&whole, &halves),
+                    temps: pick(&hot, &cold),
+                    partner_temps: pick(&cold, &hot),
+                    diffusivity: own_d,
+                    partner_diffusivity: partner_d,
+                    own_capacity: own_c,
+                    partner_capacity: partner_c,
+                    conductance: 1000.0,
+                },
+            )
+            .unwrap()
+        };
+        let mut a = side("a", "b", true);
+        let mut b = side("b", "a", false);
+        let fields = ["a.temp".to_string(), "b.temp".to_string()];
+        run_exchange(&mut [&mut a, &mut b], dt, rounds, &fields).unwrap();
+        let (warm, cool) = (0.5 * (a.temps()[0] + a.temps()[1]), b.temps()[0]);
+        let heat = 1000.0 * warm + 2000.0 * cool;
+        assert!(
+            (heat / 880_000.0 - 1.0).abs() < 1e-12,
+            "D {diffusivity}: {heat}"
+        );
+        // The difference decays at G (1/C_a + 1/C_b) = 1.5 per second.
+        let expected = 10.0 * (-1.5 * dt * rounds as f64).exp();
+        assert!(
+            (warm - cool - expected).abs() < 1e-6,
+            "D {diffusivity}: {warm} {cool}"
+        );
+    }
+}

@@ -42,6 +42,9 @@ pub(crate) fn execute(
         plan.mask.as_deref(),
     )
     .map_err(|e| e.to_string())?;
+    if plan.stages == 3 {
+        solver = solver.with_three_stages().map_err(|e| e.to_string())?;
+    }
     let mut pending = 0;
     let mut clock_error = 0.;
     while result.time < duration && result.steps < limit {
@@ -82,7 +85,7 @@ pub(crate) fn execute(
                 sink.record(
                     result.steps,
                     time,
-                    &equations::frame(config, &result.values[config.output])?,
+                    &equations::frame(config, &result.values, time)?,
                 )?;
             }
         }

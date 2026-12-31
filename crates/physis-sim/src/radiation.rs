@@ -3,15 +3,11 @@
 //! complete enclosure. All quantities are SI: temperatures in kelvin,
 //! areas in square metres, powers in watts, emissive powers in W/m^2.
 //!
-//! The two-surface exchange formula assumes the standard textbook
-//! enclosure: two diffuse, gray, isothermal surfaces forming a complete
-//! enclosure with no third surface, equal areas, and view factor
-//! F12 = 1 between them (for example facing parallel plates). The
-//! stored view factor is validated and kept for reporting; the exchange
-//! formula itself is the F12 = 1 enclosure result, so callers must not
-//! expect it to rescale for F12 != 1 (unequal areas or a third,
-//! reradiating surface need the general three-resistance form, which is
-//! intentionally out of scope here).
+//! The two surfaces are diffuse, gray and isothermal and form a complete
+//! enclosure with no third surface. Their areas and the view factor F12 may
+//! differ from those of facing plates: the exchange is that of the three
+//! resistances in series, two of the surfaces and one of the space between.
+//! What surface 1 does not send to surface 2 falls back on itself.
 
 use std::fmt;
 
@@ -117,7 +113,7 @@ fn require_emissivity(value: f64, field: &'static str) -> Result<f64, DomainErro
 }
 
 /// Two diffuse-gray surfaces forming a complete enclosure (see module
-/// docs for the F12 = 1, equal-area assumption). Areas in m^2,
+/// docs). Areas in m^2,
 /// emissivities dimensionless in (0, 1], view factor in (0, 1].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TwoSurfaceEnclosure {
@@ -145,6 +141,13 @@ impl TwoSurfaceEnclosure {
                 value: view_factor12,
             });
         }
+        // Reciprocity: A1 F12 = A2 F21, and F21 cannot exceed one.
+        if area1_m2 * view_factor12 > area2_m2 * (1.0 + 1e-12) {
+            return Err(DomainError::OutOfRange {
+                field: "view_factor12",
+                value: view_factor12,
+            });
+        }
         require_emissivity(emissivity1, "emissivity1")?;
         require_emissivity(emissivity2, "emissivity2")?;
         Ok(Self {
@@ -156,20 +159,23 @@ impl TwoSurfaceEnclosure {
         })
     }
 
-    /// True when the stored view factor is exactly the complete-enclosure
-    /// value F12 = 1 assumed by net_rate.
+    /// True when surface 1 sees only surface 2, F12 = 1.
     pub fn is_complete_enclosure(&self) -> bool {
         self.view_factor12 == 1.0
     }
 
     /// Net radiative rate from surface 1 to surface 2 in watts:
-    /// q12 = A1 * sigma * (T1^4 - T2^4) / (1/e1 + 1/e2 - 1).
-    /// Positive when T1 > T2. Assumes the F12 = 1 enclosure documented
-    /// at module level; view_factor12 is not applied as a scale factor.
+    /// q12 = sigma (T1^4 - T2^4) / R with
+    /// R = (1 - e1)/(e1 A1) + 1/(A1 F12) + (1 - e2)/(e2 A2).
+    /// Positive when T1 > T2. For equal areas and F12 = 1 this is the
+    /// facing-plate formula, A sigma (T1^4 - T2^4) / (1/e1 + 1/e2 - 1).
     /// Precondition: temperatures in kelvin, physically >= 0.
     pub fn net_rate(&self, t1_k: f64, t2_k: f64) -> f64 {
-        let denom = 1.0 / self.emissivity1 + 1.0 / self.emissivity2 - 1.0;
-        self.area1_m2 * (blackbody_emissive_power(t1_k) - blackbody_emissive_power(t2_k)) / denom
+        let surface = |emissivity: f64, area: f64| (1.0 - emissivity) / (emissivity * area);
+        let resistance = surface(self.emissivity1, self.area1_m2)
+            + 1.0 / (self.area1_m2 * self.view_factor12)
+            + surface(self.emissivity2, self.area2_m2);
+        (blackbody_emissive_power(t1_k) - blackbody_emissive_power(t2_k)) / resistance
     }
 }
 
@@ -189,6 +195,27 @@ mod tests {
         assert!(((got - expected) / expected).abs() < 1e-12);
         // Solar-surface scale: about 6.4e7 W/m^2 at 5800 K.
         assert!((got - 64_168_769.0).abs() / got < 1e-6);
+    }
+
+    #[test]
+    fn unequal_areas_and_view_factors() {
+        // A small body in a large room: the room's emissivity hardly matters.
+        let body = TwoSurfaceEnclosure::new(1.0, 1000.0, 1.0, 0.9, 0.5).unwrap();
+        let black = blackbody_emissive_power(400.0) - blackbody_emissive_power(300.0);
+        let expected = black / (1.0 / 0.9 + (1.0 / 0.5 - 1.0) / 1000.0);
+        let rate = body.net_rate(400.0, 300.0);
+        assert!((rate / expected - 1.0).abs() < 1e-12, "{rate} {expected}");
+        // The same enclosure from the room's side, F21 = A1 F12 / A2.
+        let room = TwoSurfaceEnclosure::new(1000.0, 1.0, 0.001, 0.5, 0.9).unwrap();
+        assert!((room.net_rate(300.0, 400.0) / rate + 1.0).abs() < 1e-12);
+        // Black surfaces exchange A1 F12 (E1 - E2).
+        let partial = TwoSurfaceEnclosure::new(2.0, 3.0, 0.4, 1.0, 1.0).unwrap();
+        assert!((partial.net_rate(400.0, 300.0) / (0.8 * black) - 1.0).abs() < 1e-12);
+        // F21 = 1000 is impossible.
+        assert!(matches!(
+            TwoSurfaceEnclosure::new(1000.0, 1.0, 1.0, 0.5, 0.9),
+            Err(DomainError::OutOfRange { .. })
+        ));
     }
 
     #[test]

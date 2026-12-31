@@ -1,4 +1,5 @@
-//! Double-single SSP-RK2 for uniform diffusion with sparse linear reactions.
+//! Double-single SSP-RK2 or SSP-RK3 for uniform diffusion with sparse linear
+//! reactions.
 use crate::float_float::{Ds, shader_source};
 use crate::support::{check_workload, read_back, storage_entry};
 use crate::{Device, GpuError};
@@ -15,15 +16,71 @@ pub struct DiffusionRow<'a> {
     pub reactions: &'a [(usize, f64)],
 }
 
+/// One dispatch of a time step.
+struct Stage {
+    pipeline: wgpu::ComputePipeline,
+    bindings: wgpu::BindGroup,
+}
+
+impl Stage {
+    fn new(
+        gpu: &wgpu::Device,
+        entry_point: &str,
+        params: &wgpu::Buffer,
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        old: Option<&wgpu::Buffer>,
+    ) -> Self {
+        let mut buffers = vec![(params, true), (input, true), (output, false)];
+        buffers.extend(old.map(|old| (old, true)));
+        let slots = (0..).zip(&buffers);
+        let layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("diffusion layout"),
+            entries: &slots
+                .clone()
+                .map(|(binding, &(_, read_only))| storage_entry(binding, read_only))
+                .collect::<Vec<_>>(),
+        });
+        let bindings = gpu.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("diffusion fields"),
+            layout: &layout,
+            entries: &slots
+                .map(|(binding, (buffer, _))| wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect::<Vec<_>>(),
+        });
+        let pipeline_layout = gpu.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("diffusion"),
+            source: shader_source(gpu, include_str!("diffusion.wgsl")),
+        });
+        let pipeline = gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { pipeline, bindings }
+    }
+}
+
 /// A field bank resident on the device with one shared predictor buffer.
 /// Grids use cell-centred values in x-fastest order. Inactive axes have
 /// extent one and must receive zero diffusion number.
 pub struct DiffusionStepper<'a> {
     device: &'a Device,
     field: wgpu::Buffer,
+    predictor: wgpu::Buffer,
     params: wgpu::Buffer,
-    bindings: [wgpu::BindGroup; 2],
-    stages: [wgpu::ComputePipeline; 2],
+    stages: Vec<Stage>,
     shape: [u32; 3],
     periodic: bool,
     mask_offset: u32,
@@ -44,7 +101,7 @@ fn encode(value: f64) -> Result<Ds, GpuError> {
 }
 
 // Pack a cell's six open faces and its own activity into one byte.
-// The two SSP-RK2 kernels share these bytes across all components.
+// The kernels of all stages share these bytes across all components.
 // A vec4<u32> stores 16 cells in the tail of the parameter buffer.
 fn pack_region(shape: [usize; 3], periodic: bool, mask: &[bool]) -> Vec<u8> {
     let mut packed = vec![0_u8; mask.len().next_multiple_of(16)];
@@ -205,53 +262,18 @@ impl<'a> DiffusionStepper<'a> {
         } else {
             0
         };
-        let layout = gpu.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("diffusion layout"),
-            entries: &[
-                storage_entry(0, true),
-                storage_entry(1, true),
-                storage_entry(2, false),
-            ],
-        });
-        let bindings = [(&field, &predictor), (&predictor, &field)].map(|(input, output)| {
-            gpu.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("diffusion fields"),
-                layout: &layout,
-                entries: &[(0, &params), (1, input), (2, output)].map(|(binding, b)| {
-                    wgpu::BindGroupEntry {
-                        binding,
-                        resource: b.as_entire_binding(),
-                    }
-                }),
-            })
-        });
-        let pipeline_layout = gpu.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let module = gpu.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("SSP-RK2 diffusion"),
-            source: shader_source(gpu, include_str!("diffusion.wgsl")),
-        });
-        let stages = ["predict", "correct"].map(|entry| {
-            gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        });
+        let stages = vec![
+            Stage::new(gpu, "predict", &params, &field, &predictor, None),
+            Stage::new(gpu, "correct", &params, &predictor, &field, None),
+        ];
         if let Some(err) = crate::device::block_on(scope.pop()) {
             return Err(invalid(&format!("diffusion pipeline failed: {err}")));
         }
         Ok(Self {
             device,
             field,
+            predictor,
             params,
-            bindings,
             stages,
             shape: shape.map(|v| v as u32),
             periodic,
@@ -260,6 +282,39 @@ impl<'a> DiffusionStepper<'a> {
             groups,
             failed: false,
         })
+    }
+
+    /// Take three stages per step (SSP-RK3) instead of two. Reactions that
+    /// feed back between fields need this: they can oscillate without
+    /// damping, which two stages amplify at any step size.
+    pub fn with_three_stages(mut self) -> Result<Self, GpuError> {
+        let gpu = self.device.wgpu_device();
+        let size = self.field.size();
+        check_workload(
+            &gpu.limits(),
+            "diffusion",
+            4,
+            size,
+            self.groups,
+            [128, 1, 1],
+        )?;
+        let scope = gpu.push_error_scope(wgpu::ErrorFilter::Validation);
+        let middle = gpu.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("diffusion middle stage"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let (params, field, predictor) = (&self.params, &self.field, &self.predictor);
+        self.stages = vec![
+            Stage::new(gpu, "predict", params, field, predictor, None),
+            Stage::new(gpu, "middle", params, predictor, &middle, Some(field)),
+            Stage::new(gpu, "finish", params, &middle, field, None),
+        ];
+        if let Some(err) = crate::device::block_on(scope.pop()) {
+            return Err(invalid(&format!("diffusion pipeline failed: {err}")));
+        }
+        Ok(self)
     }
 
     /// Advance by `steps` with per-axis numbers D dt / dx² and source
@@ -358,9 +413,9 @@ impl<'a> DiffusionStepper<'a> {
                     timestamp_writes: None,
                 });
                 for _ in 0..batch {
-                    for stage in 0..2 {
-                        pass.set_pipeline(&self.stages[stage]);
-                        pass.set_bind_group(0, &self.bindings[stage], &[]);
+                    for stage in &self.stages {
+                        pass.set_pipeline(&stage.pipeline);
+                        pass.set_bind_group(0, &stage.bindings, &[]);
                         pass.dispatch_workgroups(self.groups[0], self.groups[1], 1);
                     }
                 }

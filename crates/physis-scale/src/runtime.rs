@@ -35,8 +35,9 @@
 //! # Conservation
 //!
 //! Every step is one implicit Euler solve
-//! `(V/dt) (u - u_old) + L_T u = 0` with a single `T` per face. Summing the cell
-//! equations gives `(V/dt) sum(u - u_old) = 0`, because the face terms cancel
+//! `(C V/dt) (u - u_old) + L_T u = 0` with a single `T` per face and the block's
+//! mean heat capacity `C`. Summing the cell equations gives
+//! `(V/dt) sum(C (u - u_old)) = 0`, because the face terms cancel
 //! in pairs -- exactly, in exact arithmetic. Creation and retirement never
 //! touch the coarse state, so they cannot perturb the total either. The only
 //! drift is the conjugate-gradient residual, which the coarse solve projects
@@ -262,6 +263,28 @@ fn facing_sides(di: isize, dj: isize) -> (usize, usize) {
     }
 }
 
+/// Mean of `values` weighted by `weights`: the temperature that carries the
+/// heat of cells with different capacities.
+fn weighted_mean(values: &[f64], weights: &[f64]) -> f64 {
+    let heat: f64 = values.iter().zip(weights).map(|(v, w)| w * v).sum();
+    heat / weights.iter().sum::<f64>()
+}
+
+/// A volumetric heat capacity field must be positive and match the sampling.
+fn check_capacity(capacity: &[f64], required: usize) -> Result<(), RuntimeError> {
+    if capacity.len() != required {
+        return Err(RuntimeError::BadConfig(
+            "the heat capacity must have one value per fine cell",
+        ));
+    }
+    if capacity.iter().any(|c| !(c.is_finite() && *c > 0.0)) {
+        return Err(RuntimeError::BadConfig(
+            "heat capacity values must be finite and positive",
+        ));
+    }
+    Ok(())
+}
+
 struct CgOutcome {
     iterations: usize,
     residual: f64,
@@ -378,6 +401,8 @@ struct Patch {
     values: Vec<f64>,
     prev: Vec<f64>,
     diag_fixed: Vec<f64>,
+    /// Volumetric heat capacity of every fine cell.
+    capacity: Vec<f64>,
     faces: Vec<(usize, usize, f64)>,
     ties: [Vec<(usize, f64)>; 4],
     flux: [f64; 4],
@@ -391,6 +416,7 @@ impl Patch {
         ratio: usize,
         level: u8,
         interior: [bool; 4],
+        capacity: Vec<f64>,
         initial: Vec<f64>,
     ) -> Result<Self, RuntimeError> {
         let side = ratio;
@@ -455,6 +481,7 @@ impl Patch {
             prev: initial.clone(),
             values: initial,
             diag_fixed,
+            capacity,
             faces,
             ties,
             flux: [0.0; 4],
@@ -476,10 +503,15 @@ impl Patch {
         let n = self.side * self.side;
         let mass = hf * hf / dt;
         let mut diag = self.diag_fixed.clone();
-        for d in &mut diag {
-            *d += mass;
+        for (d, c) in diag.iter_mut().zip(&self.capacity) {
+            *d += mass * c;
         }
-        let mut b: Vec<f64> = self.prev.iter().map(|v| mass * v).collect();
+        let mut b: Vec<f64> = self
+            .prev
+            .iter()
+            .zip(&self.capacity)
+            .map(|(v, c)| mass * c * v)
+            .collect();
         for (side, wall) in walls.iter().enumerate() {
             if let Some(wall) = wall {
                 for &(flat, tie) in &self.ties[side] {
@@ -530,7 +562,7 @@ impl Patch {
 
     /// Mean fine temperature: the cell's macro value while it is zoomed.
     fn mean_value(&self) -> f64 {
-        self.values.iter().sum::<f64>() / self.values.len() as f64
+        weighted_mean(&self.values, &self.capacity)
     }
 
     /// Largest fine gradient in macro units: one coarse cell width, so a
@@ -588,7 +620,7 @@ pub struct StepReport {
     pub picard_rounds: usize,
     /// Whether the coupling settled within `max_picard`.
     pub converged: bool,
-    /// Total coarse energy `sum(u) * V` after the step.
+    /// Total coarse energy `sum(C u) * V` after the step.
     pub energy: f64,
 }
 
@@ -630,6 +662,9 @@ impl RunReport {
 #[derive(Debug, Clone)]
 pub struct Runtime {
     fine: FineField,
+    fine_capacity: Vec<f64>,
+    /// Mean volumetric heat capacity of every coarse block.
+    capacity: Vec<f64>,
     ratio: usize,
     level: u8,
     coarse: (usize, usize),
@@ -653,6 +688,22 @@ impl Runtime {
     /// temperature. The coarse state starts as the block means, so the zoom
     /// and the coarse-only model start on the same data.
     pub fn new(k: FineField, initial: Vec<f64>, cfg: RuntimeConfig) -> Result<Self, RuntimeError> {
+        let capacity = vec![1.0; k.values().len()];
+        Self::with_capacity(k, capacity, initial, cfg)
+    }
+
+    /// [`Self::new`] for `C du/dt = div(k grad u)` with a volumetric heat
+    /// capacity `C` per fine cell. The coarse state is the heat of a block over
+    /// its capacity, so coarse and fine carry the same energy.
+    ///
+    /// The box has unit side. For a physical box of side `L`, pass
+    /// `dt = seconds / L^2`.
+    pub fn with_capacity(
+        k: FineField,
+        capacity: Vec<f64>,
+        initial: Vec<f64>,
+        cfg: RuntimeConfig,
+    ) -> Result<Self, RuntimeError> {
         if !(cfg.dt.is_finite() && cfg.dt > 0.0) {
             return Err(RuntimeError::BadConfig("dt must be finite and positive"));
         }
@@ -704,6 +755,7 @@ impl Runtime {
                 "initial temperature values must be finite",
             ));
         }
+        check_capacity(&capacity, nx * ny)?;
         let coarse = (nx / ratio, ny / ratio);
         let mut base = Vec::with_capacity(coarse.0 * coarse.1);
         let mut bounds = Vec::with_capacity(coarse.0 * coarse.1);
@@ -719,11 +771,14 @@ impl Runtime {
                 bounds.push(Bounds::of(&block));
             }
         }
-        let u = block_means(&initial, (nx, ny), ratio);
+        let u = block_temperatures(&initial, &capacity, (nx, ny), ratio);
+        let block_capacity = block_means(&capacity, (nx, ny), ratio);
         let h = 1.0 / coarse.0 as f64;
-        let initial_energy = u.iter().sum::<f64>() * h * h;
+        let initial_energy = dot_zip(&block_capacity, &u) * h * h;
         Ok(Self {
             fine: k,
+            fine_capacity: capacity,
+            capacity: block_capacity,
             ratio,
             level,
             coarse,
@@ -773,7 +828,7 @@ impl Runtime {
         self.patch_solves
     }
 
-    /// Total energy `sum(u) * V` of the coarse lattice.
+    /// Total energy `sum(C u) * V` of the coarse lattice.
     ///
     /// The patch is a flux law, not a second state: it refines the conductance
     /// of its cell's four faces and hands the aggregated boundary flux back
@@ -781,7 +836,7 @@ impl Runtime {
     /// and the only drift is the conjugate-gradient residual, which the tests
     /// measure.
     pub fn energy(&self) -> f64 {
-        self.u.iter().sum::<f64>() * self.h * self.h
+        dot_zip(&self.capacity, &self.u) * self.h * self.h
     }
 
     /// Arithmetic and harmonic bounds of every coarse block.
@@ -981,9 +1036,24 @@ impl Runtime {
                 initial.push(value + gradient[0] * dx + gradient[1] * dy);
             }
         }
-        let patch = Patch::spawn(&block, ratio, self.level, interior, initial)?;
+        let capacity = self.capacity_block(ci, cj);
+        let shift = value - weighted_mean(&initial, &capacity);
+        for v in &mut initial {
+            *v += shift;
+        }
+        let patch = Patch::spawn(&block, ratio, self.level, interior, capacity, initial)?;
         self.patches.insert(index, patch);
         Ok(())
+    }
+
+    fn capacity_block(&self, ci: usize, cj: usize) -> Vec<f64> {
+        let (nx, ratio) = (self.fine.nx(), self.ratio);
+        let mut out = Vec::with_capacity(ratio * ratio);
+        for j in cj * ratio..(cj + 1) * ratio {
+            let row = j * nx + ci * ratio;
+            out.extend_from_slice(&self.fine_capacity[row..row + ratio]);
+        }
+        out
     }
 
     fn k_block(&self, ci: usize, cj: usize) -> Option<FineField> {
@@ -1058,7 +1128,7 @@ impl Runtime {
         let (nx, ny) = self.coarse;
         let n = nx * ny;
         let mass = self.h * self.h / self.cfg.dt;
-        let mut diag = vec![mass; n];
+        let mut diag: Vec<f64> = self.capacity.iter().map(|c| mass * c).collect();
         let mut faces: Vec<(usize, usize, f64)> = Vec::with_capacity(2 * n);
         let conduct = |index: usize, side: usize| -> f64 {
             match overrides.get(&index).and_then(|sides| sides[side]) {
@@ -1083,7 +1153,11 @@ impl Runtime {
                 }
             }
         }
-        let b: Vec<f64> = u_old.iter().map(|v| mass * v).collect();
+        let b: Vec<f64> = u_old
+            .iter()
+            .zip(&self.capacity)
+            .map(|(v, c)| mass * c * v)
+            .collect();
         let apply = |x: &[f64], y: &mut [f64]| {
             for p in 0..n {
                 y[p] = diag[p] * x[p];
@@ -1113,8 +1187,8 @@ impl Runtime {
         // deviates by its residual. Project onto the invariant with a uniform
         // shift (O(residual), ~1e-13 relative) so conservation is roundoff
         // exact rather than tolerance exact.
-        let target = u_old.iter().sum::<f64>();
-        let shift = (target - values.iter().sum::<f64>()) / n as f64;
+        let target = dot_zip(&self.capacity, u_old);
+        let shift = (target - dot_zip(&self.capacity, &values)) / self.capacity.iter().sum::<f64>();
         let mut values = values;
         for value in &mut values {
             *value += shift;
@@ -1150,6 +1224,20 @@ pub fn fine_reference(
     steps: usize,
     tolerance: f64,
 ) -> Result<FineRun, RuntimeError> {
+    let capacity = vec![1.0; k.values().len()];
+    fine_reference_with_capacity(k, &capacity, initial, dt, steps, tolerance)
+}
+
+/// [`fine_reference`] for `C du/dt = div(k grad u)` with a volumetric heat capacity
+/// `C` per fine cell.
+pub fn fine_reference_with_capacity(
+    k: &FineField,
+    capacity: &[f64],
+    initial: &[f64],
+    dt: f64,
+    steps: usize,
+    tolerance: f64,
+) -> Result<FineRun, RuntimeError> {
     let (nx, ny) = (k.nx(), k.ny());
     if initial.len() != nx * ny {
         return Err(RuntimeError::InitialShape {
@@ -1157,9 +1245,10 @@ pub fn fine_reference(
             required: nx * ny,
         });
     }
+    check_capacity(capacity, nx * ny)?;
     let hf = 1.0 / nx as f64;
-    let mass = hf * hf / dt;
-    let mut diag = vec![mass; nx * ny];
+    let mass: Vec<f64> = capacity.iter().map(|c| c * hf * hf / dt).collect();
+    let mut diag = mass.clone();
     let mut faces: Vec<(usize, usize, f64)> = Vec::with_capacity(2 * nx * ny);
     for j in 0..ny {
         for i in 0..nx {
@@ -1181,7 +1270,7 @@ pub fn fine_reference(
     let start = Instant::now();
     let mut values = initial.to_vec();
     for _ in 0..steps {
-        let b: Vec<f64> = values.iter().map(|v| mass * v).collect();
+        let b: Vec<f64> = values.iter().zip(&mass).map(|(v, m)| m * v).collect();
         let apply = |x: &[f64], y: &mut [f64]| {
             for p in 0..nx * ny {
                 y[p] = diag[p] * x[p];
@@ -1235,6 +1324,22 @@ pub fn block_means(fine: &[f64], shape: (usize, usize), ratio: usize) -> Vec<f64
     out
 }
 
+/// Block temperatures of a fine sampling: the heat of each block over its
+/// capacity. Equal to [`block_means`] when the capacity is uniform.
+pub fn block_temperatures(
+    fine: &[f64],
+    capacity: &[f64],
+    shape: (usize, usize),
+    ratio: usize,
+) -> Vec<f64> {
+    let heat: Vec<f64> = fine.iter().zip(capacity).map(|(u, c)| c * u).collect();
+    block_means(&heat, shape, ratio)
+        .iter()
+        .zip(block_means(capacity, shape, ratio))
+        .map(|(heat, capacity)| heat / capacity)
+        .collect()
+}
+
 /// Relative L2 error of a coarse state against a fine reference, using the
 /// reference's block means. Mirrors [`crate::zoom::relative_l2`] for a raw
 /// coarse vector instead of a solved `Solution`.
@@ -1244,11 +1349,27 @@ pub fn relative_l2(
     fine_shape: (usize, usize),
     ratio: usize,
 ) -> f64 {
-    let means = block_means(reference, fine_shape, ratio);
+    relative_error(coarse, &block_means(reference, fine_shape, ratio))
+}
+
+/// [`relative_l2`] against the block temperatures of a reference whose cells have
+/// different heat capacities.
+pub fn relative_l2_with_capacity(
+    coarse: &[f64],
+    reference: &[f64],
+    capacity: &[f64],
+    fine_shape: (usize, usize),
+    ratio: usize,
+) -> f64 {
+    let means = block_temperatures(reference, capacity, fine_shape, ratio);
+    relative_error(coarse, &means)
+}
+
+fn relative_error(coarse: &[f64], means: &[f64]) -> f64 {
     let mean = means.iter().sum::<f64>() / means.len() as f64;
     let mut num = 0.0;
     let mut den = 0.0;
-    for (value, reference) in coarse.iter().zip(&means) {
+    for (value, reference) in coarse.iter().zip(means) {
         let d = value - reference;
         num += d * d;
         let dm = reference - mean;

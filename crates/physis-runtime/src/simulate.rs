@@ -9,7 +9,6 @@
 #[path = "moving.rs"]
 pub mod moving;
 use moving::Remap;
-use physis_reaction::Reaction;
 
 use std::fmt;
 use std::time::Duration;
@@ -74,7 +73,10 @@ use physis_mpm::damage::{FractureBody, FractureConfig, FractureParams};
 use physis_mpm::plastic_damage::{PlasticDamage, PlasticDamageBody};
 use physis_mpm::plasticity::{J2Plasticity, PlasticBody, PlasticConfig};
 use physis_mpm::{Mpm, ResampleConfig, ResampledMpm, max_extent};
-use physis_reaction::spatial3d::{EdgeDiffuser, SpatialRunReport, SpatialSsa3, WallSide3};
+use physis_reaction::kinetics::{Kinetics, limit_extent};
+use physis_reaction::spatial3d::{
+    EdgeDiffuser, SpatialError3, SpatialRunReport, SpatialSsa3, WallSide3,
+};
 use physis_reaction::{
     MassAction, RateLaw, ReactionNetwork, ReactionSpec, Rng, Wall, element_imbalance,
     element_totals, gillespie_direct, relative_drift,
@@ -411,6 +413,10 @@ pub struct TiledGpuOutcome {
     pub energy_start: f64,
     /// Capacity-weighted energy at the end.
     pub energy_end: f64,
+    /// Energy that entered through the domain boundary.
+    pub energy_in: f64,
+    /// Energy that left through the domain boundary.
+    pub energy_out: f64,
     /// Cells that advance twice per local step.
     pub fine_cells: usize,
     /// Cells that advance once per local step.
@@ -436,9 +442,10 @@ impl TiledGpuOutcome {
         relative_thermal_drift(self.scalar_drift(), self.scalar_start)
     }
 
-    /// Absolute change in `sum(capacity * temperature * volume)`.
+    /// Change in `sum(capacity * temperature * volume)` that the boundary
+    /// fluxes do not account for.
     pub fn energy_drift(&self) -> f64 {
-        self.energy_end - self.energy_start
+        (self.energy_end - self.energy_start) - (self.energy_in - self.energy_out)
     }
 
     /// [`Self::energy_drift`] relative to the initial total.
@@ -958,6 +965,8 @@ pub struct ReactionSpatial3DOutcome {
     pub engine: SpatialEngine,
     /// Steps advanced before accounting to reach steady state.
     pub warmup_steps: usize,
+    /// Whether the substrate profile settled during the warm-up.
+    pub warmup_converged: bool,
     /// Substrate molecules in the tissue before the accounting window.
     pub before: u64,
     /// Substrate molecules in the tissue after the accounting window.
@@ -4298,6 +4307,40 @@ fn execute_thermal3d_fvm(
 
 /// Runs the MPM soft-body configuration on the CPU by at most `step_cap`
 /// steps.
+/// Stops a run whose body has moved off the background grid. Outside it there
+/// are no nodes to carry the body, so its motion would no longer be computed.
+fn check_on_grid(
+    config: &MpmCase,
+    particles: &[physis_mpm::Particle],
+    step: usize,
+) -> Result<(), String> {
+    let grid = &config.grid;
+    let low = grid.origin();
+    let size = [
+        grid.nx() as f64 * grid.dx(),
+        grid.ny() as f64 * grid.dy(),
+        grid.nz() as f64 * grid.dz(),
+    ];
+    for particle in particles {
+        for axis in 0..3 {
+            let depth = particle.position[axis] - low[axis];
+            let slack = 1e-9 * size[axis];
+            if depth < -slack || depth > size[axis] + slack {
+                return Err(format!(
+                    "body `{}` leaves the domain through its {} {} face at t = {:.6e} s; enlarge the \
+                     domain, shorten the run, or close the faces with `boundary: free_slip` or \
+                     `boundary: no_slip`",
+                    config.body_name,
+                    if depth < 0.0 { "low" } else { "high" },
+                    ["x", "y", "z"][axis],
+                    step as f64 * config.config.dt,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, String> {
     let dt = config.config.dt;
     let planned = (config.duration / dt).ceil().max(1.0);
@@ -4312,6 +4355,7 @@ fn execute_mpm(config: &MpmCase, step_cap: Option<u32>) -> Result<Outcome, Strin
         .map(|particle| particle.mass)
         .sum::<f64>();
     let centroid_initial = centroid_of(&config.particles);
+    check_on_grid(config, &config.particles, 0)?;
     if let Some(fluid) = &config.fluid {
         return execute_coupled_mpm(config, fluid, steps, initial_mass, centroid_initial);
     }
@@ -4385,7 +4429,7 @@ fn execute_coupled_mpm(
                 coupling_config,
             )
             .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
-            let stats = run_coupled_loop(&mut coupling, steps)?;
+            let stats = run_coupled_loop(config, &mut coupling, steps)?;
             Ok(finish_coupled_mpm_outcome(
                 config,
                 fluid,
@@ -4420,7 +4464,7 @@ fn execute_coupled_mpm(
                 coupling_config,
             )
             .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
-            let stats = run_coupled_loop(&mut coupling, steps)?;
+            let stats = run_coupled_loop(config, &mut coupling, steps)?;
             let report = coupling.plastic_body().report();
             let plasticity = PlasticityOutcome {
                 yield_stress,
@@ -4473,7 +4517,7 @@ fn execute_coupled_mpm(
                 coupling_config,
             )
             .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
-            let stats = run_coupled_loop(&mut coupling, steps)?;
+            let stats = run_coupled_loop(config, &mut coupling, steps)?;
             let report = coupling.damage_body().report();
             let damage = DamageOutcome {
                 tensile_strength,
@@ -4532,7 +4576,7 @@ fn execute_coupled_mpm(
                 coupling_config,
             )
             .map_err(|error| format!("MPM fluid coupling failed: {error}"))?;
-            let stats = run_coupled_loop(&mut coupling, steps)?;
+            let stats = run_coupled_loop(config, &mut coupling, steps)?;
             let report = coupling.plastic_damage_body().report();
             let combined = PlasticDamageOutcome {
                 yield_stress,
@@ -4612,7 +4656,7 @@ trait CoupledRun {
     fn run_mass(&self) -> f64;
     fn run_momentum(&self) -> [f64; 3];
     fn run_centroid(&self) -> [f64; 3];
-    fn run_max_speed(&self) -> f64;
+    fn run_particles(&self) -> &[physis_mpm::Particle];
     fn run_total_energy(&self) -> f64;
 }
 
@@ -4643,8 +4687,8 @@ impl CoupledRun for Coupling<Mpm> {
         Coupling::centroid(self)
     }
 
-    fn run_max_speed(&self) -> f64 {
-        max_particle_speed(self.particles())
+    fn run_particles(&self) -> &[physis_mpm::Particle] {
+        self.particles()
     }
 
     fn run_total_energy(&self) -> f64 {
@@ -4679,8 +4723,8 @@ impl CoupledRun for Coupling<PlasticBody> {
         Coupling::centroid(self)
     }
 
-    fn run_max_speed(&self) -> f64 {
-        max_particle_speed(self.particles())
+    fn run_particles(&self) -> &[physis_mpm::Particle] {
+        self.particles()
     }
 
     fn run_total_energy(&self) -> f64 {
@@ -4715,8 +4759,8 @@ impl CoupledRun for Coupling<FractureBody> {
         Coupling::centroid(self)
     }
 
-    fn run_max_speed(&self) -> f64 {
-        max_particle_speed(self.particles())
+    fn run_particles(&self) -> &[physis_mpm::Particle] {
+        self.particles()
     }
 
     fn run_total_energy(&self) -> f64 {
@@ -4751,8 +4795,8 @@ impl CoupledRun for Coupling<PlasticDamageBody> {
         Coupling::centroid(self)
     }
 
-    fn run_max_speed(&self) -> f64 {
-        max_particle_speed(self.particles())
+    fn run_particles(&self) -> &[physis_mpm::Particle] {
+        self.particles()
     }
 
     fn run_total_energy(&self) -> f64 {
@@ -4760,7 +4804,11 @@ impl CoupledRun for Coupling<PlasticDamageBody> {
     }
 }
 
-fn run_coupled_loop<C: CoupledRun>(coupling: &mut C, steps: usize) -> Result<CoupledStats, String> {
+fn run_coupled_loop<C: CoupledRun>(
+    config: &MpmCase,
+    coupling: &mut C,
+    steps: usize,
+) -> Result<CoupledStats, String> {
     let window = (steps / 5).max(1);
     let sample_from = steps.saturating_sub(window);
     let mut samples = [0.0; 3];
@@ -4773,6 +4821,7 @@ fn run_coupled_loop<C: CoupledRun>(coupling: &mut C, steps: usize) -> Result<Cou
     let mut peak_equivalent_stress = 0.0_f64;
     for step in 1..=steps {
         let figures = coupling.step_figures()?;
+        check_on_grid(config, coupling.run_particles(), step)?;
         worst_ledger = worst_ledger.max(figures.ledger_relative);
         worst_divergence = worst_divergence.max(figures.max_divergence);
         pressure_iterations = pressure_iterations.max(figures.pressure_iterations);
@@ -4804,7 +4853,7 @@ fn run_coupled_loop<C: CoupledRun>(coupling: &mut C, steps: usize) -> Result<Cou
         momentum,
         window_velocity,
         centroid_final: coupling.run_centroid(),
-        max_speed: coupling.run_max_speed(),
+        max_speed: max_particle_speed(coupling.run_particles()),
         total_energy: coupling.run_total_energy(),
         transfer_gap,
         worst_ledger,
@@ -4911,10 +4960,11 @@ fn execute_elastic_mpm(
         config.config,
     );
     let mut transfer_gap = 0.0_f64;
-    for _ in 0..steps {
+    for step in 1..=steps {
         let report = mpm
             .step()
             .map_err(|error| format!("MPM step failed: {error}"))?;
+        check_on_grid(config, mpm.particles(), step)?;
         transfer_gap = transfer_gap.max((report.particle_mass - report.transferred_mass).abs());
     }
     let mass = mpm.mass();
@@ -4974,10 +5024,11 @@ fn execute_resampled_mpm(
     let mut mass_exact = true;
     let mut worst_mass_change = 0.0_f64;
     let mut worst_energy_change = 0.0_f64;
-    for _ in 0..steps {
+    for index in 1..=steps {
         let step = body
             .step()
             .map_err(|error| format!("MPM resampled step failed: {error}"))?;
+        check_on_grid(config, body.particles(), index)?;
         let report = step.resample;
         splits += report.splits;
         mass_exact &= report.mass_is_exact();
@@ -5050,10 +5101,11 @@ fn execute_plastic_mpm(
     );
     let mut peak_mean_equivalent_stress = 0.0_f64;
     let mut peak_axial_stress = 0.0_f64;
-    for _ in 0..steps {
+    for step in 1..=steps {
         let report = body
             .step()
             .map_err(|error| format!("MPM plastic step failed: {error}"))?;
+        check_on_grid(config, body.particles(), step)?;
         peak_mean_equivalent_stress =
             peak_mean_equivalent_stress.max(report.mean_equivalent_stress);
         peak_axial_stress = peak_axial_stress.max(report.mean_axial_stress);
@@ -5124,10 +5176,11 @@ fn execute_damage_mpm(
         fracture_config,
     );
     let mut peak_axial_stress = 0.0_f64;
-    for _ in 0..steps {
+    for step in 1..=steps {
         let report = body
             .step()
             .map_err(|error| format!("MPM damage step failed: {error}"))?;
+        check_on_grid(config, body.particles(), step)?;
         peak_axial_stress = peak_axial_stress.max(report.mean_axial_stress);
     }
     let report = body.report();
@@ -5204,10 +5257,11 @@ fn execute_plastic_damage_mpm(
     );
     let mut peak_axial_stress = 0.0_f64;
     let mut peak_equivalent_stress = 0.0_f64;
-    for _ in 0..steps {
+    for step in 1..=steps {
         let report = body
             .step()
             .map_err(|error| format!("MPM plastic-damage step failed: {error}"))?;
+        check_on_grid(config, body.particles(), step)?;
         peak_axial_stress = peak_axial_stress.max(report.mean_axial_stress);
         peak_equivalent_stress = peak_equivalent_stress.max(report.mean_equivalent_stress);
     }
@@ -5587,6 +5641,100 @@ where
     })
 }
 
+/// Advances the continuum solver to its steady substrate profile and returns
+/// the steps taken and whether the profile settled.
+///
+/// The steady profile of a split step is off by an amount linear in the step.
+/// It is found at the largest stable step and at half of that, which gives the
+/// profile at `dt` by extrapolation; steps of `dt` then settle what is left.
+fn warm_up_spatial3d<D: EdgeDiffuser + ?Sized>(
+    solver: &mut SpatialSsa3,
+    substrate: usize,
+    wall_count: f64,
+    span: f64,
+    dt: f64,
+    mut diffusion: Option<&mut D>,
+) -> Result<(usize, bool), String> {
+    let mut steps = 0;
+    let mut settle = |solver: &mut SpatialSsa3, step: f64| {
+        settle_spatial3d(
+            solver,
+            substrate,
+            wall_count,
+            span,
+            step,
+            diffusion.as_deref_mut(),
+            &mut steps,
+        )
+        .map_err(|error| format!("spatial 3D warm-up failed: {error}"))
+    };
+    let coarse = 0.9 * solver.continuum_max_dt();
+    if coarse > 4.0 * dt && settle(solver, coarse)? {
+        let first = solver.clone();
+        if settle(solver, 0.5 * coarse)? {
+            let further = 1.0 - 2.0 * dt / coarse;
+            solver
+                .replace_counts(substrate, |cell, half| {
+                    let full = first.counts(cell).map_or(0, |counts| counts[substrate]);
+                    (half as f64 + further * (half as f64 - full as f64)).round() as u64
+                })
+                .map_err(|error| format!("spatial 3D warm-up failed: {error}"))?;
+        }
+    }
+    let settled = settle(solver, dt)?;
+    Ok((steps, settled))
+}
+
+/// Runs steps of `step` until the substrate profile is steady, and returns
+/// whether it is.
+///
+/// The profile is compared every `span` seconds. It is steady when the change
+/// still to come, extrapolated from how fast the changes shrink, is below 1e-5
+/// of the wall concentration.
+fn settle_spatial3d<D: EdgeDiffuser + ?Sized>(
+    solver: &mut SpatialSsa3,
+    substrate: usize,
+    wall_count: f64,
+    span: f64,
+    step: f64,
+    mut diffusion: Option<&mut D>,
+    steps: &mut usize,
+) -> Result<bool, SpatialError3> {
+    const MAX_SPANS: usize = 200;
+    let profile = |solver: &SpatialSsa3| -> Vec<f64> {
+        let grid = solver.grid();
+        (0..grid.cells())
+            .map(|index| {
+                let counts = solver.counts(grid.cell_of(index));
+                counts.map_or(0.0, |counts| counts[substrate] as f64)
+            })
+            .collect()
+    };
+    // Whole molecules cannot settle closer than a couple of counts.
+    const ROUNDING: f64 = 2.0;
+    let tolerance = (1e-5 * wall_count).max(ROUNDING);
+    let mut previous = profile(solver);
+    let mut last_change = f64::INFINITY;
+    for _ in 0..MAX_SPANS {
+        let end = solver.time() + span;
+        let report = solver.run_with_diffuser(end, step, diffusion.as_deref_mut())?;
+        *steps += report.steps.len();
+        let current = profile(solver);
+        let change = (current.iter().zip(&previous))
+            .map(|(now, before)| (now - before).abs())
+            .fold(0.0, f64::max);
+        let ratio = change / last_change;
+        if change <= ROUNDING
+            || (change <= tolerance && change * ratio <= tolerance * (1.0 - ratio))
+        {
+            return Ok(true);
+        }
+        previous = current;
+        last_change = change;
+    }
+    Ok(false)
+}
+
 /// Runs a 3D reaction module on the 3D spatial compartment solver.
 ///
 /// In [`SpatialEngine::Exact`] the run uses the solver's continuum hybrid limit
@@ -5608,11 +5756,10 @@ fn execute_reaction_spatial3d(
     let volume = grid.cell_volume();
     let species = config.network.species_count();
     let active = config.network.clone().with_buffers(&config.buffered);
-    let mut solver = match engine {
-        SpatialEngine::Exact => SpatialSsa3::with_threshold(active, grid.clone(), SEED, 1),
-        SpatialEngine::Tau => SpatialSsa3::new(active, grid.clone(), SEED),
-    }
-    .map_err(|error| format!("spatial 3D solver rejected the grid: {error}"))?;
+    let rejected = |error| format!("spatial 3D solver rejected the grid: {error}");
+    // The steady state is found in the continuum limit for both engines.
+    let mut solver =
+        SpatialSsa3::with_threshold(active.clone(), grid.clone(), SEED, 1).map_err(rejected)?;
     let initial = config
         .initial_concentrations
         .iter()
@@ -5633,18 +5780,17 @@ fn execute_reaction_spatial3d(
     let mut permeability = vec![0.0; species];
     outside[config.substrate] = config.wall_value * AVOGADRO;
     permeability[config.substrate] = config.permeability;
+    let wall = Wall::Permeable {
+        outside,
+        permeability,
+    };
+    let refused = |error| format!("spatial 3D solver rejected the capillary wall: {error}");
     solver
-        .set_wall(
-            WallSide3::Left,
-            Wall::Permeable {
-                outside,
-                permeability,
-            },
-        )
-        .map_err(|error| format!("spatial 3D solver rejected the capillary wall: {error}"))?;
+        .set_wall(WallSide3::Left, wall.clone())
+        .map_err(refused)?;
 
     let max_dt = grid.max_stable_dt().min(solver.wall_max_dt());
-    let dt = config.cfl.max_courant * max_dt;
+    let dt = (config.cfl.max_courant * max_dt).min(solver.continuum_max_dt());
     if !(dt.is_finite() && dt > 0.0) {
         return Err("the spatial 3D solver has no stable time step".to_string());
     }
@@ -5653,15 +5799,29 @@ fn execute_reaction_spatial3d(
     let domain_length = grid.cells_x() as f64 * grid.spacing();
     let relaxation =
         rate_scale + config.diffusivity * (std::f64::consts::PI / (2.0 * domain_length)).powi(2);
-    let warmup_seconds = 2.0 / relaxation;
-    let warmup = match engine {
-        SpatialEngine::Exact => {
-            solver.run_with_diffuser(warmup_seconds, dt, diffusion.as_deref_mut())
-        }
-        SpatialEngine::Tau => solver.run_tau(warmup_seconds, dt),
+    let (mut warmup_steps, warmup_converged) = warm_up_spatial3d(
+        &mut solver,
+        config.substrate,
+        config.wall_value * AVOGADRO * volume,
+        1.0 / relaxation,
+        dt,
+        diffusion.as_deref_mut(),
+    )?;
+    if engine == SpatialEngine::Tau {
+        // Start the leaps from the settled counts, then let them develop their
+        // own fluctuations.
+        let mut leaping = SpatialSsa3::new(active, grid.clone(), SEED).map_err(rejected)?;
+        leaping
+            .seed_like(&solver)
+            .map_err(|error| format!("spatial 3D solver rejected the steady state: {error}"))?;
+        leaping.set_wall(WallSide3::Left, wall).map_err(refused)?;
+        solver = leaping;
+        warmup_steps += solver
+            .run_tau(2.0 / relaxation, dt)
+            .map_err(|error| format!("spatial 3D warm-up failed: {error}"))?
+            .steps
+            .len();
     }
-    .map_err(|error| format!("spatial 3D warm-up failed: {error}"))?;
-    let warmup_steps = warmup.steps.len();
     solver.reset_statistics();
 
     let totals_start = solver.species_totals();
@@ -5843,6 +6003,7 @@ fn execute_reaction_spatial3d(
         reaction_spatial3d: Some(ReactionSpatial3DOutcome {
             engine,
             warmup_steps,
+            warmup_converged,
             before,
             after,
             inflow,
@@ -5876,6 +6037,7 @@ fn execute_reaction_spatial3d(
 }
 
 /// Fits an exponential decay length to a column-averaged concentration profile.
+/// Infinite when the profile does not decay.
 fn fit_diffusion_length(profile: &[f64], spacing: f64) -> Result<f64, String> {
     if profile.len() < 3 {
         return Err("the tissue profile is too short to fit a diffusion length".to_string());
@@ -5916,7 +6078,8 @@ fn fit_diffusion_length(profile: &[f64], spacing: f64) -> Result<f64, String> {
         variance += (x - mean_x) * (x - mean_x);
     }
     if covariance >= 0.0 || variance <= 0.0 {
-        return Err("the tissue oxygen profile does not decay away from the wall".to_string());
+        // With nothing to consume the oxygen, the steady profile is flat.
+        return Ok(f64::INFINITY);
     }
     Ok(-spacing / (covariance / variance))
 }
@@ -6084,30 +6247,6 @@ where
     Ok((next, primary_balance, consumed))
 }
 
-/// Each reaction has one extent for all participants. Its rate law may
-/// depend on only one of the necessary reactants.
-fn limit_extent(
-    reaction: &Reaction,
-    buffered: &[usize],
-    requested: f64,
-    concentration: impl Fn(usize) -> f64,
-) -> f64 {
-    if reaction
-        .substrates()
-        .iter()
-        .any(|&(kind, n)| n > 0 && concentration(kind) == 0.0)
-    {
-        return 0.0;
-    }
-    let mut extent = requested;
-    for &(kind, delta) in reaction.net() {
-        if delta < 0 && !buffered.contains(&kind) {
-            extent = extent.min(concentration(kind) / -delta as f64);
-        }
-    }
-    extent
-}
-
 /// Implicit Euler for the primary substrate, limited by all finite co-reactants.
 fn react_single_michaelis_menten(
     config: &ReactionConfig,
@@ -6115,7 +6254,8 @@ fn react_single_michaelis_menten(
     dt: f64,
     total_extent: &mut KahanSum,
 ) -> Result<f64, String> {
-    let reaction = &config.network.reactions()[config.reaction_index];
+    let active = config.network.clone().with_buffers(&config.buffered);
+    let reaction = &active.reactions()[config.reaction_index];
     let coefficient = -config.substrate_delta as f64;
     let volume = config.grid.volume();
     let mut consumed = 0.0;
@@ -6134,7 +6274,7 @@ fn react_single_michaelis_menten(
         }
         let updated = (0.5 * (-a + discriminant.sqrt())).clamp(0.0, old);
         let requested = (old - updated) / coefficient;
-        let extent = limit_extent(reaction, &config.buffered, requested, cell);
+        let extent = limit_extent(reaction, requested, cell);
         // Preserve the implicit root when the co-reactants are plentiful.
         let updated = if extent < requested {
             old - extent * coefficient
@@ -6155,15 +6295,8 @@ fn react_single_michaelis_menten(
     Ok(consumed)
 }
 
-/// Largest `h * speed` of a reaction substep; see [`reaction_speed`].
-const REACTION_STEP_LIMIT: f64 = 0.1;
-/// Substeps one cell may take per operator step before the kinetics are
-/// reported as too stiff for the explicit integrator.
-const MAX_REACTION_SUBSTEPS: usize = 100_000;
-
 /// The general path for a multi-reaction network: every cell advances the
-/// whole network with sub-stepped RK4, each substep sized from the cell's own
-/// concentrations.
+/// whole network with the sub-stepped kinetics of [`Kinetics`].
 fn react_network(
     config: &ReactionConfig,
     next: &mut [Scalar2D],
@@ -6172,7 +6305,10 @@ fn react_network(
 ) -> Result<f64, String> {
     let species_count = config.network.species_count();
     let volume = config.grid.volume();
+    let active = config.network.clone().with_buffers(&config.buffered);
     let mut cell = vec![0.0; species_count];
+    let mut kinetics = Kinetics::new(&active);
+    let mut advanced = vec![0.0; active.reactions().len()];
     let mut consumed = 0.0;
 
     for (i, j) in config.region.cells() {
@@ -6180,22 +6316,12 @@ fn react_network(
             cell[species] = next[species].value(i as isize, j as isize);
         }
         let before_primary = cell[config.substrate];
-        config
-            .network
-            .check_state(&cell)
+        advanced.fill(0.0);
+        kinetics
+            .advance(&mut cell, dt, config.wall_value, &mut advanced)
             .map_err(|error| error.to_string())?;
-        let mut remaining = dt;
-        let mut substeps = 0;
-        while remaining > 0.0 {
-            substeps += 1;
-            let h = reaction_substep(config, &cell, remaining)?;
-            if substeps > MAX_REACTION_SUBSTEPS || h < dt / MAX_REACTION_SUBSTEPS as f64 {
-                return Err(format!(
-                    "the reactions are too stiff for explicit substepping over a {dt} s step; refine the grid to shorten it"
-                ));
-            }
-            rk4_step(config, &mut cell, h, extents)?;
-            remaining -= h;
+        for (total, extent) in extents.iter_mut().zip(&advanced) {
+            total.add(extent * volume);
         }
         for species in 0..species_count {
             next[species].set_value(i, j, cell[species]);
@@ -6204,132 +6330,6 @@ fn react_network(
     }
 
     Ok(consumed)
-}
-
-/// Upper bound, `1/s`, on how fast the kinetics respond at `state`: the
-/// Gershgorin bound on the Jacobian of `dc/dt` over the unbuffered species.
-/// A rate constant alone says nothing for reactions above first order.
-fn reaction_speed(config: &ReactionConfig, state: &[f64]) -> f64 {
-    let network = &config.network;
-    // Derivatives are taken no closer to zero than this, which bounds them
-    // for rate laws that are steep there.
-    let floor = 1e-6 * state.iter().copied().fold(config.wall_value, f64::max);
-    let mut gradient = vec![0.0; network.reactions().len()];
-    let mut point = state.to_vec();
-    for species in 0..state.len() {
-        let at = state[species].max(floor);
-        let delta = 1e-6 * at;
-        if config.buffered.contains(&species) || delta <= 0.0 {
-            continue;
-        }
-        point[species] = at;
-        let base = network.reaction_rates(&point);
-        point[species] = at + delta;
-        let shifted = network.reaction_rates(&point);
-        point[species] = state[species];
-        for ((sum, high), low) in gradient.iter_mut().zip(shifted).zip(base) {
-            *sum += (high - low).abs() / delta;
-        }
-    }
-    (0..state.len())
-        .filter(|species| !config.buffered.contains(species))
-        .map(|species| {
-            network
-                .reactions()
-                .iter()
-                .zip(&gradient)
-                .map(|(reaction, gradient)| {
-                    reaction.delta(species).unsigned_abs() as f64 * gradient
-                })
-                .sum::<f64>()
-        })
-        .fold(0.0, f64::max)
-}
-
-/// The next substep from `state`, at most `remaining`. It has to resolve the
-/// kinetics where it starts and where an Euler predictor ends, so that a
-/// reactant which builds up within the step cannot outrun it.
-fn reaction_substep(config: &ReactionConfig, state: &[f64], remaining: f64) -> Result<f64, String> {
-    let fitted = |speed: f64| {
-        let count = (remaining / (REACTION_STEP_LIMIT / speed)).ceil();
-        if count > 1.0 {
-            remaining / count
-        } else {
-            remaining
-        }
-    };
-    let speed = reaction_speed(config, state);
-    if !speed.is_finite() {
-        return Err("non-finite reaction rate".to_string());
-    }
-    let mut h = fitted(speed);
-    let rates = config.network.reaction_rates(state);
-    let mut predicted = state.to_vec();
-    // Halving reaches the starting state, where the bound holds.
-    for _ in 0..64 {
-        predicted.copy_from_slice(state);
-        apply_extents(config, &mut predicted, &rates, h, None)?;
-        let ahead = reaction_speed(config, &predicted);
-        if h * ahead <= 2.0 * REACTION_STEP_LIMIT {
-            break;
-        }
-        h = fitted(ahead).min(0.5 * h);
-    }
-    Ok(h)
-}
-
-/// Apply `rates * dt` to `values`, one bounded extent per reaction.
-/// Independently clipping species would retain products of reactions that
-/// could not take place.
-fn apply_extents(
-    config: &ReactionConfig,
-    values: &mut [f64],
-    rates: &[f64],
-    dt: f64,
-    mut totals: Option<&mut [KahanSum]>,
-) -> Result<(), String> {
-    let network = &config.network;
-    for (r, reaction) in network.reactions().iter().enumerate() {
-        let requested = rates[r] * dt;
-        if !requested.is_finite() {
-            return Err("non-finite reaction extent".to_string());
-        }
-        let extent = limit_extent(reaction, &config.buffered, requested, |s| values[s]);
-        for &(kind, delta) in reaction.net() {
-            if !config.buffered.contains(&kind) {
-                values[kind] = (values[kind] + delta as f64 * extent).max(0.0);
-            }
-        }
-        if let Some(sums) = totals.as_deref_mut() {
-            sums[r].add(extent * config.grid.volume());
-        }
-    }
-    network
-        .check_state(values)
-        .map_err(|error| error.to_string())
-}
-
-/// One classical Runge-Kutta step in reaction extents, bounded at the
-/// intermediate stages too.
-fn rk4_step(
-    config: &ReactionConfig,
-    state: &mut [f64],
-    h: f64,
-    extents: &mut [KahanSum],
-) -> Result<(), String> {
-    let network = &config.network;
-    let mut stage = vec![0.0; state.len()];
-    let mut rates = network.reaction_rates(state);
-    let mut combined = rates.clone();
-    for (step, weight) in [(0.5, 2.0), (0.5, 2.0), (1.0, 1.0)] {
-        stage.copy_from_slice(state);
-        apply_extents(config, &mut stage, &rates, step * h, None)?;
-        rates = network.reaction_rates(&stage);
-        for (sum, rate) in combined.iter_mut().zip(&rates) {
-            *sum += weight * rate;
-        }
-    }
-    apply_extents(config, state, &combined, h / 6.0, Some(extents))
 }
 
 fn max_change(before: &Scalar2D, after: &Scalar2D, region: &Region) -> f64 {
@@ -7231,6 +7231,9 @@ impl Report<'_> {
         writeln!(f, "simulated seconds: {:?}", outcome.simulated_seconds)?;
         writeln!(f, "max CFL: {:?}", outcome.max_courant)?;
         writeln!(f, "steady-state warm-up steps: {}", spatial.warmup_steps)?;
+        if !spatial.warmup_converged {
+            writeln!(f, "steady-state warm-up: the profile did not settle")?;
+        }
         writeln!(f, "O2 molecules before: {}", spatial.before)?;
         writeln!(f, "O2 inflow through wall: {} molecules", spatial.inflow)?;
         writeln!(f, "O2 outflow through wall: {} molecules", spatial.outflow)?;
@@ -8764,6 +8767,10 @@ pub fn to_json(outcome: &Outcome, config: &Config) -> String {
                 json_number(spatial.diffusion_error)
             ));
             out.push_str(&format!("  \"warmup_steps\": {},\n", spatial.warmup_steps));
+            out.push_str(&format!(
+                "  \"warmup_converged\": {},\n",
+                spatial.warmup_converged
+            ));
             out.push_str("  \"species_totals\": {");
             for (index, (name, total)) in spatial
                 .species_names

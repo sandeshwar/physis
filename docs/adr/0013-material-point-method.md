@@ -26,7 +26,9 @@ workspace dependency line. `physis-discir` already owns `Grid3D` (a cell-centred
 cuboid with a ghost ring), and MPM nodes are the corners of that same lattice, so
 the crate reuses it rather than introducing a second grid convention: the walls
 of an MPM body are the six faces of the cuboid the finite-volume solver already
-uses.
+uses. The transfer adds a ring of nodes outside those faces. A point within
+half a cell of a face needs them: without them its weights had to be cut and
+rescaled, and its velocity gradient was off by up to a factor of two.
 
 ## Decision
 
@@ -44,7 +46,7 @@ Modules:
 | `viscoelastic` | `Viscoelastic` objective standard linear solid (reference-frame Maxwell branch, free energy + viscous dissipation), `ViscoelasticBody` |
 | `plasticity` | `J2Plasticity` return mapping with linear isotropic hardening, `PlasticBody`, energy ledger |
 | `damage` | scalar crack-band damage `d ∈ [0, 1]`, fracture-energy calibration, tensile equivalent invariant, `FractureBody`, grips and grip-work ledger |
-| `plastic_damage` | coupled J2 plasticity with a damage-softened yield surface and one shared dissipation ledger, `PlasticDamageBody` |
+| `plastic_damage` | coupled J2 plasticity on the effective stress, degraded by damage, and one shared dissipation ledger, `PlasticDamageBody` |
 | `resample` | particle splitting for over-resolved material points, `ResampledMpm` |
 | `coupling` | two-way drag coupling between MPM bodies and `physis_discir::flow3d::Flow3D` |
 | `solver` | `Mpm` step, `MpmConfig`, `StepReport` |
@@ -114,7 +116,8 @@ gradient that is constant over the step. Particles are updated with
 
 1. **P2G** — scatter mass (exact), momentum and internal force
    `f_i = -Σ_p V_p⁰ τ_p ∇w_ip`.
-2. **Grid update** — `v_i = (p_i + dt f_i)/m_i + dt g`, then walls.
+2. **Grid update** — `v_i = (p_i + dt f_i)/m_i + dt g`, then walls, which also hold
+   the nodes outside them.
 3. **G2P** — gather velocity, velocity gradient, and (APIC) the affine matrix
    `C_p = Σ w v_i (x_i - x_p)ᵀ · diag(Σ w (x_i - x_p)²)⁻¹`; advect `x` and `F`.
 4. **Report** — momentum `Σ m v`, kinetic/elastic/gravitational energies, the
@@ -335,6 +338,28 @@ Details:
   Plastic bar: gross work `1.4644e-2 J` (`ΔK = 9.5933e-4` + override
   `1.3685e-2`), closure range `[-1.912e-4, -1.742e-5] J`; the material-point
   plastic ledger closes to `[-8.87e-5, -1.29e-8] J/m³`.
+
+#### Fracture energy of a crack
+
+The law gives each unit of volume `G_c/ℓ_c`, so a crack costs `G_c` per area
+only if the failed volume per area is `ℓ_c`. The damage is local, and nothing
+ties the width of the failed zone to `ℓ_c`: it is one or two layers of material
+points, each costing about `G_c Δ/ℓ_c` for a spacing `Δ`. Measured on slowly
+pulled bars, with `D` the dissipated energy and `2 G_c/f_t` the full opening:
+
+- With `ℓ_c = Δ`, the default, two layers failed in nearly every run and
+  `D/(G_c A)` was 2.2 to 2.6 at openings of 0.25 to 0.8 spacings. Where a
+  single layer failed it was 1.2.
+- A larger `ℓ_c` lowers the energy in proportion: 0.60 at `2Δ` and 0.30 at `4Δ`
+  where it was 1.20 at `Δ`. A fixed `ℓ_c` therefore depends on the mesh.
+- The full opening must stay below the spacing. Beyond it, material points lose
+  contact before any of them has failed. A fixed material gave 1.96, 0.90 and
+  0.44 at openings of 0.8, 1.6 and 3.2 spacings.
+
+So `G_c` sets the energy of a crack to within a factor of about 2.5 at best. The
+language prints a warning when `ℓ_c` is not the spacing or the opening exceeds
+it. An energy that does not depend on the mesh or on the number of failed layers
+needs a non-local or phase-field model.
 
 ## Alternatives rejected
 

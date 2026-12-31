@@ -110,3 +110,42 @@ fn detects_singular_nonfinite_and_unconverged_problems() {
         .is_err()
     );
 }
+
+/// Insulated walls and charge up to them keep the second-order accuracy.
+#[test]
+fn insulated_walls_are_second_order() {
+    use std::f64::consts::PI;
+    // -lap(V) = rho/eps with V = cos(pi x) cos(pi z) sinh(pi y) + y^2.
+    let exact = |x: f64, y: f64, z: f64| (PI * x).cos() * (PI * z).cos() * (PI * y).sinh() + y * y;
+    let error = |n: usize| {
+        let h = 1.0 / (n - 1) as f64;
+        let at = |[i, j, k]: [usize; 3]| (i as f64 * h, j as f64 * h, k as f64 * h);
+        let solution = solve(
+            [n, n, n],
+            h,
+            1.0,
+            |index| {
+                let (x, y, z) = at(index);
+                if index[1] == 0 || index[1] == n - 1 {
+                    return Electrode(exact(x, y, z));
+                }
+                let wave = (PI * x).cos() * (PI * z).cos() * (PI * y).sinh();
+                Charge(EPSILON_0 * (PI * PI * wave - 2.0))
+            },
+            1e-11,
+            10_000,
+        )
+        .unwrap();
+        let mut worst: f64 = 0.0;
+        for (i, v) in solution.voltage.iter().enumerate() {
+            let (x, y, z) = at([i % n, i / n % n, i / (n * n)]);
+            worst = worst.max((v - exact(x, y, z)).abs());
+        }
+        worst
+    };
+    let errors = [9, 17, 33].map(error);
+    for pair in errors.windows(2) {
+        let order = (pair[0] / pair[1]).log2();
+        assert!(order > 1.8, "order {order}, errors {errors:?}");
+    }
+}

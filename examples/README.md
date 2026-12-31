@@ -115,9 +115,9 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015790723704268678
+max CFL: 0.01579072368769409
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
-sphere mean temperature: 598.9964179614605 K
+sphere mean temperature: 598.9964179614581 K
 water mean temperature: 293.1517366517497 K
 ```
 
@@ -177,7 +177,7 @@ the run takes 32 steps and reaches 599.5167872880277 K in the sphere and
 `gravity`, `vel` or `omega` translates and rotates through the grid. With
 `--backend gpu` the 3D thermal
 step runs on the Metal device (`backend: gpu (metal)`), agrees with the CPU
-sphere mean to `4.8e-15` relative, and keeps the relative energy drift at
+sphere mean to `3.8e-16` relative, and keeps the relative energy drift at
 `3.9e-16`; at 96³ it takes 0.091 s against 0.340 s for the CPU (release). A 3D
 coupled flow run uses the device projection and coupled advection–diffusion at
 32,768 cells or more and stays on the host below with a note.
@@ -195,7 +195,7 @@ simulated seconds: 5.0
 max CFL: 0.5
 mass drift: 0.0 (relative 0.0)
 energy drift: 3.814697265625e-6 (relative 3.8952375049298194e-16)
-sphere mean temperature: 598.3089873403524 K
+sphere mean temperature: 598.3089873403551 K
 water mean temperature: 293.15009736380557 K
 ```
 
@@ -217,23 +217,23 @@ backend: cpu (spatial 3D)
 spatial engine: exact
 spatial solver: spatial3d continuum bridge (threshold 1 molecule)
 steps: 605
-simulated seconds: 5.000000000000327
+simulated seconds: 4.999999999996021
 max CFL: 0.1
-steady-state warm-up steps: 1664
-O2 molecules before: 32657232962
-O2 inflow through wall: 22042624058 molecules
+steady-state warm-up steps: 4079
+O2 molecules before: 32705054912
+O2 inflow through wall: 19931239680 molecules
 O2 outflow through wall: 0 molecules
-O2 consumed by respiration: 20405182842 molecules
-O2 molecules after: 34294674178
+O2 consumed by respiration: 19931116416 molecules
+O2 molecules after: 32705178176
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1529831093270558e-7 mol/(m² s)
-min tissue O2: 0.0001599389867286212 mol/m³
-mean tissue O2: 0.0017427291709405954 mol/m³
-diffusion length: 0.00011997793066431172 m (analytic lambda 0.00012598815766974242 m, error 4.77%)
+O2 wall flux: 1.042542967594135e-7 mol/(m² s)
+min tissue O2: 0.00025633120445496776 mol/m³
+mean tissue O2: 0.0016972888144443446 mol/m³
+diffusion length: 0.00012926306828486194 m (analytic lambda 0.00012598815766974242 m, error 2.60%)
 ```
 
 The oxygen ledger closes in whole molecules, and the measured diffusion length
-is 4.77% from the analytic value. This 1,024-cell example stays on the CPU.
+is 2.60% from the analytic value. This 1,024-cell example stays on the CPU.
 At 65,536 cells or more, `--backend gpu` runs the hybrid solver's continuum
 diffusion step on the GPU. Reactions, wall exchange and stochastic sampling
 stay on the CPU.
@@ -241,7 +241,7 @@ stay on the CPU.
 `--spatial-tau` runs the same example with every cell stochastic and
 tau-leaped rather than at the default exact hybrid limit. The integer ledger
 still closes exactly, and the extra sampling noise widens the diffusion-length
-error to 5.63%.
+error to 2.65%.
 
 ```sh
 cargo run --quiet -p physis-cli -- run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu
@@ -257,17 +257,17 @@ spatial solver: spatial3d tau-leaping (all cells stochastic)
 steps: 605
 simulated seconds: 5.000000000000327
 max CFL: 0.1
-steady-state warm-up steps: 1664
-O2 molecules before: 32454000258
-O2 inflow through wall: 61177445945 molecules
-O2 outflow through wall: 39275918724 molecules
-O2 consumed by respiration: 20276642346 molecules
-O2 molecules after: 34078885133
+steady-state warm-up steps: 5743
+O2 molecules before: 32623103845
+O2 inflow through wall: 48864679926 molecules
+O2 outflow through wall: 28980243113 molecules
+O2 consumed by respiration: 19889825550 molecules
+O2 molecules after: 32617715108
 O2 integer balance: before + inflow - outflow - consumed - after = 0 (exact: true)
-O2 wall flux: 1.1456027598091214e-7 mol/(m² s)
-min tissue O2: 0.00015380201495682094 mol/m³
-mean tissue O2: 0.0017317255524815422 mol/m³
-diffusion length: 0.00011889276242813098 m (analytic lambda 0.00012598815766974242 m, error 5.63%)
+O2 wall flux: 1.0400948509371939e-7 mol/(m² s)
+min tissue O2: 0.00025585759223438833 mol/m³
+mean tissue O2: 0.001692876836842195 mol/m³
+diffusion length: 0.00012933308728009722 m (analytic lambda 0.00012598815766974242 m, error 2.65%)
 ```
 
 The tiled 2D conduction run:
@@ -405,7 +405,7 @@ cargo run --quiet -p physis-cli -- run examples/soft_block_2d.phys
 <!-- examples-mpm-run-output: docs_snippets.rs checks these lines -->
 
 ```text
-grid: 8 x 8 x 4 cells (0.05 m per cell)
+grid: 8 x 8 x 8 cells (0.05 m per cell)
 backend: cpu (mpm)
 body: Block (material Steel)
 particles: 64

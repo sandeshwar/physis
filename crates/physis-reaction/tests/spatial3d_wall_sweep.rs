@@ -129,14 +129,14 @@ fn solve_tridiagonal(lower: &[f64], diag: &[f64], upper: &[f64], rhs: &[f64]) ->
 /// Exact first-order steady profile on the solver's own lattice.
 ///
 /// Cell `i` balances first-order loss `RATE · cᵢ` against the face flux
-/// `D·A·(cᵢ₋₁ − cᵢ)/h`, cell `0` also balances the wall flux `p·A·(c_out − c₀)`
-/// and the last cell has no flux through its far face. That is the linear
+/// `D·A·(cᵢ₋₁ − cᵢ)/h`, cell `0` also balances the wall flux `P·A·(c_out − c₀)`,
+/// with `P` the permeability from the reservoir to the cell centre, and the last cell has no flux through its far face. That is the linear
 /// system the stochastic master equation averages to, so it is the analytic
 /// reference for the simulated flux.
-fn discrete_profile(p: f64) -> Vec<f64> {
+fn discrete_profile(to_centre: f64) -> Vec<f64> {
     let n = CELLS_X;
     let kappa = RATE * SPACING * SPACING / DIFFUSIVITY;
-    let beta = p * SPACING / DIFFUSIVITY;
+    let beta = to_centre * SPACING / DIFFUSIVITY;
     let mut lower = vec![0.0; n];
     let mut diag = vec![0.0; n];
     let mut upper = vec![0.0; n];
@@ -154,16 +154,23 @@ fn discrete_profile(p: f64) -> Vec<f64> {
     solve_tridiagonal(&lower, &diag, &upper, &rhs)
 }
 
-/// Flux through the wall at the discrete steady state, molecules/(m² s).
-fn discrete_flux(p: f64) -> f64 {
-    p * (OUTSIDE - discrete_profile(p)[0])
+/// Wall permeability in series with the half cell behind it.
+fn to_centre(p: f64) -> f64 {
+    1.0 / (1.0 / p + SPACING / (2.0 * DIFFUSIVITY))
 }
 
-/// The `p → ∞` limit of the same lattice: wall cell pinned at `c_out`, so the
+/// Flux through the wall at the discrete steady state, molecules/(m² s).
+fn discrete_flux(p: f64) -> f64 {
+    to_centre(p) * (OUTSIDE - discrete_profile(to_centre(p))[0])
+}
+
+/// The `p → ∞` limit of the same lattice: the wall face held at `c_out`, so the
 /// supply is exactly the first-order consumption `RATE · Σ cᵢ`.
 fn fixed_concentration_flux() -> f64 {
     let (_, slab) = first_order_constants();
-    RATE * discrete_profile(1.0e12 * slab).iter().sum::<f64>()
+    RATE * discrete_profile(to_centre(1.0e12 * slab))
+        .iter()
+        .sum::<f64>()
 }
 
 /// Seeds every cell of the 3D slab with the `x`-profile, rounded to molecules.
@@ -254,7 +261,7 @@ fn permeability_sweep_is_monotone_and_saturates_at_the_fixed_concentration_limit
         let p = factor * slab;
         let mut solver = SpatialSsa3::with_threshold(tissue(), slab_grid(), SEED, 1).unwrap();
         solver.set_wall(WallSide3::Left, capillary(p)).unwrap();
-        let profile = discrete_profile(p);
+        let profile = discrete_profile(to_centre(p));
         let (flux, report) = steady_wall_flux(&mut solver, &profile, 1_000.0, window, dt);
         let analytic = discrete_flux(p);
         eprintln!(
@@ -310,8 +317,8 @@ fn permeability_sweep_is_monotone_and_saturates_at_the_fixed_concentration_limit
         "the sweep must span from permeability-limited to saturated: {fluxes:?}"
     );
 
-    // The `p → ∞` limit the sweep approaches is the pinned Dirichlet plane:
-    // hold every cell of the `x = 0` plane at `c_out` and count the oxygen the
+    // A pinned plane holds the cell centres rather than the face at a
+    // concentration: hold every cell of the `x = 0` plane at `c_out` and count the oxygen the
     // rest of the tissue burns. A pinned cell does not react, so what crosses
     // its inner face is the consumption downstream of it.
     let mut pinned = SpatialSsa3::with_threshold(tissue(), slab_grid(), SEED, 1).unwrap();
@@ -330,7 +337,7 @@ fn permeability_sweep_is_monotone_and_saturates_at_the_fixed_concentration_limit
     let interface = RATE * dirichlet[1..].iter().sum::<f64>();
     let pin_gap = (pin_flux - interface).abs() / interface;
     eprintln!(
-        "3D pinned Dirichlet wall plane (the p → ∞ limit): {pin_flux:.4} molecules/(m² s) \
+        "3D pinned Dirichlet plane: {pin_flux:.4} molecules/(m² s) \
          crosses the inner face vs analytic {interface:.4} downstream of the pinned plane, \
          gap {:.2}%",
         100.0 * pin_gap
@@ -345,7 +352,7 @@ fn permeability_sweep_is_monotone_and_saturates_at_the_fixed_concentration_limit
 fn first_order_slab_matches_the_discrete_lattice_analytic_in_3d() {
     let (_, slab) = first_order_constants();
     let p = slab;
-    let profile = discrete_profile(p);
+    let profile = discrete_profile(to_centre(p));
     let mut solver =
         SpatialSsa3::with_threshold(first_order_tissue(), slab_grid(), SEED, 1).unwrap();
     solver.set_wall(WallSide3::Left, capillary(p)).unwrap();
@@ -366,5 +373,11 @@ fn first_order_slab_matches_the_discrete_lattice_analytic_in_3d() {
         relative < 0.01,
         "3D first-order wall flux {flux} vs analytic {analytic}: {:.3}% error",
         100.0 * relative
+    );
+    // The wall in series with the slab, with no lattice in it at all.
+    let continuum = series_flux(p, slab);
+    assert!(
+        (flux - continuum).abs() < 0.01 * continuum,
+        "3D first-order wall flux {flux} vs continuum {continuum}"
     );
 }

@@ -900,12 +900,17 @@ The required declarations are:
 - a `pos` property giving the box centre.
 
 The named material needs a density, `rho` or `rho0`, in kg/m³. Young's modulus
-(`E` or `youngs`) and Poisson ratio (`nu` or `poisson`) are optional and fall
-back to the MPM defaults. Optional body properties are `spacing` (material-point
+(`E`, `youngs` or `youngs_modulus`) and Poisson ratio (`nu`, `poisson` or
+`poisson_ratio`) are optional and fall back to the MPM defaults. Thermal and
+viscous properties of a shared material are ignored with a note; any other
+material property is an error, as are two spellings of the same one. Optional body properties are `spacing` (material-point
 spacing), `gravity` (released translation) and `vel` (initial particle
 velocity). A `Box2D` body is extruded out of plane to a slab whose depth is the
 smaller in-plane extent. The module also needs one `Volume2D` or `Volume3D`
-domain and one `solve` block.
+domain and one `solve` block. The faces of the domain are open unless the
+domain has the attribute `boundary: free_slip` or `boundary: no_slip`, and a body that leaves the domain ends the run with an error. `physis run`
+rejects a module with other bodies, populations or reactions, which this path
+would not run.
 
 A `fluid` body property couples a `SoftBody` two-way to a 3D incompressible
 flow, whether the body is elastic, J2 plastic or damaging:
@@ -943,20 +948,22 @@ The inelastic model is also selected by body properties:
 - `fracture_strength` (aliases `tensile_strength`, `f_t`) in Pa and
   `fracture_energy` (alias `G_c`) in J/m² select scalar tensile damage and must
   be declared together; optional `fracture_band` (aliases `crack_band`,
-  `band_width`) in m sets the crack-band width (default `spacing`).
+  `band_width`) in m sets the crack-band width (default `spacing`). A crack
+  dissipates close to `G_c` per area only when the band equals the spacing and
+  the full opening `2 G_c / f_t` is below it. The run warns otherwise (see
+  [the limits of the damage model](adr/0013-material-point-method.md#fracture-energy-of-a-crack)).
 - `grip_velocity` (alias `pull_velocity`) in m/s moves the two end layers
   apart at the declared speed and requires a plasticity or damage model;
   optional `load_axis` is `x`, `y` or `z` (default: the longest extent).
 
 The text-like body properties `title`, `label`, `name`, `description`, `units`
-and `formula` need a string or identifier. Unknown body properties remain
-uninterpreted.
+and `formula` need a string or identifier. `physis run` rejects any other
+property of a `SoftBody`.
 
 Declaring both a `yield_stress` and a `fracture_strength`/`fracture_energy`
 pair selects the combined plastic-damage model: the J2 return map runs on the
-effective elastic stress with the yield surface softened by `(1 − d)`, and
-scalar damage degrades the returned stress by the same factor, with one shared
-dissipation ledger.
+effective elastic stress, and scalar damage degrades the returned stress, and
+so the apparent yield stress, by `(1 − d)`, with one shared dissipation ledger.
 
 ```phys
 body Bar : SoftBody<Steel> {
@@ -1550,7 +1557,7 @@ cover.
   keeps them on the host below with a note; the device field is read back only
   at census, and a fixed-concentration (Dirichlet) wall also runs on the device
   with the same boundary ledger. The 3D conduction thermal step also runs on the device
-  at 65,536 cells or more, agreeing with the CPU sphere mean to `4.8e-15`
+  at 65,536 cells or more, agreeing with the CPU sphere mean to `3.8e-16`
   relative with a `3.9e-16` relative energy drift; the 3D coupled path
   uses the device momentum prediction, Brinkman penalization, projection and
   thermal diffusion at 32,768 cells or more and stays on the host below with a

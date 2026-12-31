@@ -102,7 +102,8 @@ struct Summary {
     min: f64,
     max: f64,
     mean: f64,
-    initial_integral: f64,
+    /// Absent for a derived field, which has no state of its own.
+    initial_integral: Option<f64>,
     integral: f64,
 }
 
@@ -599,7 +600,7 @@ pub fn drive_session(
             sink.record(
                 step,
                 session.state().time,
-                &frame(config, &session.state().fields[config.output])?,
+                &frame(config, &session.state().fields, session.state().time)?,
             )?;
         }
     }
@@ -618,27 +619,55 @@ fn solution_from_session(session: &Session<EquationState>) -> physis_equations::
     }
 }
 
+/// The index and name of the field to write: a declared field, or one of the
+/// program's derived fields after them.
+pub fn output_index(program: &physis_equations::Program, name: &str) -> Option<usize> {
+    output_names(program).position(|n| n == name)
+}
+
+fn output_names(program: &physis_equations::Program) -> impl Iterator<Item = &str> {
+    program
+        .field_names()
+        .chain(program.derived().iter().map(|f| f.name.as_str()))
+}
+
+fn output_values<'a>(
+    config: &EquationConfig,
+    values: &'a [Vec<f64>],
+    time: f64,
+) -> Result<Cow<'a, [f64]>, String> {
+    match values.get(config.output) {
+        Some(field) => Ok(Cow::Borrowed(field)),
+        None => config
+            .program
+            .derived_values(config.output - values.len(), values, time)
+            .map(Cow::Owned),
+    }
+}
+
 fn checkpoint_field_list(
-    program: &physis_equations::Program,
-    output: usize,
+    config: &EquationConfig,
     values: &[Vec<f64>],
-) -> Vec<(String, Vec<f64>)> {
+    time: f64,
+) -> Result<Vec<(String, Vec<f64>)>, String> {
+    let program = &config.program;
     let mut fields = Vec::with_capacity(values.len() + 1);
-    fields.push(("values".to_string(), values[output].clone()));
+    let output = output_values(config, values, time)?;
+    fields.push(("values".to_string(), output.into_owned()));
     for (field, field_values) in program.fields().iter().zip(values) {
         fields.push((field.name.clone(), field_values.clone()));
     }
-    fields
+    Ok(fields)
 }
 
 fn attach_session_checkpoint(
     config: &EquationConfig,
     session: &Session<EquationState>,
     outcome: &mut Outcome,
-) {
+) -> Result<(), String> {
     let mut checkpoint = session.checkpoint(
         "physis-equations",
-        checkpoint_field_list(&config.program, config.output, &session.state().fields),
+        checkpoint_field_list(config, &session.state().fields, session.state().time)?,
     );
     // The equations stepper is deterministic and consumes no session
     // RNG; keep the legacy checkpoint `rng_state` of 0 that
@@ -649,6 +678,7 @@ fn attach_session_checkpoint(
         .as_mut()
         .expect("equation results")
         .checkpoint = Some(checkpoint);
+    Ok(())
 }
 
 /// Whether `program` may advance through the session-chunked path
@@ -697,9 +727,18 @@ fn session_eligible(program: &physis_equations::Program) -> bool {
     }
 }
 
-pub fn frame(config: &EquationConfig, values: &[f64]) -> Result<FinalField, String> {
+/// The output field of a solution, whose `values` are indexed by field.
+pub fn frame(
+    config: &EquationConfig,
+    values: &[Vec<f64>],
+    time: f64,
+) -> Result<FinalField, String> {
     let g = config.program.grid();
-    let name = config.program.fields()[config.output].name.clone();
+    let name = output_names(&config.program)
+        .nth(config.output)
+        .ok_or("unknown output field")?
+        .to_owned();
+    let values = output_values(config, values, time)?;
     let [nx, ny, nz] = g.shape;
     let [x, y, z] = g.origin;
     let [hx, hy, hz] = g.spacing;
@@ -731,12 +770,12 @@ pub(crate) fn execute(
         let mut session = Session::new(EquationState::initial(&config.program)?, 0);
         drive_session(config, &mut session, &stepper, cap, sink)?;
         let mut outcome = summarize(config, solution_from_session(&session), "cpu".into())?;
-        attach_session_checkpoint(config, &session, &mut outcome);
+        attach_session_checkpoint(config, &session, &mut outcome)?;
         return Ok(outcome);
     }
     let result = physis_equations::run(&config.program, cap, |step, time, values| {
         if sink.due(step) {
-            sink.record(step, time, &frame(config, &values[config.output])?)?;
+            sink.record(step, time, &frame(config, values, time)?)?;
         }
         Ok(())
     })?;
@@ -771,7 +810,7 @@ pub fn execute_from_state(
         let mut no_frames = crate::simulate::NoFrames;
         drive_session(config, &mut session, &stepper, cap, &mut no_frames)?;
         let mut outcome = summarize(config, solution_from_session(&session), "cpu".into())?;
-        attach_session_checkpoint(config, &session, &mut outcome);
+        attach_session_checkpoint(config, &session, &mut outcome)?;
         return Ok(outcome);
     }
     let result = physis_equations::run_with_initial_at(
@@ -792,7 +831,20 @@ pub fn summarize(
     let volume = config.program.grid().spacing.iter().product::<f64>();
     let mut summaries = Vec::new();
     let active = config.program.active_cells();
-    for (values, &initial_integral) in result.values.iter().zip(&result.initial_integrals) {
+    let derived = (0..config.program.derived().len())
+        .map(|i| {
+            config
+                .program
+                .derived_values(i, &result.values, result.time)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let initial_integrals = result.initial_integrals.iter().copied().map(Some);
+    for (values, initial_integral) in result
+        .values
+        .iter()
+        .chain(&derived)
+        .zip(initial_integrals.chain(std::iter::repeat(None)))
+    {
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         let mut total = KahanSum::new();
@@ -819,7 +871,7 @@ pub fn summarize(
             integral,
         });
     }
-    let final_values = checkpoint_field_list(&config.program, config.output, &result.values);
+    let final_values = checkpoint_field_list(config, &result.values, result.time)?;
     Ok(Outcome {
         backend,
         steps: result.steps,
@@ -843,7 +895,7 @@ pub fn summarize(
             final_values,
             checkpoint: None,
         }),
-        field: Some(frame(config, &result.values[config.output])?),
+        field: Some(frame(config, &result.values, result.time)?),
     })
 }
 
@@ -855,7 +907,8 @@ pub(crate) fn report(
     let p = &config.program;
     let g = p.grid();
     let report = outcome.equations.as_ref().expect("equation results");
-    writeln!(f, "solver: compiled finite volume ({})", report.integrator)?;
+    let (solver, method) = p.solver(report.integrator);
+    writeln!(f, "solver: {solver} ({method})")?;
     writeln!(f, "backend: {}", outcome.backend)?;
     writeln!(
         f,
@@ -872,17 +925,16 @@ pub(crate) fn report(
     writeln!(f, "steps: {}", outcome.steps)?;
     writeln!(f, "simulated seconds: {}", outcome.simulated_seconds)?;
     writeln!(f, "max CFL: {}", outcome.max_courant)?;
-    for (field, summary) in p.fields().iter().zip(&report.fields) {
-        writeln!(
+    for (name, summary) in output_names(p).zip(&report.fields) {
+        write!(
             f,
-            "{} (SI): min {}, mean {}, max {}, integral {} -> {}",
-            field.name,
-            summary.min,
-            summary.mean,
-            summary.max,
-            summary.initial_integral,
-            summary.integral
+            "{name} (SI): min {}, mean {}, max {}, integral ",
+            summary.min, summary.mean, summary.max
         )?;
+        if let Some(initial) = summary.initial_integral {
+            write!(f, "{initial} -> ")?;
+        }
+        writeln!(f, "{}", summary.integral)?;
     }
     Ok(())
 }
@@ -891,18 +943,14 @@ pub(crate) fn json(out: &mut String, config: &EquationConfig, outcome: &Outcome)
     let p = &config.program;
     let g = p.grid();
     let report = outcome.equations.as_ref().expect("equation results");
-    writeln!(
-        out,
-        "  \"solver\": \"compiled finite volume ({})\",",
-        report.integrator
-    )
-    .unwrap();
+    let (solver, method) = p.solver(report.integrator);
+    writeln!(out, "  \"solver\": \"{solver} ({method})\",").unwrap();
     let boundary = if g.periodic { "periodic" } else { "no_flux" };
     writeln!(out, "  \"boundary\": \"{boundary}\",").unwrap();
     writeln!(
         out,
         "  \"output_field\": {},",
-        json_string(&p.fields()[config.output].name)
+        json_string(output_names(p).nth(config.output).unwrap_or_default())
     )
     .unwrap();
     if p.active_mask().is_some() {
@@ -922,7 +970,12 @@ pub(crate) fn json(out: &mut String, config: &EquationConfig, outcome: &Outcome)
         .unwrap();
     }
     out.push_str("},\n  \"fields\": {");
-    for (i, (field, s)) in p.fields().iter().zip(&report.fields).enumerate() {
+    let units = p
+        .fields()
+        .iter()
+        .map(|f| &f.unit)
+        .chain(p.derived().iter().map(|f| &f.unit));
+    for (i, ((name, unit), s)) in output_names(p).zip(units).zip(&report.fields).enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -938,14 +991,15 @@ pub(crate) fn json(out: &mut String, config: &EquationConfig, outcome: &Outcome)
                 "\"min_si\": {}, \"mean_si\": {}, \"max_si\": {}, ",
                 "\"initial_integral_si\": {}, \"integral_si\": {}}}"
             ),
-            json_string(&field.name),
-            json_string(&field.unit),
+            json_string(name),
+            json_string(unit),
             p.evolved().any(|id| id == i),
             ops,
             json_number(s.min),
             json_number(s.mean),
             json_number(s.max),
-            json_number(s.initial_integral),
+            s.initial_integral
+                .map_or_else(|| "null".to_owned(), json_number),
             json_number(s.integral)
         )
         .unwrap();
@@ -1001,7 +1055,7 @@ mod tests {
         // rng_state 0, values + per-field entries).
         let mut outcome =
             summarize(&config, solution_from_session(&session), "cpu".into()).expect("summarize");
-        attach_session_checkpoint(&config, &session, &mut outcome);
+        attach_session_checkpoint(&config, &session, &mut outcome).unwrap();
         let report = outcome.equations.as_ref().expect("report");
         let checkpoint = report.session_checkpoint().expect("session checkpoint");
         assert_eq!(checkpoint.solver_id, "physis-equations");

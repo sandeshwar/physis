@@ -219,43 +219,33 @@ pub fn fresnel_rt_polarized(
     })
 }
 
-/// Conservative-scattering two-stream slab reflectance and
-/// transmittance for diffuse light, in the simple similarity form
-/// documented here (a transport-corrected exponential model, not a
-/// full delta-Eddington solution):
+/// Two-stream reflectance and transmittance of a purely scattering slab for
+/// diffuse light: [`two_stream_atmosphere`] at a single-scattering albedo of 1.
 ///
-///   s = (1 - g) * tau,  e = exp(-2 s)
-///   R = (1 - e) / (1 + e),  T = 2 e / (1 + e) = 1 - R
+///   s = (1 - g) * tau,  R = s / (1 + s),  T = 1 / (1 + s)
 ///
 /// g is the scattering asymmetry parameter in [-1, 1] (0 isotropic,
-/// positive forward-peaked) and tau >= 0 the optical depth. The slab
-/// is assumed purely scattering (single-scatter albedo 1), so R + T = 1
-/// exactly; forward scattering g = 1 gives the (0, 1) no-interaction
-/// limit. Use two_stream_atmosphere for absorbing slabs.
+/// positive forward-peaked) and tau >= 0 the optical depth. R + T = 1, and
+/// forward scattering g = 1 gives the (0, 1) no-interaction limit.
 pub fn two_stream(g: f64, tau: f64) -> Result<(f64, f64), DomainError> {
-    require_in_range(g, "g", -1.0, 1.0)?;
-    require_non_negative(tau, "tau")?;
-    let s = (1.0 - g) * tau;
-    let e = (-2.0 * s).exp();
-    Ok(((1.0 - e) / (1.0 + e), 2.0 * e / (1.0 + e)))
+    two_stream_atmosphere(1.0, g, tau)
 }
 
-/// Two-stream slab reflectance/transmittance with absorption, extending
-/// two_stream by similarity scaling. omega is the single-scattering
-/// albedo in [0, 1], g the asymmetry in [-1, 1], tau >= 0 the optical
-/// depth. With s = (1 - g) tau and the scaled albedo
-/// omega* = (1 - g) omega / (1 - g omega):
+/// Two-stream reflectance and transmittance of a slab that scatters and
+/// absorbs, for diffuse light. omega is the single-scattering albedo in
+/// [0, 1], g the asymmetry in [-1, 1], tau >= 0 the optical depth. The upward
+/// and downward fluxes exchange light by back-scattering at the rate b per unit
+/// optical depth and lose a = 1 - omega g of it in all:
 ///
-///   R = omega* * (1 - e^{-2s}) / (1 + e^{-2s})
-///   T = [2 e^{-2s} / (1 + e^{-2s})] * e^{-2 s sqrt(1 - omega*)}
+///   dF_down/dtau = -a F_down + b F_up,  dF_up/dtau = a F_up - b F_down
+///   b = omega (1 - g),  k = sqrt(a^2 - b^2)
+///   R = b sinh(k tau) / D,  T = k / D,  D = k cosh(k tau) + a sinh(k tau)
 ///
-/// This is a documented simple approximation (similarity-scaled
-/// exponential two-stream), not delta-Eddington: R + T <= 1 with the
-/// remainder absorbed. It reduces to two_stream at omega = 1, and it
-/// enforces the exact limiting cases: at `tau = 0` it is `(0, 1)`; a
-/// purely absorbing slab (`omega = 0`) is Beer–Lambert `(0, e^{-tau})`;
-/// and at `g = 1` all scattering is forward, so only true absorption
-/// attenuates the beam: `(0, e^{-(1 - omega) tau})`. Returns
+/// R + T <= 1 with the remainder absorbed. The limits follow from the same
+/// formula: `(0, 1)` at `tau = 0`, Beer-Lambert `(0, e^{-tau})` at `omega = 0`,
+/// and `(0, e^{-(1 - omega) tau})` at `g = 1`, where all scattering is
+/// forward. The fluxes are taken along the slab normal, so there is no
+/// diffusivity factor, and this is not a delta-Eddington solution. Returns
 /// `(reflectance, transmittance)`.
 pub fn two_stream_atmosphere(
     single_scatter_albedo: f64,
@@ -265,24 +255,22 @@ pub fn two_stream_atmosphere(
     require_in_range(single_scatter_albedo, "single_scatter_albedo", 0.0, 1.0)?;
     require_in_range(g, "g", -1.0, 1.0)?;
     require_non_negative(tau, "tau")?;
-    if tau == 0.0 {
-        return Ok((0.0, 1.0));
-    }
-    if single_scatter_albedo == 0.0 {
-        return Ok((0.0, (-tau).exp()));
-    }
-    if g == 1.0 {
-        return Ok((0.0, (-(1.0 - single_scatter_albedo) * tau).exp()));
-    }
-    let omega_star = (1.0 - g) * single_scatter_albedo / (1.0 - g * single_scatter_albedo);
-    let s = (1.0 - g) * tau;
-    let e = (-2.0 * s).exp();
-    let r_cons = (1.0 - e) / (1.0 + e);
-    let t_cons = 2.0 * e / (1.0 + e);
-    let reflectance = omega_star * r_cons;
-    let absorption = (1.0 - omega_star).sqrt();
-    let transmittance = t_cons * (-2.0 * s * absorption).exp();
-    Ok((reflectance, transmittance))
+    let loss = 1.0 - single_scatter_albedo * g;
+    let back = single_scatter_albedo * (1.0 - g);
+    let k = ((1.0 - single_scatter_albedo) * (loss + back)).sqrt();
+    // sinh and cosh with e^{k tau} / 2 divided out, and sinh also by k, which
+    // stays finite without absorption.
+    let sinh = if k > 0.0 {
+        -(-2.0 * k * tau).exp_m1() / k
+    } else {
+        2.0 * tau
+    };
+    let cosh = 1.0 + (-2.0 * k * tau).exp();
+    let denominator = cosh + loss * sinh;
+    Ok((
+        back * sinh / denominator,
+        2.0 * (-k * tau).exp() / denominator,
+    ))
 }
 
 #[cfg(test)]
@@ -417,10 +405,13 @@ mod tests {
         let (r0, t0) = two_stream(0.3, 0.0).unwrap();
         assert_close(r0, 0.0, 0.0);
         assert_close(t0, 1.0, 0.0);
-        // Large depth, isotropic: R -> 1, T -> 0.
-        let (r_big, t_big) = two_stream(0.0, 50.0).unwrap();
-        assert!(r_big > 1.0 - 1e-12);
-        assert!(t_big < 1e-30);
+        // Light diffuses through a thick cloud: T falls as 1/(1 + s).
+        for (g, tau) in [(0.0, 50.0), (0.85, 10.0), (0.85, 30.0)] {
+            let s = (1.0 - g) * tau;
+            let (r, t) = two_stream(g, tau).unwrap();
+            assert_close(r, s / (1.0 + s), 1e-12);
+            assert_close(t, 1.0 / (1.0 + s), 1e-12);
+        }
         // Pure forward scattering is the no-interaction limit.
         let (rf, tf) = two_stream(1.0, 10.0).unwrap();
         assert_close(rf, 0.0, 0.0);
@@ -462,11 +453,24 @@ mod tests {
         let (rc, tc) = two_stream_atmosphere(1.0, 1.0, 5.0).unwrap();
         assert_close(rc, 0.0, 0.0);
         assert_close(tc, 1.0, 0.0);
-        // Deep absorbing slab: R approaches scaled albedo omega* (= omega
-        // at g = 0), T -> 0, and R + T <= 1 everywhere on a small grid.
+        // Deep absorbing slab: R -> b / (a + k), which is 2 - sqrt(3) here,
+        // T -> 0, and R + T <= 1 everywhere on a small grid.
         let (rd, td) = two_stream_atmosphere(0.5, 0.0, 50.0).unwrap();
-        assert_close(rd, 0.5, 1e-9);
-        assert!(td < 1e-20);
+        assert_close(rd, 2.0 - 3.0_f64.sqrt(), 1e-12);
+        assert!(td < 1e-18);
+        // Weak scattering and weak absorption join the two limits smoothly.
+        for (weak, limit) in [(1e-9, 0.0), (1.0 - 1e-9, 1.0)] {
+            let (r, t) = two_stream_atmosphere(weak, 0.3, 2.0).unwrap();
+            let (r_limit, t_limit) = two_stream_atmosphere(limit, 0.3, 2.0).unwrap();
+            assert_close(r, r_limit, 1e-8);
+            assert_close(t, t_limit, 1e-8);
+        }
+        // Stacking two slabs with every reflection between them must equal
+        // one slab of the total depth.
+        let slab = |tau| two_stream_atmosphere(0.9, 0.5, tau).unwrap();
+        let ((r1, t1), (r2, t2), (r, t)) = (slab(0.7), slab(1.8), slab(2.5));
+        assert_close(t1 * t2 / (1.0 - r1 * r2), t, 1e-12);
+        assert_close(r1 + t1 * t1 * r2 / (1.0 - r1 * r2), r, 1e-12);
         for omega in [0.0, 0.2, 0.6, 1.0] {
             for g in [-0.5, 0.0, 0.3, 0.85, 1.0] {
                 for tau in [0.5, 3.0] {

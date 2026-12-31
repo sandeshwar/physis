@@ -141,8 +141,8 @@ to create a standalone replay of the bridge, dam break and pressure wave.
   0.0007924005598230926 m/s above the body. `--backend gpu` runs the same
   coupled solve with the thermal step on the Metal device: `backend: gpu
   (metal)`, energy drift `1.9073486328125e-6 J` (relative
-  `3.8889967949484136e-16`), sphere `598.9964179614605 K`, water
-  `293.1517366517497 K`, and a plume peak of `0.0007924005597212931 m/s`. The
+  `3.8889967949484136e-16`), sphere `598.9964179614581 K`, water
+  `293.1517366517497 K`, and a plume peak of `0.0007924005598195971 m/s`. The
   80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
   pressure projection stay on the host and the run says so in a note; at that
   size the device momentum path is dispatch-bound and 1.8× slower. From 256×256 the
@@ -161,11 +161,11 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.015790723704268678
-peak upward velocity above sphere: 0.0007924005597212931 m/s (0.75 R off the axis)
+max CFL: 0.01579072368769409
+peak upward velocity above sphere: 0.0007924005598195971 m/s (0.75 R off the axis)
 mass drift: 0.0 (relative 0.0)
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
-sphere mean temperature: 598.9964179614605 K
+sphere mean temperature: 598.9964179614581 K
 water mean temperature: 293.1517366517497 K
 ```
 
@@ -184,21 +184,21 @@ CPU so every reaction can be limited by the remaining inventory. At
   and `1.6e-8` in mean tissue O₂.
 - `physis run examples/tissue_oxygen_3d.phys --backend cpu` runs the 3D
   reaction–diffusion path on the spatial 3D compartment solver: a 16×8×8 grid
-  in 605 steps over 5.0 simulated seconds after 1664 steady-state warm-up
-  steps. The integer oxygen ledger closes exactly: 32,657,232,962 molecules
-  before, 22,042,624,058 supplied through the capillary wall, 20,405,182,842
-  consumed by respiration and 34,294,674,178 after (outflow zero). The
-  diffusion length is `1.1997793066431172e-4 m` against the analytic
-  `1.2598815766974242e-4 m` (4.77% error). `--spatial` selects the same solver
+  in 605 steps over 5.0 simulated seconds after 4079 steady-state warm-up
+  steps. The integer oxygen ledger closes exactly: 32,705,054,912 molecules
+  before, 19,931,239,680 supplied through the capillary wall, 19,931,116,416
+  consumed by respiration and 32,705,178,176 after (outflow zero). The
+  diffusion length is `1.2926306828486194e-4 m` against the analytic
+  `1.2598815766974242e-4 m` (2.60% error). `--spatial` selects the same solver
   explicitly; it rejects a 2D reaction module with exit code `2`. At 65,536
   cells or more, `--backend gpu` runs the exact hybrid engine's continuum
   diffusion step on the device and keeps the reactions, wall exchange and
   stochastic SSA on the host, reporting that split in a note; below the
   threshold it stays on the CPU with a note. `--spatial-tau` instead keeps every cell stochastic and advances it
   with tau-leaping (the default exact hybrid switches the large populations to
-  the continuum limit): the integer ledger still closes exactly (32,454,000,258
-  before, 61,177,445,945 in, 39,275,918,724 out, 20,276,642,346 consumed,
-  34,078,885,133 after) and the diffusion-length error is 5.63%.
+  the continuum limit): the integer ledger still closes exactly (32,623,103,845
+  before, 48,864,679,926 in, 28,980,243,113 out, 19,889,825,550 consumed,
+  32,617,715,108 after) and the diffusion-length error is 2.65%.
   `--spatial-exact` names the default exact hybrid explicitly.
 - `physis run examples/hot_sphere_3d.phys --backend cpu` runs the 3D conduction
   path: an 80×80×80 grid in 2 steps over 5.0 simulated seconds, ending at
@@ -207,8 +207,8 @@ CPU so every reaction can be limited by the remaining inventory. At
   80×80×80 conduction run, and the body stays at its initial position. With
   `--backend gpu` the 3D thermal step runs on the Metal device: `backend: gpu
   (metal)`, energy drift `3.814697265625e-6` (relative
-  `3.8952375049298194e-16`), sphere `598.3089873403524 K` and water
-  `293.15009736380557 K`, agreeing with the CPU sphere mean to `4.8e-15`
+  `3.8952375049298194e-16`), sphere `598.3089873403551 K` and water
+  `293.15009736380557 K`, agreeing with the CPU sphere mean to `3.8e-16`
   relative. At 96³ the GPU run takes 0.089 s against 0.301 s for the CPU
   (release, 3.4×); at 48³ (110,592 cells) the 3D step is still dispatch-bound
   and 1.8× slower on the device (0.038 s against 0.021 s). An explicit `--grid` on the 3D module runs the coupled 3D flow
@@ -233,7 +233,7 @@ simulated seconds: 5.0
 max CFL: 0.5
 mass drift: 0.0 (relative 0.0)
 energy drift: 3.814697265625e-6 (relative 3.8952375049298194e-16)
-sphere mean temperature: 598.3089873403524 K
+sphere mean temperature: 598.3089873403551 K
 water mean temperature: 293.15009736380557 K
 ```
 - `physis run examples/conduction_2d.phys --tiles 4 4` runs the 2D conduction

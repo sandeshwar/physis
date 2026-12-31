@@ -496,9 +496,7 @@ fn zoom_runtime_2d_reports_rounds_steps_retired_and_l2() {
     let rounds = value_after(&text, "zoom rounds:");
     assert!(rounds >= 4.0, "each step takes at least one round:\n{text}");
     let created = value_after(&text, "zoom created:") as usize;
-    let retired = value_after(&text, "zoom retired:") as usize;
     assert!(created > 0, "the hot sphere must spawn patches:\n{text}");
-    assert!(retired > 0, "the run must retire some patches:\n{text}");
     let coarse = value_after(&text, "L2 error (coarse):");
     let zoomed = value_after(&text, "L2 error (zoomed):");
     assert!(
@@ -509,6 +507,72 @@ fn zoom_runtime_2d_reports_rounds_steps_retired_and_l2() {
         zoomed.is_finite() && zoomed >= 0.0,
         "zoomed L2 error {zoomed} is not finite"
     );
+}
+
+/// Runs `source` through the unsteady zoom and returns its two L2 errors and
+/// the number of retired patches.
+fn zoom_runtime_result(source: &str, grid: &str) -> [f64; 3] {
+    let module = TempPhys::new(source);
+    let options = ["--upscale", "8", "--zoom-runtime", "--steps", "4", "--grid"];
+    let output = module.run_with(&[&options[..], &[grid, "--json"]].concat());
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let body = stdout(&output);
+    ["l2_error_coarse", "l2_error_zoomed", "retired"].map(|key| json_number(&body, key))
+}
+
+fn replaced(source: &str, edits: &[(&str, &str)]) -> String {
+    edits.iter().fold(source.to_string(), |text, (from, to)| {
+        assert!(text.contains(from), "`{from}` is missing");
+        text.replace(from, to)
+    })
+}
+
+fn assert_same_result(name: &str, a: [f64; 3], b: [f64; 3]) {
+    for (a, b) in a.into_iter().zip(b) {
+        assert!((a - b).abs() <= 1e-6 * a.abs(), "{name}: {a} vs {b}");
+    }
+}
+
+/// Patches retire once the heat has spread, after about `rho cp L^2 / k`.
+#[test]
+fn zoom_runtime_retires_patches_once_the_heat_has_spread() {
+    let source = fs::read_to_string(example("conduction_2d.phys")).unwrap();
+    let long = replaced(&source, &[("for 5.0<s>", "for 5.0e7<s>")]);
+    let [_, _, early] = zoom_runtime_result(&source, "64");
+    let [_, _, late] = zoom_runtime_result(&long, "64");
+    assert_eq!(early, 0.0, "five seconds cannot equalise a 1.6 m tank");
+    assert!(late > 0.0, "the tank is nearly uniform after a year");
+}
+
+/// Conduction depends on `k / (rho cp)` and on `t / L^2`, not on `k` and `t`.
+#[test]
+fn zoom_runtime_depends_on_diffusivity_and_box_size() {
+    let source = fs::read_to_string(example("conduction_2d.phys")).unwrap();
+    let source = replaced(&source, &[("for 5.0<s>", "for 20000.0<s>")]);
+    let base = zoom_runtime_result(&source, "64");
+    let conductive = [("k: 0.60", "k: 6.0"), ("k: 45.0", "k: 450.0")];
+    let heavy = [("cp: 4184.0", "cp: 41840.0"), ("cp: 490.0", "cp: 4900.0")];
+    let scaled = replaced(&replaced(&source, &conductive), &heavy);
+    assert_same_result("2D material", base, zoom_runtime_result(&scaled, "64"));
+    let faster = zoom_runtime_result(&replaced(&source, &conductive), "64");
+    assert!((faster[0] - base[0]).abs() > 1e-3 * base[0]);
+
+    let source = replaced(CONDUCTION_3D_OFFSET, &[("for 0.1<s>", "for 20000.0<s>")]);
+    let base = zoom_runtime_result(&source, "16");
+    let scaled = replaced(&replaced(&source, &conductive), &heavy);
+    assert_same_result("3D material", base, zoom_runtime_result(&scaled, "16"));
+    let doubled = replaced(
+        &source,
+        &[
+            ("(0..1, 0..1, 0..1)", "(0..2, 0..2, 0..2)"),
+            ("radius: 25<cm>", "radius: 50<cm>"),
+            ("(0.25, 0.25, 0.25)", "(0.5, 0.5, 0.5)"),
+            ("for 20000.0<s>", "for 80000.0<s>"),
+        ],
+    );
+    // The zoom threshold is a gradient, which halves in the doubled box.
+    let [coarse, ..] = zoom_runtime_result(&doubled, "16");
+    assert!((coarse - base[0]).abs() <= 1e-6 * base[0]);
 }
 
 #[test]

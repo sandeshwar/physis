@@ -125,6 +125,17 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
     // `dae_plan`). Ordinary programs get an all-`Normal` plan and are
     // otherwise unchanged.
     let dae = dae_plan(items, &laws, &declarations, grid.dim)?;
+    let defined_units: Vec<String> = dae
+        .eliminated
+        .iter()
+        .map(|name| {
+            declarations
+                .iter()
+                .find(|f| f.name == *name)
+                .and_then(|f| f.ty.unit.as_ref())
+                .map_or_else(|| "1".to_owned(), |u| u.text.clone())
+        })
+        .collect();
     if !dae.eliminated.is_empty() {
         let gone: HashSet<&str> = dae.eliminated.iter().map(String::as_str).collect();
         declarations.retain(|f| !gone.contains(f.name.as_str()));
@@ -240,6 +251,37 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
                 .fold(alg.span)
                 .map_err(wrap)?,
         );
+    }
+    // An eliminated field has no state slot, but it is still a result: keep
+    // its definition so that it can be evaluated on the solution.
+    let mut derived = Vec::new();
+    for ((name, unit), definition) in dae
+        .eliminated
+        .iter()
+        .zip(defined_units)
+        .zip(&dae.definitions)
+    {
+        let law = laws[definition.law_idx];
+        let lowered = if contains_spatial(&definition.expr) {
+            Err(Error::new(
+                definition.expr.span,
+                format!(
+                    "no law reads '{name}', and a definition with a spatial derivative cannot be reported as an output"
+                ),
+            ))
+        } else {
+            Context::new(items, grid.dim, &names, Some(law)).scalar(&definition.expr)
+        };
+        match lowered {
+            Ok(value) => derived.push(crate::DerivedField {
+                name: name.clone(),
+                unit,
+                value,
+            }),
+            // Its effect is in the laws that read it.
+            Err(_) if definition.read => {}
+            Err(e) => return Err(Error::new(e.span, format!("{}: {}", law.name, e.message))),
+        }
     }
     let dae_pointwise_indices: Vec<usize> = dae
         .pointwise_names
@@ -365,6 +407,7 @@ pub fn compile(items: &[Item], cells: Option<usize>) -> Result<Program, Error> {
         fields,
         equations,
         algebraic_eliminated: dae.eliminated,
+        derived,
         dae_pointwise: dae_pointwise_names,
         dae_residuals,
         dae_pointwise_indices,
@@ -490,8 +533,19 @@ enum PreparedStmt {
     Substituted(Expr, Expr),
 }
 
+/// What an eliminated field was defined as.
+struct Definition {
+    law_idx: usize,
+    /// Expanded, with earlier eliminated fields substituted.
+    expr: Expr,
+    /// Whether another law reads the field.
+    read: bool,
+}
+
 struct DaePlan {
     eliminated: Vec<String>,
+    /// One definition per eliminated field.
+    definitions: Vec<Definition>,
     prepared: Vec<Vec<PreparedStmt>>,
     /// Pointwise algebraic field names in declaration order.
     pointwise_names: Vec<String>,
@@ -586,6 +640,7 @@ fn dae_plan(
     let normal = |infos: &Vec<Vec<Info>>| -> DaePlan {
         DaePlan {
             eliminated: Vec::new(),
+            definitions: Vec::new(),
             prepared: infos
                 .iter()
                 .map(|row| row.iter().map(|_| PreparedStmt::Normal).collect())
@@ -716,6 +771,7 @@ fn dae_plan(
     // Algebraic fields still awaiting elimination: explicit subjects.
     let pending: HashSet<String> = remaining.iter().filter_map(|a| a.subject.clone()).collect();
     let mut eliminated: Vec<String> = Vec::new();
+    let mut definitions: Vec<Definition> = Vec::new();
     let mut eliminated_set: HashSet<String> = HashSet::new();
     let mut eliminated_stmts: HashSet<(usize, usize)> = HashSet::new();
     for _ in 0..=candidates.len() {
@@ -745,6 +801,16 @@ fn dae_plan(
         }
         let Some((i, z, expr)) = found else { break };
         let a = remaining.remove(i);
+        let reads =
+            |lhs: &Expr, rhs: &Expr| idents_of(lhs).contains(&z) || idents_of(rhs).contains(&z);
+        definitions.push(Definition {
+            law_idx: a.law_idx,
+            expr: expr.clone(),
+            read: remaining.iter().any(|r| reads(&r.lhs, &r.rhs))
+                || infos.iter().flatten().any(|info| {
+                    info.has_deriv && info.expanded.as_ref().is_some_and(|(l, r)| reads(l, r))
+                }),
+        });
         let map: HashMap<String, Expr> = HashMap::from([(z.clone(), expr)]);
         for r in &mut remaining {
             r.lhs = substitute(&r.lhs, &map);
@@ -860,6 +926,7 @@ fn dae_plan(
     }
     Ok(DaePlan {
         eliminated,
+        definitions,
         prepared,
         pointwise_names,
         pointwise,
@@ -1721,22 +1788,24 @@ fn thermo_temperature_in(
     None
 }
 
-/// The thermal stress elasticity dispatch applies:
+/// The thermal stresses elasticity dispatch can apply:
 /// `coefficient * (temperature - reference) * I`.
 struct ThermalStress {
     temperature: String,
-    coefficient: f64,
+    /// In plane stress, where `lambda` is the plane-stress constant, and in
+    /// plane strain, where it is the ordinary Lame constant.
+    coefficients: [f64; 2],
     reference: f64,
 }
 
 impl ThermalStress {
-    /// Whether an expanded expression is exactly this stress.
-    fn matches(&self, e: &Expr) -> bool {
+    /// The coefficient of the stress that an expanded expression is, if it is
+    /// exactly one of these.
+    fn coefficient(&self, e: &Expr) -> Option<f64> {
         let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs();
-        affine_in(e, &self.temperature).is_some_and(|found| {
-            found.tensor
-                && near(found.slope, self.coefficient)
-                && near(found.constant, -self.coefficient * self.reference)
+        let found = affine_in(e, &self.temperature).filter(|found| found.tensor)?;
+        self.coefficients.into_iter().find(|&coefficient| {
+            near(found.slope, coefficient) && near(found.constant, -coefficient * self.reference)
         })
     }
 }
@@ -1812,7 +1881,7 @@ fn affine_in(e: &Expr, field: &str) -> Option<Affine> {
 /// (or `rho d2u/dt2 = div(sigma)` without a velocity field) with the
 /// material's own stress law, plus its own thermal stress. It never reads the
 /// statements again, so reject any that says something else instead of
-/// dropping it.
+/// dropping it. Returns the coefficient of the thermal stress it declares.
 #[allow(clippy::too_many_arguments)]
 fn check_elastic_equations(
     items: &[Item],
@@ -1823,7 +1892,7 @@ fn check_elastic_equations(
     stress: &str,
     rho: f64,
     thermal: Option<&ThermalStress>,
-) -> Result<(), Error> {
+) -> Result<Option<f64>, Error> {
     let close = |value: Option<f64>, expected: f64| {
         value.is_some_and(|v| (v - expected).abs() <= 1e-9 * expected.abs())
     };
@@ -1880,6 +1949,7 @@ fn check_elastic_equations(
         )
     };
     let (mut kinematic, mut momentum) = (0, 0);
+    let mut declared = None;
     for law in laws {
         let ctx = Context::new(items, dim, &[], Some(law));
         for (index, stmt) in law.body.iter().enumerate() {
@@ -1895,12 +1965,21 @@ fn check_elastic_equations(
                         continue;
                     }
                     let value = ctx.expand(value)?;
-                    if thermal.is_some_and(|t| t.matches(&value)) {
-                        continue;
+                    if let Some(found) = thermal.and_then(|t| t.coefficient(&value)) {
+                        if *declared.get_or_insert(found) == found {
+                            continue;
+                        }
+                        return Err(Error::new(
+                            stmt.span(),
+                            format!(
+                                "law '{}': `let {name}` states a second, different thermal stress",
+                                law.name
+                            ),
+                        ));
                     }
                     let expected = thermal.map_or_else(
                         || "no thermal stress applies to this program (that needs `alpha` in the material and a temperature field)".to_owned(),
-                        |t| format!("the one thermal stress applied is `-2 * (lambda + lame_mu) * alpha * ({} - t_ref) * I`", t.temperature),
+                        |t| format!("the thermal stress applied is `-(3 * lambda + 2 * lame_mu) * alpha * ({0} - t_ref) * I` in plane strain, or `-2 * (lambda + lame_mu) * alpha * ({0} - t_ref) * I` in plane stress", t.temperature),
                     );
                     return Err(Error::new(
                         stmt.span(),
@@ -1940,7 +2019,7 @@ fn check_elastic_equations(
             ),
         ));
     }
-    Ok(())
+    Ok(declared)
 }
 
 /// Build a tensor-classified program. Isotropic elasticity requires a 2D
@@ -2118,6 +2197,7 @@ fn compile_tensor(
     } else {
         (0.0, 0.0)
     };
+    let mut expansion = alpha;
     let mut disp_init = [0.0_f64; 2];
     if eligible {
         let d = disp_decl.expect("eligible displacement");
@@ -2136,7 +2216,7 @@ fn compile_tensor(
         let velocity = declarations
             .iter()
             .find(|f| f.ty.name == "Vector" && f.name != d.name);
-        check_elastic_equations(
+        let declared = check_elastic_equations(
             items,
             laws,
             grid.dim,
@@ -2149,12 +2229,19 @@ fn compile_tensor(
                     let (lambda, mu, ..) = params.expect("eligible parameters");
                     ThermalStress {
                         temperature: temp_name.clone().expect("thermoelastic temperature"),
-                        coefficient: -2.0 * (lambda + mu) * alpha,
+                        coefficients: [
+                            -2.0 * (lambda + mu) * alpha,
+                            -(3.0 * lambda + 2.0 * mu) * alpha,
+                        ],
                         reference: t_ref,
                     }
                 })
                 .as_ref(),
         )?;
+        // The solver takes the free expansion within the plane.
+        if let (Some(coefficient), Some((lambda, mu, ..))) = (declared, params) {
+            expansion = coefficient / (-2.0 * (lambda + mu));
+        }
         for vd in declarations
             .iter()
             .filter(|f| f.ty.name == "Vector" && f.name != d.name)
@@ -2255,7 +2342,7 @@ fn compile_tensor(
             stress: pos(&s_name),
             velocity,
             init: disp_init,
-            alpha,
+            alpha: expansion,
             t_ref,
             temperature,
             stiffness,
@@ -2269,6 +2356,7 @@ fn compile_tensor(
         fields,
         equations: Vec::new(),
         algebraic_eliminated: Vec::new(),
+        derived: Vec::new(),
         dae_pointwise: Vec::new(),
         dae_residuals: Vec::new(),
         dae_pointwise_indices: Vec::new(),

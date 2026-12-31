@@ -31,7 +31,7 @@ pub struct UniformComponent {
     pub reactions: Vec<(usize, f64)>,
 }
 
-/// Components share a timestep and both SSP-RK2 stage snapshots.
+/// Components share a timestep and every stage snapshot.
 #[derive(Clone, Debug)]
 pub struct UniformSystem {
     /// Optional x-fastest cell mask shared by all components.
@@ -42,6 +42,8 @@ pub struct UniformSystem {
     pub outflow: f64,
     /// Stable nominal timestep in seconds.
     pub step: f64,
+    /// Stages per step, as in [`Program::explicit_stages`].
+    pub stages: usize,
 }
 
 // Only permit operations that preserve an affine source. Prescribed spatial
@@ -206,6 +208,7 @@ impl Program {
             components,
             outflow,
             step,
+            stages: self.explicit_stages(self.integrator),
         })
     }
 }

@@ -122,12 +122,59 @@ impl State<'_> {
         Ok((value, derivative))
     }
 
+    /// The size of the terms an expression is made of. Rounding leaves an
+    /// error of about `EPSILON` times this in its value, whatever the units,
+    /// so it is the scale to judge a residual by.
+    fn magnitude(self, expr: &Scalar, cell: usize) -> Result<f64, String> {
+        use Scalar::*;
+        let size = |e: &Scalar| self.magnitude(e, cell);
+        let value = |e: &Scalar| self.eval(e, cell, None).map(|(v, _)| v);
+        Ok(match expr {
+            Const(_) | Time | Coord(_) | Field(_) => value(expr)?.abs(),
+            Neg(x) | Abs(x) => size(x)?,
+            Add(x, y) | Sub(x, y) => size(x)? + size(y)?,
+            Mul(x, y) => size(x)? * size(y)?,
+            Min(x, y) | Max(x, y) => size(x)?.max(size(y)?),
+            Div(x, y) => {
+                let divisor = value(y)?.abs();
+                size(x)? / divisor * (size(y)? / divisor)
+            }
+            Pow(x, n) if *n >= 0 => size(x)?.powi(*n),
+            Pow(x, n) => {
+                let base = value(x)?.abs();
+                base.powi(*n) * (size(x)? / base)
+            }
+            Sin(x) | Cos(x) => value(expr)?.abs() + f64::EPSILON * size(x)?,
+            Exp(x) => value(expr)? * (1.0 + size(x)?),
+            Ln(x) => value(expr)?.abs() + size(x)? / value(x)?.abs(),
+            Sqrt(x) => size(x)?.sqrt(),
+        })
+    }
+
     fn value(self, expr: &Scalar, cell: usize) -> Result<f64, String> {
         if !self.active(cell) {
             return Ok(0.);
         }
         self.eval(expr, cell, None).map(|(v, _)| v)
     }
+}
+
+/// Evaluate an expression in every active cell. Inactive cells read zero.
+pub(super) fn sample(
+    program: &Program,
+    expr: &Scalar,
+    values: &[Vec<f64>],
+    time: f64,
+) -> Result<Vec<f64>, String> {
+    let state = State {
+        grid: &program.grid,
+        mask: program.active_mask(),
+        time,
+        fields: values,
+    };
+    (0..program.grid.shape.iter().product())
+        .map(|cell| state.value(expr, cell))
+        .collect()
 }
 
 /// Rasterize the static region before allocating time-stepping buffers.
@@ -584,6 +631,63 @@ impl Integrator {
     }
 }
 
+/// Whether evolving fields feed back on each other through terms the method
+/// treats explicitly. Only then can a mode oscillate without damping, which
+/// two stages amplify at any step size.
+pub(super) fn has_feedback(program: &Program, integrator: Integrator) -> bool {
+    // An algebraic field can carry the feedback out of sight of the equations.
+    if !program.dae_pointwise.is_empty() || program.dae_spatial.is_some() {
+        return true;
+    }
+    let mut reads = vec![Vec::new(); program.fields.len()];
+    for eq in &program.equations {
+        let row = &mut reads[eq.field];
+        if !integrator.implicit_sources() {
+            dependencies(&eq.source, row);
+        }
+        for term in &eq.terms {
+            if integrator.implicit_term(term, eq.field) {
+                continue;
+            }
+            let (Term::Diffusion { scale, field, .. } | Term::Advection { scale, field, .. }) =
+                term;
+            row.push(*field);
+            dependencies(scale, row);
+            match term {
+                Term::Diffusion { coefficient, .. } => {
+                    dependencies(coefficient, row);
+                }
+                Term::Advection { velocity, .. } => {
+                    for v in velocity {
+                        dependencies(v, row);
+                    }
+                }
+            }
+        }
+    }
+    has_cycle(&reads)
+}
+
+/// Whether following the reads from some field leads back to it through at
+/// least one other field.
+pub(super) fn has_cycle(reads: &[Vec<usize>]) -> bool {
+    (0..reads.len()).any(|start| {
+        let mut seen = vec![false; reads.len()];
+        let mut open = vec![start];
+        while let Some(at) = open.pop() {
+            for &next in reads[at].iter().filter(|&&next| next != at) {
+                if next == start {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[next], true) {
+                    open.push(next);
+                }
+            }
+        }
+        false
+    })
+}
+
 struct Operator {
     integrator: Integrator,
     rows: Vec<Rates>,
@@ -975,33 +1079,30 @@ pub fn elasticity_dispatch(program: &Program) -> Option<ElasticityDispatch> {
     })
 }
 
-/// Evaluate every pointwise algebraic residual at one cell.
-fn pointwise_residuals(
-    program: &Program,
-    values: &[Vec<f64>],
-    time: f64,
-    cell: usize,
-) -> Result<Vec<f64>, String> {
-    let state = State {
+fn pointwise_state<'a>(program: &'a Program, values: &'a [Vec<f64>], time: f64) -> State<'a> {
+    State {
         grid: &program.grid,
         mask: program.active_mask(),
         time,
         fields: values,
-    };
-    program
-        .dae_residuals
-        .iter()
-        .map(|residual| state.eval(residual, cell, None).map(|(v, _)| v))
-        .collect()
+    }
 }
+
+/// Relative accuracy of the algebraic solves.
+const ALGEBRAIC_TOL: f64 = 1e-12;
 
 /// Solve the pointwise algebraic constraints `g = 0` independently in
 /// every active cell by coupled Newton iteration over the algebraic
-/// fields (one residual per field), with a forward finite-difference
-/// Jacobian, dense Gaussian elimination, a scaled tolerance of 1e-12
-/// and at most 50 iterations. The initial guess in each cell is the
-/// algebraic values already present in `values` (the previous stage or
-/// accepted state). No-op for programs without pointwise laws.
+/// fields (one residual per field), with the exact Jacobian, dense
+/// Gaussian elimination and at most 100 iterations. The initial guess in
+/// each cell is the algebraic values already present in `values` (the
+/// previous stage or accepted state). No-op for programs without
+/// pointwise laws.
+///
+/// Each residual is judged against the size of its own terms, so the
+/// result has the same relative accuracy in any unit. A root where the
+/// terms vanish together, such as `z * z == 0`, has no such scale: when
+/// the iterations run out it is accepted against the terms at the guess.
 fn solve_pointwise_algebraic(
     program: &Program,
     values: &mut [Vec<f64>],
@@ -1012,65 +1113,109 @@ fn solve_pointwise_algebraic(
     }
     let indices = &program.dae_pointwise_indices;
     let names = &program.dae_pointwise;
-    if indices.len() != names.len() || program.dae_residuals.len() != names.len() {
+    let residuals = &program.dae_residuals;
+    if indices.len() != names.len() || residuals.len() != names.len() {
         return Err("pointwise algebraic program metadata is inconsistent".into());
     }
-    let m = names.len();
+    let evaluate = |values: &[Vec<f64>], cell: usize, wrt: Option<usize>| {
+        let state = pointwise_state(program, values, time);
+        residuals
+            .iter()
+            .map(|g| state.eval(g, cell, wrt))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let within = |values: &[Vec<f64>], cell: usize, scale: Option<&[f64]>| {
+        let state = pointwise_state(program, values, time);
+        for (i, g) in residuals.iter().enumerate() {
+            let size = match scale {
+                Some(scale) => scale[i],
+                None => state.magnitude(g, cell)?,
+            };
+            if state.eval(g, cell, None)?.0.abs() > ALGEBRAIC_TOL * size {
+                return Ok(false);
+            }
+        }
+        Ok::<_, String>(true)
+    };
     let cells = values[indices[0]].len();
     for cell in 0..cells {
         if !program.active_mask().is_none_or(|mask| mask[cell]) {
             continue;
         }
-        let mut z: Vec<f64> = indices.iter().map(|&i| values[i][cell]).collect();
+        let mut at_guess: Option<Vec<f64>> = None;
         let mut converged = false;
-        for _ in 0..50 {
-            for (slot, &value) in indices.iter().zip(&z) {
-                values[*slot][cell] = value;
-            }
-            let gz = pointwise_residuals(program, values, time, cell)?;
-            if gz
-                .iter()
-                .zip(&z)
-                .all(|(g, zi)| g.abs() <= 1e-12 * (1.0 + zi.abs()))
-            {
+        for _ in 0..100 {
+            if within(values, cell, None)? {
                 converged = true;
                 break;
             }
-            let mut jac = vec![vec![0.0; m]; m];
-            for j in 0..m {
-                let h = f64::EPSILON.sqrt() * z[j].abs().max(1.0);
-                values[indices[j]][cell] = z[j] + h;
-                let perturbed = pointwise_residuals(program, values, time, cell)?;
-                values[indices[j]][cell] = z[j];
-                for (i, row) in jac.iter_mut().enumerate() {
-                    row[j] = (perturbed[i] - gz[i]) / h;
+            if at_guess.is_none() {
+                let state = pointwise_state(program, values, time);
+                at_guess = Some(
+                    residuals
+                        .iter()
+                        .map(|g| state.magnitude(g, cell))
+                        .collect::<Result<_, _>>()?,
+                );
+            }
+            let gz = evaluate(values, cell, None)?;
+            let rhs: Vec<f64> = gz.iter().map(|(g, _)| -g).collect();
+            let solve = |columns: Vec<Vec<f64>>| {
+                let jacobian: Vec<Vec<f64>> = (0..residuals.len())
+                    .map(|i| columns.iter().map(|column| column[i]).collect())
+                    .collect();
+                solve_pointwise_linear(&jacobian, &rhs)
+            };
+            let exact = indices
+                .iter()
+                .map(|&j| {
+                    let column = evaluate(values, cell, Some(j))?;
+                    Ok(column.into_iter().map(|(_, dg)| dg).collect())
+                })
+                .collect::<Result<Vec<Vec<f64>>, String>>();
+            let delta = match exact.and_then(&solve) {
+                Ok(delta) => delta,
+                // A stationary point, such as `z * z == y` at `z = 0`: a
+                // finite difference still has a slope to leave it by.
+                Err(_) => {
+                    let mut columns = Vec::with_capacity(indices.len());
+                    for &j in indices {
+                        let kept = values[j][cell];
+                        let h = f64::EPSILON.sqrt() * kept.abs().max(1.0);
+                        values[j][cell] = kept + h;
+                        let moved = evaluate(values, cell, None);
+                        values[j][cell] = kept;
+                        columns.push(
+                            moved?
+                                .iter()
+                                .zip(&gz)
+                                .map(|((a, _), (b, _))| (a - b) / h)
+                                .collect(),
+                        );
+                    }
+                    solve(columns).map_err(|e| {
+                        format!(
+                            "pointwise algebraic Newton for {} in cell {cell} at t={time}: {e}",
+                            names.join(", ")
+                        )
+                    })?
+                }
+            };
+            for (&j, step) in indices.iter().zip(&delta) {
+                values[j][cell] += step;
+                if !values[j][cell].is_finite() {
+                    return Err(format!(
+                        "pointwise algebraic Newton for {} produced a non-finite iterate in cell {cell} at t={time}",
+                        names.join(", ")
+                    ));
                 }
             }
-            let rhs: Vec<f64> = gz.iter().map(|g| -g).collect();
-            let delta = solve_pointwise_linear(&jac, &rhs).map_err(|e| {
-                format!(
-                    "pointwise algebraic Newton for {} in cell {cell} at t={time}: {e}",
-                    names.join(", ")
-                )
-            })?;
-            for (value, step) in z.iter_mut().zip(&delta) {
-                *value += step;
-            }
-            if z.iter().any(|value| !value.is_finite()) {
-                return Err(format!(
-                    "pointwise algebraic Newton for {} produced a non-finite iterate in cell {cell} at t={time}",
-                    names.join(", ")
-                ));
-            }
         }
-        if !converged {
+        if !converged && !within(values, cell, at_guess.as_deref())? {
             return Err(format!(
-                "pointwise algebraic Newton for {} did not converge in 50 iterations in cell {cell} at t={time}",
+                "pointwise algebraic Newton for {} did not converge in 100 iterations in cell {cell} at t={time}",
                 names.join(", ")
             ));
-        }
-        for (slot, &value) in indices.iter().zip(&z) {
-            values[*slot][cell] = value;
         }
     }
     Ok(())
@@ -1119,7 +1264,7 @@ fn apply_laplacian(grid: &Grid, mask: Option<&[bool]>, x: &[f64], out: &mut [f64
 /// Solve the spatially-coupled algebraic constraint (I - a*L_h) z = expr
 /// over the whole grid by conjugate gradients (A is symmetric; SPD for
 /// a >= 0, and for a < 0 whenever CG encounters no non-positive
-/// curvature), with a scaled residual tolerance of 1e-12 and the
+/// curvature), to a residual of 1e-12 relative to `expr`, with the
 /// algebraic values already in `values` as the warm start. `expr` is
 /// evaluated per cell from the current (stage) differential state, so
 /// callers invoke this after the differential stage values are set.
@@ -1175,7 +1320,11 @@ fn solve_spatial_algebraic(
     };
     apply_a(&x, &mut ax, &mut lap);
     let mut r: Vec<f64> = rhs.iter().zip(&ax).map(|(b, y)| b - y).collect();
-    let tol = 1e-12 * (1.0 + rhs.iter().map(|v| v * v).sum::<f64>().sqrt());
+    let tol = ALGEBRAIC_TOL * rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if tol == 0.0 {
+        values[index].fill(0.0);
+        return Ok(());
+    }
     let mut rs = r.iter().map(|v| v * v).sum::<f64>();
     if rs.sqrt() > tol {
         let mut p = r.clone();
@@ -1208,7 +1357,7 @@ fn solve_spatial_algebraic(
         }
         if !converged {
             return Err(format!(
-                "spatial algebraic CG for {name} did not converge at t={time} (scaled residual tolerance 1e-12)"
+                "spatial algebraic CG for {name} did not converge at t={time} (relative residual tolerance 1e-12)"
             ));
         }
     }
@@ -1910,6 +2059,8 @@ pub(super) struct Workspace {
     predicted: Vec<Vec<f64>>,
     first: Vec<Vec<f64>>,
     second: Vec<Vec<f64>>,
+    /// Slopes of the third stage, present only when the program needs one.
+    third: Option<Vec<Vec<f64>>>,
     line: implicit::Line,
     newton: Option<newton::Solver>,
     global: Option<Box<global::Solver>>,
@@ -1951,6 +2102,7 @@ impl Workspace {
             vec![vec![0.0; cells]; program.equations.len()]
         };
         let second = first.clone();
+        let third = (!only_implicit && has_feedback(program, integrator)).then(|| first.clone());
         // A stable step can still skip a time-dependent forcing entirely. Without
         // an explicit dt resolve changing sources or time-dependent coefficients
         // with at least 100 intervals.
@@ -1961,6 +2113,7 @@ impl Workspace {
             predicted,
             first,
             second,
+            third,
             line,
             newton,
             global,
@@ -2009,6 +2162,7 @@ where
         predicted,
         first,
         second,
+        third,
         line,
         newton,
         global,
@@ -2072,8 +2226,26 @@ where
             solve_spatial_algebraic(program, predicted, time)?;
             let rate2 = operator.stage(program, predicted, time, second)?;
             let stable = checked_step(dt, rate2, limit, program.fixed_dt)?;
-            if stable >= dt {
+            if stable < dt {
+                dt = stable.min(0.9 * dt);
+                continue;
+            }
+            let Some(third) = third.as_deref_mut() else {
                 break (time, dt * rate.max(rate2));
+            };
+            for ((id, da), db) in program.evolved().zip(first.iter()).zip(second.iter()) {
+                let old = &result.values[id];
+                for (((v, &u), &da), &db) in predicted[id].iter_mut().zip(old).zip(da).zip(db) {
+                    *v = u + 0.25 * dt * (da + db);
+                }
+            }
+            let middle = result.time + 0.5 * (dt - clock_error);
+            solve_pointwise_algebraic(program, predicted, middle)?;
+            solve_spatial_algebraic(program, predicted, middle)?;
+            let rate3 = operator.stage(program, predicted, middle, third)?;
+            let stable = checked_step(dt, rate3, limit, program.fixed_dt)?;
+            if stable >= dt {
+                break (time, dt * rate.max(rate2).max(rate3));
             }
             dt = stable.min(0.9 * dt);
         };
@@ -2085,13 +2257,16 @@ where
             if only_implicit {
                 out.copy_from_slice(old);
             } else {
-                for (((v, &u), &da), &db) in out
-                    .iter_mut()
-                    .zip(old)
-                    .zip(&first[index])
-                    .zip(&second[index])
-                {
-                    *v = u + dt * (0.5 * da + 0.5 * db);
+                let slopes = first[index].iter().zip(&second[index]);
+                if let Some(third) = third.as_deref() {
+                    let slopes = slopes.zip(&third[index]);
+                    for ((v, &u), ((&da, &db), &dc)) in out.iter_mut().zip(old).zip(slopes) {
+                        *v = u + dt * ((da + db) / 6.0 + dc / 1.5);
+                    }
+                } else {
+                    for ((v, &u), (&da, &db)) in out.iter_mut().zip(old).zip(slopes) {
+                        *v = u + dt * (0.5 * da + 0.5 * db);
+                    }
                 }
             }
             if line_implicit {
@@ -2164,6 +2339,7 @@ mod tests {
                 terms: vec![],
             }],
             algebraic_eliminated: vec![],
+            derived: vec![],
             dae_pointwise: vec![],
             dae_residuals: vec![],
             dae_pointwise_indices: vec![],
@@ -2248,6 +2424,71 @@ mod tests {
         assert_eq!(s.steps, 100);
         assert!((s.values[0][0] - 1.0f64.cos()).abs() < 2e-5);
         assert!((s.values[1][0] * 1e12 + 1.0f64.sin()).abs() < 2e-5);
+    }
+
+    /// u' = w, w' = f, with u starting at `initial` and w at rest.
+    fn second_order_system(shape: [usize; 3], initial: Scalar) -> Program {
+        let mut p = plan(shape, initial);
+        p.fields.push(Field {
+            name: "w".into(),
+            unit: "1/s".into(),
+            initial: Const(0.0),
+        });
+        p.equations[0].source = Scalar::Field(1);
+        p.equations.push(Equation {
+            field: 1,
+            source: Const(0.0),
+            terms: vec![],
+        });
+        p
+    }
+
+    #[test]
+    fn an_undamped_oscillator_keeps_its_amplitude() {
+        for integrator in [Integrator::Explicit, Integrator::Imex] {
+            let mut p = second_order_system([2, 1, 1], Const(1.0));
+            p.equations[1].source = product(Const(-4.0), Scalar::Field(0));
+            p.integrator = integrator;
+            p.duration = 100.0;
+            // Large steps, so that any growth shows.
+            p.max_dt = Some(0.25);
+            let s = solve(&p);
+            let amplitude = s.values[0][0].hypot(s.values[1][0] / 2.0);
+            assert!((0.3..=1.0).contains(&amplitude), "{amplitude}");
+            p.max_dt = Some(0.02);
+            let s = solve(&p);
+            assert!((s.values[0][0] - 200.0_f64.cos()).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn a_wave_does_not_grow_at_any_allowed_step() {
+        for courant in [0.5, 1.0] {
+            let bump = Scalar::Sin(Box::new(product(Const(100.0), Coord(0))));
+            let wave = Scalar::Cos(Box::new(product(Const(TAU), Coord(0))));
+            let initial = Scalar::Add(Box::new(wave), Box::new(product(Const(1e-6), bump)));
+            let mut p = second_order_system([32, 2, 1], initial);
+            p.grid.periodic = true;
+            p.courant = courant;
+            p.equations[1].terms.push(diffusion(Const(1.0)));
+            p.duration = 40.0;
+            let s = solve(&p);
+            let largest = s.values[0].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            assert!(largest <= 1.0 + 1e-5, "CFL {courant}: {largest}");
+        }
+    }
+
+    #[test]
+    fn only_fields_that_feed_back_need_a_third_stage() {
+        let mut p = second_order_system([4, 1, 1], Const(1.0));
+        p.equations[1].source = Scalar::Neg(Box::new(Scalar::Field(1)));
+        p.equations[0].terms.push(diffusion(Const(0.1)));
+        assert_eq!(p.explicit_stages(Integrator::Explicit), 2);
+        p.equations[1].source = Scalar::Neg(Box::new(Scalar::Field(0)));
+        assert_eq!(p.explicit_stages(Integrator::Explicit), 3);
+        assert_eq!(p.method(Integrator::Explicit), "SSP-RK3");
+        // Solved together at the new time, the sources need no stages.
+        assert_eq!(p.explicit_stages(Integrator::Newton), 2);
     }
 
     #[test]

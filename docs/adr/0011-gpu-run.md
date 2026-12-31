@@ -21,10 +21,12 @@ The CPU step is more than a stencil. `AdvectionDiffusion` / `face_fluxes` /
   conductivity `k = capacity * diffusivity` harmonically averaged across the
   face;
 - advance with two-level local time stepping: cells whose local CFL is at or
-  above the threshold take two half steps (Heun stages per cell), the other
+  above the threshold take two half steps, the other
   cells take one coarse step with the time-averaged flux, and any face shared
   by a fine and a coarse cell carries the average of the two fine-stage fluxes,
-  so energy at the fine/coarse interface cancels exactly;
+  so energy at the fine/coarse interface cancels exactly. A moving fluid is not
+  split: every cell takes one Heun step, because Euler half steps amplify
+  second-order upwind advection;
 - use Neumann (adiabatic) walls on the domain boundary, realised as a mirror
   ghost cell.
 

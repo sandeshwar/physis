@@ -38,19 +38,20 @@
 //! is
 //!
 //! ```text
-//! p · h² · (c_outside − c_inside)      molecules / s
+//! P · h² · (c_outside − c_inside),   1/P = 1/p + h/(2D)      molecules / s
 //! ```
 //!
-//! with `c = n / h³` the cell's own count concentration and the same
-//! [`crate::bridge::Wall::flux`] the 1D solver uses. The signed rate is split
-//! into two non-negative channels, `p·h²·c_outside` inward and `p·h²·n/h³`
+//! with `c = n / h³` the cell's own count concentration. `P` puts the wall in
+//! series with the half cell between its face and the cell centre
+//! ([`crate::bridge::Wall::behind_half_cell`]). The signed rate is split
+//! into two non-negative channels, `P·h²·c_outside` inward and `P·h²·n/h³`
 //! outward, so both directions are sampled as ordinary Gillespie events in
 //! stochastic cells and materialised through a carried fractional residual in
 //! continuum cells. Every transfer is an integer molecule move across the face,
 //! counted in [`SpatialStep::wall_inflow`] / [`SpatialStep::wall_outflow`], so
 //! `after + outflow == before + inflow` holds exactly
-//! ([`SpatialStep::balance_holds`]). Pinning remains the `p → ∞` limit of the
-//! same wall.
+//! ([`SpatialStep::balance_holds`]). Pinning holds the cell centre at the
+//! reservoir; the `p → ∞` wall holds the face.
 //!
 //! # Event selection and propensity updates
 //!

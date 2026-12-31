@@ -268,7 +268,11 @@ round's inputs. Exchange fields form one flat namespace shared by all
 participants, so participants should namespace their field names
 (e.g. `a.temp`, `b.temp`). A one-dimensional conservative remapping
 helper moves a field between two participants' grids while preserving
-the total.
+the total. The two sides of a grid exchange each
+advance a copy of the other, so they take the same substeps, set by the
+smaller limit of the two, and go on from that copy within a round: the heat
+one side gives is the heat the other receives. A participant without a limit
+reports an infinite `stable_dt`.
 
 Rollback is all-or-nothing per round: at the start of every round all
 participants are snapshotted; if any participant step fails during the
@@ -362,22 +366,21 @@ it continues an equation run:
 - The checkpoint must carry `solver_id` `physis-equations` and per-field
   values beyond the synthetic `values` entry; anything else is rejected
   (exit 2).
-- The model is compiled fresh at its default grid. The program's
-  declared `total_steps` is compared with the checkpoint `step`: a
-  checkpoint step equal to `total_steps` reports already complete and
-  exits 0 without running; a step past `total_steps` is an error
-  (exit 2).
+- The model is compiled fresh at its default grid. The checkpoint `time`
+  is compared with the model's duration: at the horizon it reports already
+  complete and exits 0 without running; past it is an error (exit 2). The
+  step number is not used, because a stability-limited program takes more
+  steps than its nominal count.
 - The per-field checkpoint values seed a continuation at the
-  checkpoint time for the remaining steps to the model horizon,
+  checkpoint time and run to the model horizon,
   through the equations program's initial values. The continuation
   leg (`execute_from_state`) is session-driven for eligible programs
   and direct otherwise (see Session-driven equation execution above);
   bare `resume` still only validates and reports.
-- **Fixed-timestep exactness caveat:** `total_steps` is exact only for
-  fixed-timestep programs, so split-run exactness (interrupted +
-  resumed == uninterrupted, drift 0 on the tested oscillator) is
-  claimed only there. For programs whose step count is not fixed in
-  advance, the remaining-step arithmetic is nominal, not exact.
+- **Exactness:** a resumed run always reaches the horizon. A split run
+  reproduces an uninterrupted one (drift 0 on the tested oscillator) for
+  fixed-timestep programs; with a stability-limited step it agrees to
+  rounding when the coefficients do not change in time.
 - `--json` prints the same JSON report as `run --json` for the
   continuation leg and requires `--model`.
 

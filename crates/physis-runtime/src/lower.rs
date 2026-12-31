@@ -33,6 +33,7 @@
 
 use std::fmt;
 
+use crate::local_check::check_local;
 use physis_core::{Quantity, parse_unit};
 use physis_discir::flow::{Brinkman, Buoyancy};
 use physis_discir::flow3d::{Brinkman3D, Buoyancy3D};
@@ -41,14 +42,15 @@ use physis_discir::{
     Location3D, Material, Region, Region3D, Scalar2D, Scalar3D,
 };
 use physis_mpm::damage::{FractureParams, Grips};
+use physis_mpm::grid::{Wall, Walls};
 use physis_mpm::plasticity::J2Plasticity;
-use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, ResampleConfig, Walls, block};
+use physis_mpm::{MpmConfig as MpmRunConfig, NeoHookean, Particle, ResampleConfig, block};
 use physis_reaction::spatial3d::{Diffusivity as SpatialDiffusivity, SpatialGrid3};
 use physis_reaction::{Formula, MassAction, MichaelisMenten, ReactionNetwork, ReactionSpec};
 use physis_syntax::ast::{
     Argument, AssignOp, BinOp, Body, Couple, Domain, DomainSet, Expr, ExprKind, Field, Item, Law,
-    Material as AstMaterial, Member, Population, Solve, SolveClause, Species, Stmt, StringPart,
-    UnaryOp,
+    Material as AstMaterial, Member, Population, Reaction, Solve, SolveClause, Species, Stmt,
+    StringPart, UnaryOp,
 };
 
 use crate::constitutive::{ConstitutiveEvaluation, evaluate_material};
@@ -85,8 +87,8 @@ const FLOW_BODY_CELLS_3D_ACROSS: f64 = 4.0;
 /// coupled run uses the device projection instead of the host solve.
 const FLOW_3D_CELL_BUDGET: usize = 64_000;
 
-/// The source spells buoyancy through the free symbol `g`, which carries no
-/// unit; the reference solver pins it to standard gravity.
+/// Gravity in the buoyancy force when the source leaves `g` free and the body
+/// declares no gravity either (see [`buoyancy_gravity`]).
 /// Defined standard gravity: 9.80665 m/s^2 exact by definition.
 const STANDARD_GRAVITY: [f64; 2] = [0.0, -9.80665];
 
@@ -104,7 +106,7 @@ const UNTRACKED_REACTANT_CONCENTRATION: f64 = 1.0;
 
 /// Avogadro's number, the conversion from moles to the integer molecule counts
 /// the 3D spatial compartment solver keeps.
-pub const AVOGADRO: f64 = 6.022_140_76e23;
+pub use physis_reaction::AVOGADRO;
 
 /// A declaration that could not be lowered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -779,7 +781,9 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
                     "the region attribute requires a scalar equation system",
                 ));
             }
-            Item::Domain(d) if d.attributes.iter().any(|a| a.name == "boundary") => {
+            Item::Domain(d)
+                if !has_soft_body(items) && d.attributes.iter().any(|a| a.name == "boundary") =>
+            {
                 return Err(LowerError::new(
                     &d.name,
                     "the boundary attribute requires a scalar equation system",
@@ -1054,15 +1058,18 @@ fn lower_population(items: &[Item]) -> Result<Config, LowerError> {
             }
             Item::Solve(found) => solves.push(found),
             Item::Domain(found) => domains.push(found.name.as_str()),
-            Item::Material(_)
-            | Item::Species(_)
-            | Item::Field(_)
-            | Item::Body(_)
-            | Item::Law(_)
-            | Item::Reaction(_)
-            | Item::Couple(_)
-            | Item::Function(_)
-            | Item::Experiment(_) => {}
+            Item::Field(Field { name, .. })
+            | Item::Body(Body { name, .. })
+            | Item::Law(Law { name, .. })
+            | Item::Reaction(Reaction { name, .. })
+            | Item::Couple(Couple { name, .. }) => {
+                return Err(LowerError::new(
+                    name,
+                    "a module with a `population` runs only the stochastic population solver, \
+                     which would ignore this declaration; move the population to its own module",
+                ));
+            }
+            Item::Material(_) | Item::Species(_) | Item::Function(_) | Item::Experiment(_) => {}
         }
     }
 
@@ -1220,14 +1227,21 @@ fn population_rate(population: &Population, name: &str) -> Result<f64, LowerErro
     Ok(rate)
 }
 
+const NOT_IN_SOFT_BODY_MODULE: &str = "a module with a `SoftBody` runs only the material point \
+     solver, which would ignore this declaration; move it to its own module";
+
+/// Cells added out of plane on each side of an extruded 2D slab, so that the
+/// slab can thicken without running off its own grid.
+const SLAB_MARGIN_CELLS: usize = 2;
+
 /// Lowers a `SoftBody` module to MPM material points.
 ///
 /// Mapping from the declaration to `physis-mpm`:
 ///
 /// - `material` density comes from `rho` (or `rho0`), in kg/m³;
-/// - Young's modulus comes from `E` (or `youngs`), in Pa, defaulting to
+/// - Young's modulus comes from `E` (or `youngs`, `youngs_modulus`), in Pa, defaulting to
 ///   [`MPM_DEFAULT_YOUNGS`] when absent;
-/// - Poisson ratio comes from `nu` (or `poisson`), defaulting to
+/// - Poisson ratio comes from `nu` (or `poisson`, `poisson_ratio`), defaulting to
 ///   [`MPM_DEFAULT_POISSON`] when absent;
 /// - `Box2D(size: (w, h))` becomes a 3D slab whose out-of-plane depth is
 ///   `min(w, h)`; `Box3D(size: (x, y, z))` is used as declared;
@@ -1235,8 +1249,10 @@ fn population_rate(population: &Population, name: &str) -> Result<f64, LowerErro
 ///   (the 2D plane is `x`–`y`, with `z` out of plane), and `vel` is the
 ///   initial material-point velocity;
 /// - the background grid is the domain box with `z` extruded to the slab
-///   depth, and the time step is the MPM stability limit for the declared
-///   `max_courant`.
+///   depth plus [`SLAB_MARGIN_CELLS`], and the time step is the MPM stability
+///   limit for the declared `max_courant`;
+/// - the faces are open unless the domain declares `boundary: free_slip` or
+///   `boundary: no_slip`, and a body that leaves an open domain stops the run.
 fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError> {
     let mut domain: Option<&Domain> = None;
     let mut materials: Vec<&AstMaterial> = Vec::new();
@@ -1260,13 +1276,17 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             Item::Solve(found) => solves.push(found),
             Item::Law(_) => ignored_laws += 1,
             Item::Couple(_) => ignored_couples += 1,
-            Item::Field(_)
-            | Item::Species(_)
-            | Item::Population(_)
-            | Item::Reaction(_)
-            | Item::Function(_)
-            | Item::Experiment(_) => {}
+            Item::Field(Field { name, .. })
+            | Item::Species(Species { name, .. })
+            | Item::Population(Population { name, .. })
+            | Item::Reaction(Reaction { name, .. }) => {
+                return Err(LowerError::new(name, NOT_IN_SOFT_BODY_MODULE));
+            }
+            Item::Function(_) | Item::Experiment(_) => {}
         }
+    }
+    if let Some(other) = bodies.iter().find(|body| body.ty.name != "SoftBody") {
+        return Err(LowerError::new(&other.name, NOT_IN_SOFT_BODY_MODULE));
     }
 
     let soft_bodies: Vec<&Body> = bodies
@@ -1312,6 +1332,8 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         })?;
 
     let mut notes = Vec::new();
+    check_soft_material(material, &mut notes)?;
+    check_soft_body(body)?;
     let density_expr = binding(material, &["rho", "rho0"]).ok_or_else(|| {
         LowerError::new(
             material_name,
@@ -1319,7 +1341,7 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         )
     })?;
     let density = quantity_in(density_expr, None, "kg/m^3", material_name, "`rho`")?;
-    let youngs = match binding(material, &["E", "youngs"]) {
+    let youngs = match binding(material, &["E", "youngs", "youngs_modulus"]) {
         Some(expr) => quantity_in(expr, None, "Pa", material_name, "`E`")?,
         None => {
             notes.push(format!(
@@ -1328,7 +1350,7 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             MPM_DEFAULT_YOUNGS
         }
     };
-    let poisson = match binding(material, &["nu", "poisson"]) {
+    let poisson = match binding(material, &["nu", "poisson", "poisson_ratio"]) {
         Some(expr) => dimensionless_in(expr, material_name, "`nu`")?,
         None => {
             notes.push(format!(
@@ -1513,6 +1535,24 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
                 )
             },
         )?;
+        // Damage localises on one or two layers of material points whatever
+        // the band width, and the law assumes that they fill the band.
+        if (band_width - spacing).abs() > 1e-9 * spacing {
+            notes.push(format!(
+                "warning: the crack-band width of {band_width:e} m differs from the spacing of \
+                 {spacing:e} m: a crack forms on one or two layers of material points, so it \
+                 dissipates about {:.2} times G_c per layer",
+                spacing / band_width
+            ));
+        }
+        let opening = 2.0 * fracture_energy / tensile_strength;
+        if opening > spacing {
+            notes.push(format!(
+                "warning: a crack opens by 2 G_c / f_t = {opening:e} m before it carries no \
+                 stress, more than the spacing of {spacing:e} m: material points lose contact \
+                 first, so the dissipated energy is not calibrated to G_c"
+            ));
+        }
         Some((tensile_strength, fracture_energy, band_width))
     } else {
         None
@@ -1685,7 +1725,19 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         particle.velocity = velocity;
     }
 
-    let (origin, extent, cell_min, cell_max) = match domain.ty.name.as_str() {
+    let wall = soft_body_wall(domain)?;
+    if fluid.is_some() && wall != Wall::Open {
+        return Err(LowerError::new(
+            &domain.name,
+            "`boundary` is not supported for a `SoftBody` coupled to a `fluid` yet",
+        ));
+    }
+    // The box and cell range are read by the same parsers as every other path.
+    let mut domain = domain.clone();
+    domain.attributes.retain(|found| found.name != "boundary");
+    let domain = &domain;
+    let extruded = domain.ty.name == "Volume2D";
+    let (mut origin, mut extent, cell_min, cell_max) = match domain.ty.name.as_str() {
         "Volume2D" => {
             let geometry = domain_geometry(domain)?;
             let depth = high[2] - low[2];
@@ -1713,7 +1765,7 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         }
     };
     let cell = spacing.clamp(cell_min, cell_max);
-    let cell_counts = match cells {
+    let mut cell_counts = match cells {
         Some(count) => [count, count, count],
         None => [
             (extent[0] / cell).round().max(1.0) as usize,
@@ -1721,6 +1773,12 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             (extent[2] / cell).round().max(1.0) as usize,
         ],
     };
+    if extruded {
+        let margin = SLAB_MARGIN_CELLS as f64 * extent[2] / cell_counts[2] as f64;
+        origin[2] -= margin;
+        extent[2] += 2.0 * margin;
+        cell_counts[2] += 2 * SLAB_MARGIN_CELLS;
+    }
     let grid = Grid3D::new(
         origin[0],
         origin[1],
@@ -1790,7 +1848,16 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
 
     let mut config = MpmRunConfig::new(dt);
     config.gravity = gravity;
-    config.walls = Walls::open();
+    config.walls = Walls {
+        left: wall,
+        right: wall,
+        bottom: wall,
+        top: wall,
+        ..Walls::open()
+    };
+    if !extruded {
+        (config.walls.back, config.walls.front) = (wall, wall);
+    }
 
     let mass = elasticity.density() * (high[0] - low[0]) * (high[1] - low[1]) * (high[2] - low[2]);
     Ok(Config::Mpm(Box::new(MpmCase {
@@ -1812,11 +1879,134 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
     })))
 }
 
+/// The wall a `boundary` attribute puts on the faces of a soft body's domain.
+fn soft_body_wall(domain: &Domain) -> Result<Wall, LowerError> {
+    let Some(attribute) = domain.attributes.iter().find(|a| a.name == "boundary") else {
+        return Ok(Wall::Open);
+    };
+    match &attribute.value.kind {
+        ExprKind::Ident(name) if name == "free_slip" => Ok(Wall::FreeSlip),
+        ExprKind::Ident(name) if name == "no_slip" => Ok(Wall::NoSlip),
+        _ => Err(LowerError::new(
+            &domain.name,
+            "`boundary` must be `free_slip` or `no_slip` for a `SoftBody`; leave it out for open faces",
+        )),
+    }
+}
+
 /// Lowers a `fluid: <material>` body property to an [`MpmFluid`].
 ///
 /// The referenced material supplies the fluid's density (`rho`/`rho0`) and
 /// dynamic viscosity (`mu`/`viscosity`). The body's volume `V` sets the
 /// effective sphere radius `a = (3V / 4π)^(1/3)` used by the drag closure.
+/// Properties the MPM path reads from a `SoftBody` material. Each group is one
+/// quantity under its accepted spellings.
+const SOFT_MATERIAL_PROPERTIES: [&[&str]; 3] = [
+    &["rho", "rho0"],
+    &["E", "youngs", "youngs_modulus"],
+    &["nu", "poisson", "poisson_ratio"],
+];
+
+/// Thermal and flow properties of a material shared with another solver. They
+/// have no effect on the mechanics, so they are reported rather than refused.
+const NON_MECHANICAL_PROPERTIES: [&str; 8] = [
+    "cp",
+    "k",
+    "beta",
+    "alpha",
+    "T_ref",
+    "mu",
+    "viscosity",
+    "dynamic_viscosity",
+];
+
+/// Properties the MPM path reads from a `SoftBody`, grouped the same way.
+const SOFT_BODY_PROPERTIES: [&[&str]; 14] = [
+    &["shape"],
+    &["pos"],
+    &["vel"],
+    &["gravity"],
+    &["spacing"],
+    &["max_stretch"],
+    &["yield_stress", "sigma_y"],
+    &["hardening"],
+    &["fracture_strength", "tensile_strength", "f_t"],
+    &["fracture_energy", "G_c"],
+    &["fracture_band", "crack_band", "band_width"],
+    &["fluid"],
+    &["grip_velocity", "pull_velocity"],
+    &["load_axis"],
+];
+
+/// Descriptive body properties with no physical meaning.
+const TEXT_PROPERTIES: [&str; 6] = ["title", "label", "name", "description", "units", "formula"];
+
+/// Rejects a second spelling of a quantity already read, which would otherwise
+/// be dropped in favour of the first. Returns whether `name` is known at all.
+fn claim_property<'a>(
+    name: &'a str,
+    groups: &[&[&str]],
+    seen: &mut Vec<(usize, &'a str)>,
+    declaration: &str,
+) -> Result<bool, LowerError> {
+    let Some(group) = groups.iter().position(|names| names.contains(&name)) else {
+        return Ok(false);
+    };
+    if let Some((_, first)) = seen.iter().find(|(found, _)| *found == group) {
+        return Err(LowerError::new(
+            declaration,
+            format!("`{first}` and `{name}` declare the same property; keep one"),
+        ));
+    }
+    seen.push((group, name));
+    Ok(true)
+}
+
+/// A misspelt modulus must not turn into the default one.
+fn check_soft_material(material: &AstMaterial, notes: &mut Vec<String>) -> Result<(), LowerError> {
+    let mut seen = Vec::new();
+    for entry in &material.entries {
+        let name = entry.name.as_str();
+        if claim_property(name, &SOFT_MATERIAL_PROPERTIES, &mut seen, &material.name)? {
+            continue;
+        }
+        if NON_MECHANICAL_PROPERTIES.contains(&name) {
+            notes.push(format!(
+                "material `{}`: `{name}` is not used by the MPM solve",
+                material.name
+            ));
+            continue;
+        }
+        return Err(LowerError::new(
+            &material.name,
+            format!(
+                "property `{name}` is not used by an MPM material (it reads `rho`, `E` and `nu`; \
+                 yield and fracture properties go on the `SoftBody`)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_soft_body(body: &Body) -> Result<(), LowerError> {
+    let mut seen = Vec::new();
+    for member in &body.entries {
+        let Member::Property(property) = member else {
+            continue;
+        };
+        let name = property.name.as_str();
+        if !claim_property(name, &SOFT_BODY_PROPERTIES, &mut seen, &body.name)?
+            && !TEXT_PROPERTIES.contains(&name)
+        {
+            return Err(LowerError::new(
+                &body.name,
+                format!("body property `{name}` is not supported on a `SoftBody`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn lower_mpm_fluid(
     expr: &Expr,
     materials: &[&AstMaterial],
@@ -2227,8 +2417,10 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         None,
         velocity_name,
         coupled || velocity != [0.0; 2],
+        items,
     )?;
-    let solid_binding = check_energy_law(solid_law, solid_temperature, Some(body), None, false)?;
+    let solid_binding =
+        check_energy_law(solid_law, solid_temperature, Some(body), None, false, items)?;
     check_couple(
         couple,
         domain,
@@ -2282,7 +2474,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         Some(fluid_material.reference_temperature()),
     )?;
 
-    let has_buoyancy = if let Some(law) = momentum_law
+    let buoyant = if let Some(law) = momentum_law
         && coupled
     {
         check_momentum_law(
@@ -2293,9 +2485,9 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
             &fields,
         )?
     } else {
-        false
+        None
     };
-    let boussinesq = has_buoyancy.then(|| BoussinesqDensity {
+    let boussinesq = buoyant.as_ref().map(|_| BoussinesqDensity {
         rho0: fluid_material.density(),
         beta: fluid_material.thermal_expansion(),
         t_ref: fluid_material.reference_temperature(),
@@ -2405,14 +2597,26 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
     );
 
     if let Some(momentum_law) = momentum_law {
-        let buoyancy = if has_buoyancy {
-            Some(Buoyancy::new(
-                STANDARD_GRAVITY,
-                fluid_material.thermal_expansion(),
-                fluid_material.reference_temperature(),
-            ))
-        } else {
-            None
+        let mut gravity_source = "";
+        let buoyancy = match buoyant {
+            Some(BuoyantForce { gravity }) => {
+                let declared = gravity
+                    .map(|expr| vector_in(expr, None, "m/s^2", &momentum_law.name, "`g`"))
+                    .transpose()?;
+                let (gravity, source) = buoyancy_gravity(
+                    declared,
+                    body_property(body, "gravity").map(|_| body_shape.gravity),
+                    STANDARD_GRAVITY,
+                    &momentum_law.name,
+                )?;
+                gravity_source = source;
+                Some(Buoyancy::new(
+                    gravity,
+                    fluid_material.thermal_expansion(),
+                    fluid_material.reference_temperature(),
+                ))
+            }
+            None => None,
         };
         notes.push(format!(
             "law `{}`: incompressible momentum{}, Brinkman no-slip on `{}` and a \
@@ -2428,7 +2632,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
         match &buoyancy {
             Some(buoyancy) => notes.push(format!(
                 "buoyancy: Boussinesq -beta (T - T_ref) g with beta {:e} 1/K, T_ref {:?} K, \
-                 g {:?} m/s² (the declared `g` carries no unit; standard gravity is used)",
+                 g {:?} m/s² ({gravity_source})",
                 buoyancy.beta, buoyancy.t_ref, buoyancy.gravity
             )),
             None => notes.push(
@@ -2773,9 +2977,16 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         .iter()
         .find(|field| field.ty.name == "Vector")
         .map(|field| field.name.as_str());
-    let fluid_binding =
-        check_energy_law(fluid_law, fluid_temperature, None, velocity_name, coupled)?;
-    let solid_binding = check_energy_law(solid_law, solid_temperature, Some(body), None, false)?;
+    let fluid_binding = check_energy_law(
+        fluid_law,
+        fluid_temperature,
+        None,
+        velocity_name,
+        coupled,
+        items,
+    )?;
+    let solid_binding =
+        check_energy_law(solid_law, solid_temperature, Some(body), None, false, items)?;
     check_couple(
         couple,
         domain,
@@ -2834,7 +3045,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         Some(fluid_material.reference_temperature()),
     )?;
 
-    let has_buoyancy = if let Some(law) = momentum_law
+    let buoyant = if let Some(law) = momentum_law
         && coupled
     {
         check_momentum_law(
@@ -2845,9 +3056,9 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
             &fields,
         )?
     } else {
-        false
+        None
     };
-    let boussinesq = has_buoyancy.then(|| BoussinesqDensity {
+    let boussinesq = buoyant.as_ref().map(|_| BoussinesqDensity {
         rho0: fluid_material.density(),
         beta: fluid_material.thermal_expansion(),
         t_ref: fluid_material.reference_temperature(),
@@ -2963,14 +3174,26 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
     if let Some(momentum_law) = momentum_law
         && coupled
     {
-        let buoyancy = if has_buoyancy {
-            Some(Buoyancy3D::new(
-                STANDARD_GRAVITY_3D,
-                fluid_material.thermal_expansion(),
-                fluid_material.reference_temperature(),
-            ))
-        } else {
-            None
+        let mut gravity_source = "";
+        let buoyancy = match buoyant {
+            Some(BuoyantForce { gravity }) => {
+                let declared = gravity
+                    .map(|expr| vector3_in(expr, None, "m/s^2", &momentum_law.name, "`g`"))
+                    .transpose()?;
+                let (gravity, source) = buoyancy_gravity(
+                    declared,
+                    body_property(body, "gravity").map(|_| body_shape.gravity),
+                    STANDARD_GRAVITY_3D,
+                    &momentum_law.name,
+                )?;
+                gravity_source = source;
+                Some(Buoyancy3D::new(
+                    gravity,
+                    fluid_material.thermal_expansion(),
+                    fluid_material.reference_temperature(),
+                ))
+            }
+            None => None,
         };
         notes.push(format!(
             "law `{}`: incompressible momentum{}, Brinkman no-slip on `{}` and a \
@@ -2986,7 +3209,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
         match &buoyancy {
             Some(buoyancy) => notes.push(format!(
                 "buoyancy: Boussinesq -beta (T - T_ref) g with beta {:e} 1/K, T_ref {:?} K, \
-                 g {:?} m/s² (the declared `g` carries no unit; standard gravity is used)",
+                 g {:?} m/s² ({gravity_source})",
                 buoyancy.beta, buoyancy.t_ref, buoyancy.gravity
             )),
             None => notes.push(
@@ -3186,8 +3409,8 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
             )
         })?;
     // The 3D spatial solver keeps integer molecule counts, so its concentration
-    // unit is molecules/m³ rather than mol/m³. Scale the rate laws by Avogadro
-    // on that path; the module's declarations and the analytic length stay in
+    // unit is molecules/m³ rather than mol/m³. The network is converted on
+    // that path; the module's declarations and the analytic length stay in
     // physical units.
     let is_spatial3d = tissue.ty.name == "Volume3D";
     let geometry = if is_spatial3d {
@@ -3195,7 +3418,6 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
     } else {
         Some(domain_geometry(tissue)?)
     };
-    let law_scale = if is_spatial3d { AVOGADRO } else { 1.0 };
 
     let vessel_name = couple_domain_names(&couple.on)
         .into_iter()
@@ -3267,7 +3489,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                 }
                 let spec =
                     ReactionSpec::new(&reaction_item.name, reactants.clone(), products.clone())
-                        .with_law(MichaelisMenten::new(vmax * law_scale, km * law_scale))
+                        .with_law(MichaelisMenten::new(vmax, km))
                         .with_substrate(&substrate);
                 let index = network
                     .add_reaction(spec)
@@ -3283,12 +3505,8 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                         "the mass-action rate constant must be positive",
                     ));
                 }
-                let scaled_rate = if is_spatial3d {
-                    rate_constant * AVOGADRO.powf(1.0 - order)
-                } else {
-                    rate_constant
-                };
-                if !(scaled_rate.is_finite() && scaled_rate > 0.0) {
+                let scale = AVOGADRO.powf(1.0 - order);
+                if is_spatial3d && !(rate_constant * scale).is_normal() {
                     return Err(LowerError::new(
                         &reaction_item.name,
                         "mass-action rate is outside the representable range in molecule units",
@@ -3296,12 +3514,16 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                 }
                 let spec =
                     ReactionSpec::new(&reaction_item.name, reactants.clone(), products.clone())
-                        .with_law(MassAction::new(scaled_rate));
+                        .with_law(MassAction::new(rate_constant));
                 network
                     .add_reaction(spec)
                     .map_err(|error| LowerError::new(&reaction_item.name, error.to_string()))?;
             }
         }
+    }
+
+    if is_spatial3d {
+        network = network.in_molecule_units();
     }
 
     let (wall_species, reservoir, permeability) = wall_coupling(couple)?;
@@ -5092,13 +5314,15 @@ fn property_of(expr: &Expr, owner: &str, key: &str) -> bool {
 /// Check the incompressible Newtonian equation that the projection solver
 /// advances. Only an applied Boussinesq force enables buoyancy. In particular,
 /// the transpose in `(∇v)^T` does not refer to the temperature field `T`.
-fn check_momentum_law(
-    law: &Law,
+///
+/// Returns the buoyant force the law applies, if any.
+fn check_momentum_law<'a>(
+    law: &'a Law,
     fluid_material: ThermalBinding<'_>,
     velocity: Option<&str>,
     temperature: &str,
     fields: &[&Field],
-) -> Result<bool, LowerError> {
+) -> Result<Option<BuoyantForce<'a>>, LowerError> {
     let unsupported = || {
         LowerError::new(
             &law.name,
@@ -5214,7 +5438,7 @@ fn check_momentum_law(
         return Err(unsupported());
     }
 
-    let Some(force) = force else { return Ok(false) };
+    let Some(force) = force else { return Ok(None) };
     let force = resolve(force).unwrap_or(force);
     let (weight, expansion) = binary(force, BinOp::Mul).ok_or_else(unsupported)?;
     let (rho, gravity) = binary(weight, BinOp::Mul).ok_or_else(unsupported)?;
@@ -5230,7 +5454,40 @@ fn check_momentum_law(
     {
         return Err(unsupported());
     }
-    Ok(true)
+    Ok(Some(BuoyantForce {
+        gravity: binding("g"),
+    }))
+}
+
+/// The Boussinesq force of a momentum law.
+struct BuoyantForce<'a> {
+    /// The law's own `let g`, when it has one.
+    gravity: Option<&'a Expr>,
+}
+
+/// The gravity that acts on the fluid, and where it came from.
+///
+/// Fluid and body share one gravity, so the law's `g` and the body's `gravity`
+/// must agree when both are given. Either one alone sets it, and standard
+/// gravity applies only when the source gives neither.
+fn buoyancy_gravity<const N: usize>(
+    declared: Option<[f64; N]>,
+    body: Option<[f64; N]>,
+    standard: [f64; N],
+    law: &str,
+) -> Result<([f64; N], &'static str), LowerError> {
+    match (declared, body) {
+        (Some(declared), Some(body)) if declared != body => Err(LowerError::new(
+            law,
+            format!(
+                "`g` is {declared:?} m/s² but the body's `gravity` is {body:?} m/s²; the fluid \
+                 and the body share one gravity"
+            ),
+        )),
+        (Some(declared), _) => Ok((declared, "declared by the law")),
+        (None, Some(body)) => Ok((body, "the body's declared gravity")),
+        (None, None) => Ok((standard, "standard gravity; none is declared")),
+    }
 }
 
 /// The exact material properties and temperature selected by a heat law.
@@ -5253,6 +5510,7 @@ fn check_energy_law<'a>(
     solid: Option<&Body>,
     velocity: Option<&str>,
     advects: bool,
+    items: &[Item],
 ) -> Result<ThermalBinding<'a>, LowerError> {
     let unsupported = || {
         LowerError::new(
@@ -5298,6 +5556,8 @@ fn check_energy_law<'a>(
                 if !is_local_check {
                     return Err(unsupported());
                 }
+                check_local(law, lhs, rhs, items)
+                    .map_err(|detail| LowerError::new(&law.name, detail))?;
             }
             Stmt::Assign { op, value, .. } => {
                 let is_noop_delta = matches!(

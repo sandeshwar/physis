@@ -58,7 +58,7 @@ fn compile_explains_operators_and_inputs_without_solving() {
         &["--grid", "8"],
     ));
     for needle in [
-        "SSP-RK2",
+        "SSP-RK3",
         "[8, 8]",
         "boundary periodic",
         "d/dt(a)",

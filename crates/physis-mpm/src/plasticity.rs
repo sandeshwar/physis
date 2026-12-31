@@ -190,35 +190,11 @@ impl J2Plasticity {
 
     /// Runs the J2 return mapping for total deformation `deformation` and
     /// commits the new plastic history to `state`.
-    ///
-    /// This is [`Self::return_map_scaled`] with an undamaged yield surface.
     pub fn return_map(
         &self,
         state: &mut PlasticState,
         deformation: &Mat3,
     ) -> Option<PlasticUpdate> {
-        self.return_map_scaled(state, deformation, 1.0)
-    }
-
-    /// Runs the J2 return mapping against a yield surface scaled by
-    /// `yield_scale`, `σ_y + H α → yield_scale (σ_y + H α)`.
-    ///
-    /// A combined plastic-damage model passes its current degradation
-    /// `1 − d`, so damage softens the yield surface (Lemaitre coupling). The
-    /// returned stress is the effective stress `τ₀ = τ(F_e)` on the scaled
-    /// surface and `plastic_dissipation` is the effective plastic work
-    /// `∫ yield_scale (σ_y + H α) dα`; the caller applies the degradation to
-    /// both the stress and the dissipation ledger. A scale of one reproduces
-    /// the undamaged [`Self::return_map`].
-    pub fn return_map_scaled(
-        &self,
-        state: &mut PlasticState,
-        deformation: &Mat3,
-        yield_scale: f64,
-    ) -> Option<PlasticUpdate> {
-        if !(yield_scale.is_finite() && yield_scale >= 0.0) {
-            return None;
-        }
         let jacobian = deformation.determinant();
         if !jacobian.is_finite() || jacobian <= 0.0 {
             return None;
@@ -229,7 +205,7 @@ impl J2Plasticity {
         let trial_stress = self.elastic.kirchhoff_stress(&trial_elastic)?;
         let trial_deviator = deviatoric(&trial_stress);
         let trial_equivalent = (1.5 * trial_deviator.frobenius_squared()).sqrt();
-        let trial_yield = yield_scale * (self.yield_stress + self.hardening * start_alpha);
+        let trial_yield = self.yield_stress + self.hardening * start_alpha;
         if trial_equivalent <= trial_yield * (1.0 + YIELD_TOLERANCE) {
             return Some(PlasticUpdate {
                 stress: trial_stress,
@@ -240,7 +216,7 @@ impl J2Plasticity {
             });
         }
         let direction = trial_deviator.scale(1.5 / trial_equivalent);
-        let tangent = 3.0 * self.elastic.mu() + yield_scale * self.hardening;
+        let tangent = 3.0 * self.elastic.mu() + self.hardening;
         if !tangent.is_finite() || tangent <= 0.0 {
             return None;
         }
@@ -262,8 +238,7 @@ impl J2Plasticity {
             stress = self.elastic.kirchhoff_stress(&elastic)?;
             let deviator = deviatoric(&stress);
             let equivalent = (1.5 * deviator.frobenius_squared()).sqrt();
-            let yield_stress =
-                yield_scale * (self.yield_stress + self.hardening * (start_alpha + delta_gamma));
+            let yield_stress = self.yield_stress + self.hardening * (start_alpha + delta_gamma);
             let residual = equivalent - yield_stress;
             if !residual.is_finite() || !yield_stress.is_finite() {
                 return None;
@@ -291,9 +266,8 @@ impl J2Plasticity {
             return None;
         }
         let plastic = elastic.inverse()? * *deformation;
-        let plastic_dissipation = yield_scale
-            * (self.yield_stress
-                + 0.5 * self.hardening * (start_alpha + start_alpha + delta_gamma))
+        let plastic_dissipation = (self.yield_stress
+            + 0.5 * self.hardening * (start_alpha + start_alpha + delta_gamma))
             * delta_gamma;
         state.plastic_deformation = plastic;
         state.equivalent_plastic_strain = start_alpha + delta_gamma;

@@ -25,15 +25,15 @@
 //! [`Lbm2d::density`] reports `0` and [`Lbm2d::velocity`] reports `(0, 0)`
 //! there, and [`Lbm2d::total_mass`] is the fluid mass.
 //!
-//! Body force is applied in [`Lbm2d::step`] by a Guo-lite velocity shift:
-//! collision relaxes toward the equilibrium evaluated at
-//! `u + force * dt / rho` with `dt = 1`, which adds `force * dt` to the
-//! momentum of every fluid node per step. This is deliberately simpler
-//! than the full Guo forcing source term; at the small forces and Mach
-//! numbers used here it drives the correct momentum balance, but it is
-//! not a second-order-accurate forcing scheme at large force. The
-//! macroscopic velocity reported by [`Lbm2d::velocity`] is always the raw
-//! momentum `sum_i f_i c_i / rho`, without the force shift.
+//! Body force is applied in [`Lbm2d::step`] with the forcing term of Guo,
+//! Zheng and Shi (Phys. Rev. E 65, 046308, 2002): collision relaxes toward
+//! the equilibrium at the mid-step velocity `u + force / (2 rho)`, and each
+//! population gains
+//! `(1 - 1/(2 tau)) w_i ((c_i - v)/cs2 + (c_i.v) c_i/cs2^2) . force` at that
+//! velocity `v`. This adds exactly `force` to the momentum of every fluid
+//! node per step at any `tau`. The macroscopic velocity reported by
+//! [`Lbm2d::velocity`] is always the raw momentum `sum_i f_i c_i / rho`,
+//! without the mid-step shift.
 
 /// Squared lattice speed of sound, `cs2 = 1/3` in lattice units.
 pub const CS2: f64 = 1.0 / 3.0;
@@ -244,15 +244,15 @@ impl Lbm2d {
     /// Advance one lattice time step (`dt = 1`) under a uniform body
     /// force density `force` (a force per unit volume, in lattice units).
     ///
-    /// Collision is BGK relaxation toward the equilibrium at the shifted
-    /// velocity `u + force / rho` (Guo-lite velocity shift; see the module
-    /// documentation), where `u` is the raw momentum velocity. Streaming
+    /// Collision is BGK relaxation with the Guo forcing term (see the
+    /// module documentation). Streaming
     /// is periodic in `x` and, for periodic lattices, in `y`; in channels
     /// with solid rows, populations that would enter a solid node bounce
     /// back to their source node with the opposite direction index.
     /// Mass is conserved by construction up to floating-point rounding.
     pub fn step(&mut self, force: [f64; 2]) {
-        // Collision (in place): f <- f + (f_eq(rho, u + F/rho) - f) / tau.
+        // Collision (in place): f <- f + (f_eq(rho, v) - f) / tau + S(v, F).
+        let forcing = 1.0 - 0.5 / self.tau;
         for pops in self.f.iter_mut() {
             let rho: f64 = pops.iter().sum();
             if rho == 0.0 {
@@ -263,10 +263,18 @@ impl Lbm2d {
                 mom[0] += pop * VELOCITY_SET[k][0] as f64;
                 mom[1] += pop * VELOCITY_SET[k][1] as f64;
             }
-            let u_shift = [mom[0] / rho + force[0] / rho, mom[1] / rho + force[1] / rho];
-            let f_eq = Self::equilibrium(rho, u_shift);
+            let v = [
+                (mom[0] + 0.5 * force[0]) / rho,
+                (mom[1] + 0.5 * force[1]) / rho,
+            ];
+            let f_eq = Self::equilibrium(rho, v);
             for k in 0..9 {
-                pops[k] += (f_eq[k] - pops[k]) / self.tau;
+                let c = VELOCITY_SET[k].map(f64::from);
+                let along = (c[0] * v[0] + c[1] * v[1]) / (CS2 * CS2);
+                let push: f64 = (0..2)
+                    .map(|axis| ((c[axis] - v[axis]) / CS2 + along * c[axis]) * force[axis])
+                    .sum();
+                pops[k] += (f_eq[k] - pops[k]) / self.tau + forcing * WEIGHTS[k] * push;
             }
         }
 
@@ -369,6 +377,40 @@ mod tests {
         }
         let drift = (sim.total_mass() - mass0).abs();
         assert!(drift < 1e-10, "mass drift {drift} over 500 forced steps");
+    }
+
+    #[test]
+    fn a_body_force_adds_its_momentum_at_any_relaxation_time() {
+        for tau in [0.6, 1.0, 2.0] {
+            let force = [1.0e-5, -2.0e-5];
+            let mut sim = Lbm2d::new_periodic(4, 4, tau);
+            for _ in 0..10 {
+                sim.step(force);
+            }
+            for u in sim.velocity() {
+                for axis in 0..2 {
+                    let expected = 10.0 * force[axis];
+                    assert!((u[axis] / expected - 1.0).abs() < 1e-9, "tau {tau}: {u:?}");
+                }
+            }
+            let (nx, ny) = (2, 19);
+            let mut channel = Lbm2d::new(nx, ny, tau);
+            let height = (ny - 2) as f64;
+            // Ten times the time that momentum takes to cross the channel.
+            for _ in 0..(height * height / channel.viscosity()) as usize {
+                channel.step([1.0e-5, 0.0]);
+            }
+            let centre = channel.velocity()[ny / 2 * nx][0];
+            // Halfway bounce-back slips by a known amount, and the raw
+            // momentum lags the mid-step velocity by half the force.
+            let slip = (16.0 * (tau - 0.5) * (tau - 0.5) - 3.0) / 12.0;
+            let profile = (height * height / 4.0 + slip) / (2.0 * channel.viscosity());
+            let exact = 1.0e-5 * (profile - 0.5);
+            assert!(
+                (centre / exact - 1.0).abs() < 1e-3,
+                "tau {tau}: {centre} {exact}"
+            );
+        }
     }
 
     #[test]

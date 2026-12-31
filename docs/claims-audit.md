@@ -96,17 +96,17 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | R29 | Reaction diffusion device threshold and small-grid host note | `961` | `physis run examples/tissue_oxygen_2d.phys --backend gpu` prints the host note at 961 cells; `DEVICE_DIFFUSION_MIN_CELLS` is 65,536; `docs_snippets.rs::documented_run_flags_match_cli` | verified |
 | R30 | Reaction GPU vs CPU at 256²: ≈111× faster in this run (8.8 s against 977 s, release; CPU under concurrent load, earlier clean 655 s baseline ≈74×) | `111` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
 | R31 | Reaction GPU agreement with CPU at 256² (mean O₂, depth, supplied, consumed) | `2.6e-8` | same `--grid 256` runs in `--json`: mean O₂ 1.56e-8, depth 7.24e-9, consumed 2.61e-8, supplied 4.34e-9; `acceptance.rs::gpu_reaction_diffusion_matches_the_cpu` bounds the forced-device example at 1e-6 | verified |
-| R32 | 3D conduction GPU path: `backend: gpu (metal)`, sphere 598.3089873403524 K, water 293.15009736380557 K, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement at sphere mean | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu` prints these lines; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
+| R32 | 3D conduction GPU path: `backend: gpu (metal)`, sphere 598.3089873403551 K, water 293.15009736380557 K, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16), 4.8e-15 relative agreement at sphere mean | `598.3089873403551` | `physis run examples/hot_sphere_3d.phys --backend gpu` prints these lines; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
 | R33 | 3D GPU speed at 96³: 0.089 s GPU against 0.301 s CPU (3.4×); 48³ is dispatch-bound at 0.038 s GPU against 0.021 s CPU | `0.089` | `physis run examples/hot_sphere_3d.phys --grid 96/48 --backend gpu/cpu` (release); timing-dependent | excluded |
 | R34 | `physis check` tissue_oxygen_3d reports ok items | `9` | `physis check examples/tissue_oxygen_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
 | R35 | 3D tissue grid | `16` | `physis run examples/tissue_oxygen_3d.phys --backend cpu` prints `grid: 16 x 8 x 8 cells`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | R36 | 3D tissue steps | `605` | same run; same test | verified |
-| R37 | 3D tissue steady-state warm-up steps | `1664` | same run; same test | verified |
-| R38 | 3D tissue O2 molecules before | `32657232962` | same run; same test | verified |
-| R39 | 3D tissue O2 inflow through wall | `22042624058` | same run; same test | verified |
-| R40 | 3D tissue O2 consumed by respiration | `20405182842` | same run; same test | verified |
-| R41 | 3D tissue O2 molecules after | `34294674178` | same run; same test | verified |
-| R42 | 3D tissue diffusion length (m) | `0.00011997793066431172` | same run; same test | verified |
+| R37 | 3D tissue steady-state warm-up steps | `4079` | same run; same test | verified |
+| R38 | 3D tissue O2 molecules before | `32705054912` | same run; same test | verified |
+| R39 | 3D tissue O2 inflow through wall | `19931239680` | same run; same test | verified |
+| R40 | 3D tissue O2 consumed by respiration | `19931116416` | same run; same test | verified |
+| R41 | 3D tissue O2 molecules after | `32705178176` | same run; same test | verified |
+| R42 | 3D tissue diffusion length (m) | `0.00012926306828486194` | same run; same test | verified |
 | R43 | 3D coupled run at `--grid 32`: sphere mean temperature | `599.5167872880277` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | R44 | 3D coupled run at `--grid 32`: steps | `32` | same run; same test | verified |
 | R45 | 3D coupled run at `--grid 32`: max CFL | `0.0020964446116519208` | same run; same test | verified |
@@ -153,7 +153,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | B18 | `cavity_2d_ghia_error` baseline | `0.0355` | `cargo run -p xtask -- bench`; `physis-discir` `flow3d_cavity` test | verified |
 | B19 | `conjugate_3d_temperature_error` baseline | `3.701e-3` | `cargo run -p xtask -- bench`; `physis-discir` `conjugate3d` test | verified |
 | B20 | `mms_coupled_velocity_order` baseline | `1.9074` | `cargo run -p xtask -- bench`; `physis-discir` `mms_coupled` test | verified |
-| B21 | `tau_leap_accuracy` baseline | `3.787e-3` | `cargo run -p xtask -- bench`; `physis-reaction` `spatial3d_tau` test | verified |
+| B21 | `tau_leap_accuracy` baseline | `6.674e-4` | `cargo run -p xtask -- bench`; `physis-reaction` `spatial3d_tau` test | verified |
 | B22 | `tau_leap_speedup` baseline 6.28× | `6.28` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
 | B23 | `coupled3d_gpu_throughput` baseline 32³ | `3.442e7` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
 | B24 | 3D coupled throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND`; `xtask bench --check` | verified |
@@ -181,8 +181,8 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | G15 | Before/after wall-time table (0.217→0.0779 s etc.) | `0.0779` | `transport_throughput` example, timing dependent | excluded |
 | G16 | Hot-disk cell split 12.85k fine / 249.3k coarse at 512² | `12.85k` | benchmark narrative; no fixture asserts the counts | unguarded |
 | G17 | Transport census drift, 256², 5000 steps | `1.838e-12` | no test runs that 256²/5000-step census fixture | unguarded |
-| G18 | Transport vs f64 CPU, 500 steps, 48² | `2.495e-11` | `physis-gpu` `transport` test prints 2.495e-11 | verified |
-| G19 | Transport vs f64 CPU, 200 steps, mixed bucket, 32² | `1.248e-13` | `physis-gpu` `transport` test prints 1.248e-13 | verified |
+| G18 | Transport vs f64 CPU, 500 steps, 48² | `1.537e-14` | `physis-gpu` `transport` test prints 1.537e-14 | verified |
+| G19 | Transport vs f64 CPU, 200 steps, mixed bucket, 32² | `2.211e-14` | `physis-gpu` `transport` test prints 2.211e-14 | verified |
 | G20 | DS stencil vs f64 CPU, 500 steps, 512² | `1.263e-13` | `throughput` example (prints 1.263e-13) | verified |
 | G21 | DS stencil drift, 5000 steps, 256² | `2.813e-14` | `throughput` example (prints 2.813e-14) | verified |
 | G22 | `xtask bench` measured GPU throughput vs saved baseline | `8.80e9` | hardware dependent; release `throughput` example | excluded |
@@ -229,7 +229,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | K11 | Gas constant 8.31446261815324 J/(mol K) | `8.31446261815324` | `rate.rs` constant used by Arrhenius tests | verified |
 | K12 | RNG golden vectors pin the first eight outputs | `8` | `physis-reaction` `rng` golden-vector test | verified |
 | K13 | Diffusion CFL dt ≤ dx²/(2D); wall limit dt ≤ dx/(2p) | `2` | `bridge` CFL tests (`sealed_diffusion_conserves_total_and_cfl_is_enforced`) | verified |
-| K14 | 3D tissue slab tau-leap mean O2 231.22 vs exact SSA 230.25 and continuum 232.10 (0.38% / 0.80%) | `231.22` | `cargo test -p physis-reaction --test spatial3d_tau -- --nocapture` | verified |
+| K14 | 3D tissue slab tau-leap mean O2 188.27 vs exact SSA 188.05 and continuum 188.40 (0.07% / 0.19%) | `188.27` | `cargo test -p physis-reaction --test spatial3d_tau -- --nocapture` | verified |
 
 ## ADR 0009: Double-single precision
 
@@ -245,7 +245,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | D08 | Throughput 2.64–2.94e9 (f32) and 1.78–2.06e9 (DS) | `2.64e9` | `throughput` example; current 2.773e9 / 2.215e9 | excluded |
 | D09 | Double-single relative cost 1.30–1.56× | `1.30` | `throughput` example; current 1.25× | excluded |
 | D10 | Max relative error, 512×512, 500 steps | `1.26e-13` | `throughput` example prints 1.263e-13 | verified |
-| D11 | Max relative error, 128×128, 500 steps | `4.30e-14` | `cargo test -p physis-gpu --test ds_precision -- --nocapture` prints 4.297e-14 | verified |
+| D11 | Max relative error, 128×128, 500 steps | `1.42e-14` | `cargo test -p physis-gpu --test ds_precision -- --nocapture` prints 1.419e-14 | verified |
 | D12 | Conserved-mass drift, 256×256, 5000 steps, buckets of 500 | `2.81e-14` | `throughput` example prints 2.813e-14 | verified |
 | D13 | State per cell 4 B (f32) vs 8 B (double-single) | `4` | field types and `throughput` protocol (no numeric assertion) | verified |
 | D14 | Dispatches per step 1 (f32) vs 2 (DS) | `1` | source and `throughput` example | verified |
@@ -286,7 +286,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964179614605` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, the note that 6400 cells is below the 65536-cell threshold so the pressure projection stays on the host, sphere 598.9964179614605 K / water 293.1517366517497 K, energy drift 1.9073486328125e-6 J (relative 3.8889967949484136e-16), plume peak 0.0007924005597212931 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
+| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964179614581` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, the note that 6400 cells is below the 65536-cell threshold so the pressure projection stays on the host, sphere 598.9964179614581 K / water 293.1517366517497 K, energy drift 1.9073486328125e-6 J (relative 3.8889967949484136e-16), plume peak 0.0007924005598195971 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
 | H02 | GPU vs CPU relative difference, sphere and water (80², both host projection) | `2.1e-14` | `physis run examples/hot_sphere_2d.phys --backend gpu` vs `--backend cpu` gives 2.11e-14 (sphere) and 3.88e-16 (water); `acceptance.rs` bounds both at 1e-6; both runs use the host projection at 80² | verified |
 | H03 | GPU energy drift relative (coupled 80×80 run) | `3.8889967949484136e-16` | `cargo test -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture` prints `GPU energy drift relative: 3.889e-16` | verified |
 | H04 | Wall clocks CPU 0.0070–0.0151 s, GPU 0.0309–0.0369 s | `0.0070-0.0151` | timing dependent | excluded |
@@ -382,7 +382,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | A21 | Tiled conduction run: 128×128, 3 steps, 16 bricks, 30 skipped brick-steps, zero energy drift | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; pinned in `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
 | A22 | Reaction diffusion threshold: device at ≥ 65,536 cells, host note at 961 cells | `65536` | `physis run examples/tissue_oxygen_2d.phys --backend gpu` prints the host note, `--grid 256 --backend gpu` prints the device note; `docs_snippets.rs::documented_run_flags_match_cli` | verified |
 | A23 | Reaction GPU 256² result: 196,864 warm-up + 11,651 steps, 8.8 s vs 977 s (≈111×; earlier clean 655 s baseline ≈74×), agreement 2.6e-8 | `8.8` | `physis run examples/tissue_oxygen_2d.phys --grid 256 --backend cpu/gpu` (release); timing-dependent | excluded |
-| A24 | 3D conduction GPU result: `backend: gpu (metal)`, 598.3089873403524 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16) | `598.3089873403524` | `physis run examples/hot_sphere_3d.phys --backend gpu`; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
+| A24 | 3D conduction GPU result: `backend: gpu (metal)`, 598.3089873403551 K sphere, 293.15009736380557 K water, energy drift 3.814697265625e-6 J (relative 3.8952375049298194e-16) | `598.3089873403551` | `physis run examples/hot_sphere_3d.phys --backend gpu`; pinned in `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
 | A25 | 3D GPU speed at 96³: 0.089 s GPU against 0.301 s CPU (3.4×); 48³ is dispatch-bound at 0.038 s GPU against 0.021 s CPU | `0.089` | `physis run examples/hot_sphere_3d.phys --grid 96/48 --backend gpu/cpu` (release); timing-dependent | excluded |
 | A26 | 3D coupled result at `--grid 32`: 32 steps, 599.5167872880277 K sphere, 293.15005434316697 K water, zero drift | `599.5167872880277` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A27 | 3D coupled GPU result at `--grid 32`: energy drift 3.814697265625e-6 (relative 3.895032077081651e-16) | `3.895032077081651e-16` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend gpu`; `docs_snippets.rs::gpu_3d_thermal_run_outputs_match_cli` (skips without an adapter) | verified |
@@ -390,7 +390,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | A29 | 3D GPU V-cycle: 24³ takes 16 V-cycles against 192 Jacobi-only iterations | `16` | `cargo test -p physis-gpu --test projection3d_coarse -- --nocapture` | verified |
 | A30 | Lid-driven cavity Re = 100: max u-profile error 0.00410 on 32×32 | `0.00410` | `cargo test -p physis-discir --test flow_cavity -- --nocapture` | verified |
 | A31 | Lid-driven cavity Re = 100: 1924 steps to steady state on 32×32 | `1924` | same run | verified |
-| A32 | 3D tissue O2 wall flux | `1.1529831093270558e-7` | `physis run examples/tissue_oxygen_3d.phys --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
+| A32 | 3D tissue O2 wall flux | `1.042542967594135e-7` | `physis run examples/tissue_oxygen_3d.phys --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A33 | Adaptive conduction bricks | `268` | `physis run examples/conduction_2d.phys --amr --backend cpu`; `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | A34 | Adaptive conduction splits | `4` | same run and test | verified |
 | A35 | Adaptive conduction relative energy drift | `0.0` | same run and test | verified |
@@ -418,23 +418,23 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | T12 | 3D natural convection 20³ plume peak upward velocity; printed, only peak > mean and mean > 1e-2 are asserted | `0.3541` | same test prints `3.5409e-1`; mean 0.1882; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
 | T13 | 3D MPM coupling settling sphere terminal velocity | `4.326728e-3` | `cargo test -p physis-mpm --test coupling3d -- --nocapture`; Stokes 4.360000e-3, Schiller–Naumann 4.320076e-3 | verified |
 | T14 | 3D MPM coupling Schiller–Naumann sphere error | `0.15` | same test | verified |
-| T15 | GPU coupled limiter: 50-step GPU vs CPU max relative difference | `1.429e-10` | `cargo test -p physis-gpu --test coupled_transport -- --nocapture` | verified |
-| T16 | GPU coupled limiter: smooth-field 50-step max relative difference | `2.637e-11` | same test | verified |
-| T17 | GPU coupled limiter: 500-step coupled energy drift | `1.910e-15` | same test | verified |
-| T18 | `--spatial-tau` 3D tissue diffusion length (m) | `1.1889276242813098e-4` | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu`; pinned in `docs_snippets.rs` | verified |
-| T19 | `--spatial-tau` 3D tissue diffusion-length error (%) | `5.63` | same run and test | verified |
-| T20 | `--spatial-tau` 3D tissue O2 molecules before | `32454000258` | same run and test | verified |
-| T21 | `--spatial-tau` 3D tissue O2 inflow through wall | `61177445945` | same run and test | verified |
-| T22 | `--spatial-tau` 3D tissue O2 outflow through wall | `39275918724` | same run and test | verified |
-| T23 | `--spatial-tau` 3D tissue O2 consumed by respiration | `20276642346` | same run and test | verified |
-| T24 | `--spatial-tau` 3D tissue O2 molecules after | `34078885133` | same run and test | verified |
+| T15 | GPU coupled limiter: 50-step GPU vs CPU max relative difference | `1.588e-14` | `cargo test -p physis-gpu --test coupled_transport -- --nocapture` | verified |
+| T16 | GPU coupled limiter: smooth-field 50-step max relative difference | `1.008e-14` | same test | verified |
+| T17 | GPU coupled limiter: 500-step coupled energy drift | `7.641e-16` | same test | verified |
+| T18 | `--spatial-tau` 3D tissue diffusion length (m) | `1.2933308728009722e-4` | `physis run examples/tissue_oxygen_3d.phys --spatial-tau --backend cpu`; pinned in `docs_snippets.rs` | verified |
+| T19 | `--spatial-tau` 3D tissue diffusion-length error (%) | `2.65` | same run and test | verified |
+| T20 | `--spatial-tau` 3D tissue O2 molecules before | `32623103845` | same run and test | verified |
+| T21 | `--spatial-tau` 3D tissue O2 inflow through wall | `48864679926` | same run and test | verified |
+| T22 | `--spatial-tau` 3D tissue O2 outflow through wall | `28980243113` | same run and test | verified |
+| T23 | `--spatial-tau` 3D tissue O2 consumed by respiration | `19889825550` | same run and test | verified |
+| T24 | `--spatial-tau` 3D tissue O2 molecules after | `32617715108` | same run and test | verified |
 
 ## Newest validation wave
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
 | V01 | 2D inflow/outflow Poiseuille mid-channel L2 error (%) | `0.0827` | `cargo test -p physis-discir --test inflow_outflow_channel -- --nocapture` prints `0.0827%` | verified |
-| V02 | 2D channel outlet/inlet flux mismatch | `9.714e-16` | same test prints `relative mismatch=9.714e-16` | verified |
+| V02 | 2D channel outlet/inlet flux mismatch | `1.110e-15` | same test prints `relative mismatch=1.110e-15` | verified |
 | V03 | 2D uniform inlet outlet profile error (%) | `0.160` | same test prints `x = 1.938: L2 error vs Poiseuille = 0.160%` | verified |
 | V04 | Cylinder Re = 100 on 6 cells/D: Cd and St (printed; test asserts broad bands Cd 2.0–3.5 / St 0.20–0.31, not these digits) | `3.0910` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2730`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
 | V05 | Cylinder Re = 100 refined (12 cells/D): Cd and St (test is `#[ignore]`d by default; asserts bands Cd 3.0–3.45 / St 0.26–0.32) | `3.28` | `cargo test --release -p physis-discir --test cylinder_drag -- --ignored --nocapture`; St `0.287` against the published `3.22`/`0.30`; loose bound and not in the default suite/guard | verified |

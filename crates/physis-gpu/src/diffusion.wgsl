@@ -1,5 +1,6 @@
-// Two ordered dispatches per time step. Corrector writes the old solution
-// in place because all spatial differences there read the predictor only.
+// Two ordered dispatches per time step, or three for a system whose fields
+// feed back on each other. The last one writes the old solution in place
+// because all spatial differences there read the previous stage only.
 struct Params {
     shape: vec3<u32>,
     periodic: u32,
@@ -13,6 +14,7 @@ struct Params {
 @group(0) @binding(0) var<storage, read> p: Params;
 @group(0) @binding(1) var<storage, read> field: array<Ds>;
 @group(0) @binding(2) var<storage, read_write> output: array<Ds>;
+@group(0) @binding(3) var<storage, read> old: array<Ds>;
 
 fn euler(i:u32) -> Ds {
     var faces = 63u;
@@ -69,5 +71,30 @@ fn correct(@builtin(global_invocation_id) id: vec3<u32>) {
         let sum=ds_add(output[i],euler(i),p.one);
         let pair=ds_two_sum(sum.hi,sum.lo,p.one);
         output[i]=Ds(0.5*pair.x,0.5*pair.y);
+    }
+}
+
+// The middle stage of SSP-RK3: 3/4 old + 1/4 euler.
+@compute @workgroup_size(128)
+fn middle(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i=id.x+1048576u*id.y;
+    if i<arrayLength(&field) {
+        let change=ds_sub(euler(i),old[i],p.one);
+        let sum=ds_add(old[i],Ds(0.25*change.hi,0.25*change.lo),p.one);
+        let pair=ds_two_sum(sum.hi,sum.lo,p.one);
+        output[i]=Ds(pair.x,pair.y);
+    }
+}
+
+// The last stage of SSP-RK3: 1/3 old + 2/3 euler.
+@compute @workgroup_size(128)
+fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i=id.x+1048576u*id.y;
+    if i<arrayLength(&field) {
+        let change=ds_sub(euler(i),output[i],p.one);
+        let two_thirds=Ds(0.666666686534881591796875,-1.9868214962137642e-8);
+        let sum=ds_add(output[i],ds_mul(two_thirds,change),p.one);
+        let pair=ds_two_sum(sum.hi,sum.lo,p.one);
+        output[i]=Ds(pair.x,pair.y);
     }
 }

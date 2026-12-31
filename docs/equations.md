@@ -65,6 +65,7 @@ to turn a velocity in 3D. Its final velocity should approach (0, −1, 0) m/s.
 | `d/dt(u) == div(D * grad(u))` | Diffusion with harmonic averaging of the cell coefficients at faces |
 | `c * ∂u/∂t == ∇ · (k * ∇u)` | Heat capacity divides the cell update after the flux divergence |
 | `d/dt(u) + div(velocity * u) == s` | Conservative first-order upwind transport with source `s` |
+| `z == f(u, t)` | Definition, substituted wherever `z` is read and available as an output |
 | `∂u/∂t + velocity · ∇u == s` | Advective form, which preserves a constant field even for a divergent velocity |
 
 Use units that balance both sides. A field such as `c` outside the divergence
@@ -179,7 +180,11 @@ program to 256 scalar fields and 16,777,216 scalar values in total.
 Each interior face contributes one shared flux to the two adjacent cells.
 By default all equations use the same stage state in a two-stage, second-order explicit
 Runge–Kutta update (SSP-RK2). Equation order therefore does not determine
-which updated values other equations read.
+which updated values other equations read. When evolving fields feed back on
+each other, or an algebraic law is solved in the loop, the update takes a third
+stage (SSP-RK3). Such a system can oscillate without damping, as in
+`d/dt(u) == w`, `d/dt(w) == div(k * grad(u))`. Two stages amplify that at any
+step size, while three stages damp it slightly. The report names the method.
 
 For a traveling wave, add `diffusion_scheme: limited_fourth_order` to the
 `solve` block. In Rust the equivalent is
@@ -188,7 +193,7 @@ This corrects each diffusive face flux using the two adjacent differences.
 The correction is fourth order in space where the limiter is inactive. At
 steep fronts the limiter keeps flux downhill and bounds the face coefficient
 by 4/3 of the original value. The stability check uses this larger bound.
-Time integration remains second order.
+Time integration stays the same.
 
 The option applies when a field diffuses into itself and both its scale and
 diffusivity are constants after compilation. Variable coefficients, variable
@@ -225,7 +230,7 @@ any lowering panic (see [numerics](numerics.md#dae-and-tensor-classification-in-
 ### Choosing a time integrator
 
 Set `integrator` in the `solve` block. The default `explicit` method is
-second order in time. Choose `imex` to follow the explicit stage for
+at least second order in time. Choose `imex` to follow the explicit stage for
 sources, transport and cross-diffusion with a backward Euler solve along
 each axis for each field's own diffusion. This uses linear work per cell,
 also for periodic boundaries. The split is first order in time. Coefficients
@@ -266,7 +271,7 @@ All implicit integrators require second-order spatial diffusion.
 #### Coupled reaction and diffusion
 
 Choose `integrator: global_newton` to solve reactions and diffusion together
-on a 2D or 3D Cartesian grid. After any explicit SSP-RK2 advection produces
+on a 2D or 3D Cartesian grid. After any explicit advection produces
 a state `w`, the CPU solves
 
 ```text
@@ -391,12 +396,12 @@ temperature of 300 K. Uniform heating at 2 K/s for 0.1 s raises the mean to
 
 The [mixture](../examples/equations/gpu_mixture.phys) has two temperatures
 that exchange heat and a decaying velocity vector. All four components
-advance together in both stages. At 0.25 s the exact temperature means
+advance together in every stage. At 0.25 s the exact temperature means
 are 300 ± 20 exp(−0.5) K and the y velocity is 2 exp(−0.125) m/s.
 
 The compiler lists GPU eligibility for scalar and vector evolution systems
 on a common 2D or 3D grid with periodic or zero-flux walls. Use explicit
-SSP-RK2 with the default second-order spatial scheme. At least one
+integration with the default second-order spatial scheme. At least one
 component must have a self-diffusion term. Each component can have its own
 constant diffusion rate, constant forcing, and a linear combination of
 evolving components with constant multipliers. Nonlinear sources, advection,

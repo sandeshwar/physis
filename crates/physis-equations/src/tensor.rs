@@ -151,10 +151,18 @@ impl Elasticity2d {
         self.temperature.copy_from_slice(temp);
     }
 
-    /// Set the linear thermal expansion coefficient `alpha` (1/K) and the
+    /// Set the free thermal expansion within the plane `alpha` (1/K) and the
     /// stress-free reference temperature `t_ref` (same units as the values
     /// passed to [`Elasticity2d::set_temperature`]). The default
     /// `alpha = 0` disables the thermal strain exactly.
+    ///
+    /// In plane stress, where `lambda` is the plane-stress constant
+    /// `2 * lambda * mu / (lambda + 2 * mu)`, this is the expansion
+    /// coefficient of the material. In plane strain, where `lambda` is the
+    /// ordinary Lame constant, the blocked expansion out of the plane adds to
+    /// it: pass `(1 + nu)` times the coefficient, with
+    /// `nu = lambda / (2 * (lambda + mu))`. A fully constrained sheet then
+    /// carries `-(3 * lambda + 2 * mu) * alpha * (T - T_ref)`.
     pub fn set_thermal_expansion(&mut self, alpha: f64, t_ref: f64) {
         self.alpha = alpha;
         self.t_ref = t_ref;
@@ -165,7 +173,7 @@ impl Elasticity2d {
         &self.temperature
     }
 
-    /// Linear thermal expansion coefficient `alpha` in 1/K (0 by default).
+    /// Free thermal expansion within the plane in 1/K (0 by default).
     pub fn thermal_expansion(&self) -> f64 {
         self.alpha
     }

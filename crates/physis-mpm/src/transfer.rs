@@ -22,7 +22,7 @@
 //! therefore reports the same bit pattern for the particle total and the
 //! transferred total, and [`scatter`] returns both so a caller can assert it.
 
-use crate::grid::NodeGrid;
+use crate::grid::{GHOST, NodeGrid};
 use crate::mat3::Mat3;
 use crate::material::NeoHookean;
 use crate::particle::Particle;
@@ -54,7 +54,7 @@ impl TransferScheme {
 /// One particle's interpolation stencil.
 #[derive(Clone, Copy, Debug)]
 pub struct Stencil {
-    /// Flat node indices, already clamped to the node lattice.
+    /// Flat node indices, already clamped to the node lattice and its ghosts.
     pub nodes: [usize; STENCIL],
     /// Kernel weights, summing to one.
     pub weights: [f64; STENCIL],
@@ -62,11 +62,13 @@ pub struct Stencil {
     pub gradients: [[f64; 3]; STENCIL],
 }
 
-/// Builds the stencil for a point, clamping nodes to the domain boundary.
+/// Builds the stencil for a point.
 ///
-/// Clamping only merges a weight into the nearest wall node; it never drops
-/// one, so the weights still sum to one and mass is conserved even when a
-/// particle drifts into the outer half-cell.
+/// The ghost layer gives every point in the domain, and up to half a cell
+/// outside it, its full support, so a linear velocity field has its exact
+/// value and gradient there. Farther out, nodes are clamped to the ghost
+/// layer: that conserves mass but loses the gradient, so a body must stay in
+/// the domain.
 pub fn stencil(grid: &NodeGrid, position: [f64; 3]) -> Stencil {
     centred_stencil(grid, position).0
 }
@@ -152,11 +154,11 @@ fn axis_weights(
     cells: usize,
     coordinate: f64,
 ) -> ([usize; 3], [f64; 3], [f64; 3]) {
-    let last = cells as isize;
+    let last = (cells + 2 * GHOST) as isize;
     let scaled = (coordinate - origin) / step;
     let base = scaled.floor();
     let fraction = scaled - base;
-    let base = base as isize;
+    let base = base as isize + GHOST as isize;
     let clamp = |index: isize| index.clamp(0, last) as usize;
     if fraction < 0.5 {
         let w0 = 0.5 * (0.5 - fraction) * (0.5 - fraction);
@@ -384,6 +386,46 @@ mod tests {
 
     fn grid() -> NodeGrid {
         NodeGrid::new(Grid3D::new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 8, 8, 8).unwrap())
+    }
+
+    /// Up to and just past a face, a linear velocity field must give its exact
+    /// value and gradient. Without the ghost layer the gradient at the face is
+    /// half of it.
+    #[test]
+    fn a_linear_field_has_its_exact_gradient_up_to_the_faces() {
+        let mut nodes = grid();
+        let slope = [[0.7, -0.2, 0.4], [0.1, 0.3, -0.6], [-0.5, 0.2, 0.9]];
+        let field =
+            |x: [f64; 3]| slope.map(|row| 0.25 + (0..3).map(|a| row[a] * x[a]).sum::<f64>());
+        for node in 0..nodes.node_count() {
+            let velocity = field(nodes.position(node));
+            *nodes.velocity_mut(node) = velocity;
+        }
+        let dx = 0.125;
+        for near in [-0.49, -0.25, 0.0, 0.1, 0.25, 0.4, 0.5, 1.3] {
+            for position in [
+                [near * dx, 0.4, 1.0 - near * dx],
+                [1.0 - near * dx, near * dx, 0.5],
+            ] {
+                let stencil = stencil(&nodes, position);
+                let expected = field(position);
+                for component in 0..3 {
+                    let mut value = 0.0;
+                    let mut gradient = [0.0; 3];
+                    for slot in 0..STENCIL {
+                        let speed = nodes.velocity(stencil.nodes[slot])[component];
+                        value += stencil.weights[slot] * speed;
+                        for (sum, part) in gradient.iter_mut().zip(stencil.gradients[slot]) {
+                            *sum += part * speed;
+                        }
+                    }
+                    assert!((value - expected[component]).abs() < 1e-12);
+                    for (got, want) in gradient.iter().zip(slope[component]) {
+                        assert!((got - want).abs() < 1e-11, "{near}: {got} vs {want}");
+                    }
+                }
+            }
+        }
     }
 
     /// An outer node's slope must never outrun its weight: force goes with the

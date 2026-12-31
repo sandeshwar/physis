@@ -172,14 +172,13 @@ enum Command {
     /// (`Checkpoint::from_json` plus a session).
     ///
     /// With --model, the checkpoint must have solver_id `physis-equations`.
-    /// The model is compiled fresh, its declared total_steps (exact for
-    /// fixed-timestep programs) is compared with the checkpoint step, and
-    /// the per-field checkpoint values (excluding the synthetic `values`
-    /// entry) seed a continuation at the checkpoint time for the remaining
-    /// steps to the model horizon: a checkpoint step equal to total_steps
-    /// reports already complete and exits 0 without running, and a step
-    /// past total_steps is an error (exit 2). --json prints the same JSON
-    /// report as `run --json` for the continuation leg and requires --model.
+    /// The model is compiled fresh and the per-field checkpoint values
+    /// (excluding the synthetic `values` entry) seed a continuation from the
+    /// checkpoint time to the model horizon, however many steps that takes.
+    /// A checkpoint already at the horizon reports already complete and exits
+    /// 0 without running, and one past it is an error (exit 2). --json prints
+    /// the same JSON report as `run --json` for the continuation leg and
+    /// requires --model.
     Resume {
         /// Path to the checkpoint JSON file
         file: PathBuf,
@@ -577,24 +576,25 @@ fn resume(path: &Path, model: Option<&Path>, json: bool) -> u8 {
         );
         return 2;
     };
-    let total_steps = eq_config.program.total_steps();
-    if checkpoint.step > total_steps as u64 {
+    // Only the clock says how far a run got: stability-limited programs take
+    // more steps than their nominal count.
+    let horizon = eq_config.program.duration();
+    let rounding = 8.0 * f64::EPSILON * horizon;
+    if !checkpoint.time.is_finite() || checkpoint.time > horizon + rounding {
         eprintln!(
-            "error: checkpoint step {} is already past horizon: model {} has total_steps {total_steps}",
-            checkpoint.step,
+            "error: checkpoint time {} s is already past horizon: model {} runs for {horizon} s",
+            checkpoint.time,
             model_path.display()
         );
         return 2;
     }
-    if checkpoint.step == total_steps as u64 {
+    if checkpoint.time >= horizon - rounding {
         println!(
-            "already complete: checkpoint is at step {} of {total_steps} (time {}); nothing to run",
-            checkpoint.step, checkpoint.time
+            "already complete: checkpoint is at time {} of {horizon} s (step {}); nothing to run",
+            checkpoint.time, checkpoint.step
         );
         return 0;
     }
-    let remaining_steps =
-        usize::try_from(total_steps as u64 - checkpoint.step).unwrap_or(usize::MAX);
     let started = Instant::now();
     // The continuation leg runs through the same Session driver as
     // `run` (see `physis_runtime::equations::execute_from_state`):
@@ -604,7 +604,7 @@ fn resume(path: &Path, model: Option<&Path>, json: bool) -> u8 {
         eq_config,
         &per_field,
         checkpoint.time,
-        Some(remaining_steps),
+        None,
     ) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -1077,7 +1077,7 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
             eprintln!("error: --field requires a compiled scalar equation system");
             return 2;
         };
-        let Some(index) = config.program.fields().iter().position(|f| f.name == name) else {
+        let Some(index) = physis_runtime::equations::output_index(&config.program, name) else {
             eprintln!("error: unknown scalar field '{name}'");
             return 2;
         };

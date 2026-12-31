@@ -8,7 +8,8 @@
 
 use physis_scale::field::FineField;
 use physis_scale::runtime::{
-    FineRun, RunReport, Runtime, RuntimeConfig, fine_reference, relative_l2,
+    FineRun, RunReport, Runtime, RuntimeConfig, fine_reference, fine_reference_with_capacity,
+    relative_l2,
 };
 
 const N: usize = 64;
@@ -396,4 +397,37 @@ fn runtime_validates_config_initial_and_patch_bounds() {
     let runtime = Runtime::new(k, valid_initial, RuntimeConfig::coarse_only(8)).unwrap();
     assert_eq!(runtime.patch_values((1, 0)), None);
     assert_eq!(runtime.patch_values((0, 1)), None);
+}
+
+/// A block that stores heat unevenly: the total `sum(C u)` is what a step keeps,
+/// and everything ends at the capacity-weighted mean.
+#[test]
+fn uneven_heat_capacity_conserves_energy_and_reaches_the_mixed_temperature() {
+    let n = 32;
+    let k = FineField::new(n, n, vec![1.0; n * n]).unwrap();
+    let left = |p: usize| p % n < n / 4 + 1;
+    let capacity: Vec<f64> = (0..n * n)
+        .map(|p| if left(p) { 3.0 } else { 0.5 })
+        .collect();
+    let initial: Vec<f64> = (0..n * n)
+        .map(|p| if left(p) { 8.0 } else { 1.0 })
+        .collect();
+    let heat: f64 = capacity.iter().zip(&initial).map(|(c, u)| c * u).sum();
+    let mixed = heat / capacity.iter().sum::<f64>();
+    let cfg = RuntimeConfig {
+        ratio: 8,
+        dt: 0.5,
+        ..RuntimeConfig::default()
+    };
+    let mut runtime =
+        Runtime::with_capacity(k.clone(), capacity.clone(), initial.clone(), cfg).unwrap();
+    assert!((runtime.energy() * (n * n) as f64 - heat).abs() < 1e-9 * heat);
+    let report = runtime.run(60).unwrap();
+    assert!(report.energy_drift < 1e-12, "drift {}", report.energy_drift);
+    let fine = fine_reference_with_capacity(&k, &capacity, &initial, 0.5, 60, 1e-12).unwrap();
+    for value in report.final_state.iter().chain(&fine.values) {
+        assert!((value - mixed).abs() < 1e-6 * mixed, "{value} vs {mixed}");
+    }
+    let bad = vec![0.0; n * n];
+    assert!(Runtime::with_capacity(k, bad, initial, RuntimeConfig::default()).is_err());
 }

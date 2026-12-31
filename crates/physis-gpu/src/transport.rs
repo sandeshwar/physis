@@ -7,7 +7,9 @@
 //! the device in double-single, with the same two-level local time stepping
 //! (fine cells step twice at half the coarse step, coarse cells use the
 //! time-averaged flux, and the fine/coarse interface flux therefore cancels
-//! exactly).
+//! exactly). A moving fluid instead takes one Heun step in every cell, as on the
+//! CPU: stage 1 predicts all cells over the whole step, and the coarse pass
+//! applies the averaged flux to all of them.
 //!
 //! Walls are Neumann on every side: every cell read clamps into the interior,
 //! which is the ghost value the CPU reference fills at a mirror boundary. The
@@ -116,6 +118,12 @@ impl TransportModel {
             max_courant,
             substep_threshold: 0.5 * max_courant,
         }
+    }
+
+    /// Whether cells are split into buckets. A moving fluid takes one Heun step
+    /// everywhere, because Euler substeps amplify second-order upwind advection.
+    pub(crate) fn splits(&self) -> bool {
+        self.velocity == [0.0, 0.0]
     }
 
     /// Local CFL rate of cell `(x, y)` for a unit step, matching
@@ -377,6 +385,7 @@ impl<'a> DsTransportSolver<'a> {
 
         let mut max_rate = 0.0_f64;
         let mut mask = vec![0.0_f32; len];
+        let mut stage_mask = mask.clone();
         let mut total_rate = Vec::with_capacity(len);
         for y in 0..grid.height() as usize {
             for x in 0..grid.width() as usize {
@@ -399,9 +408,11 @@ impl<'a> DsTransportSolver<'a> {
         for (index, rate) in total_rate.into_iter().enumerate() {
             let x = index % grid.width() as usize;
             let y = index / grid.width() as usize;
-            let is_fine = rate * dt_limit >= model.substep_threshold;
+            let is_fine = model.splits() && rate * dt_limit >= model.substep_threshold;
             fine_cells += usize::from(is_fine);
-            mask[(y + 1) * stride + (x + 1)] = if is_fine { 1.0 } else { 0.0 };
+            let index = (y + 1) * stride + (x + 1);
+            mask[index] = f32::from(u8::from(is_fine));
+            stage_mask[index] = f32::from(u8::from(is_fine || !model.splits()));
         }
         let coarse_cells = (grid.width() as usize * grid.height() as usize) - fine_cells;
         let mixed = coarse_cells > 0;
@@ -540,14 +551,19 @@ impl<'a> DsTransportSolver<'a> {
             .collect();
         write_pairs(&inv_capacity, &inv_capacity_field);
 
-        let mask_bytes: Vec<u8> = mask.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mask_buffer = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("physis transport mask"),
-            size: (len as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        device.queue().write_buffer(&mask_buffer, 0, &mask_bytes);
+        let mask_plane = |values: &[f32]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let buffer = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("physis transport mask"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            device.queue().write_buffer(&buffer, 0, &bytes);
+            buffer
+        };
+        let mask_buffer = mask_plane(&mask);
+        let stage_mask_buffer = mask_plane(&stage_mask);
 
         // One `(in, out)` double-single pair per step of a batch.
         let totals = wgpu_device.create_buffer(&wgpu::BufferDescriptor {
@@ -624,7 +640,7 @@ impl<'a> DsTransportSolver<'a> {
                     bind(2, &capacity),
                     bind(3, &conductivity),
                     bind(4, &inv_capacity),
-                    bind(5, &mask_buffer),
+                    bind(5, &stage_mask_buffer),
                     bind(6, &flux_first_x),
                     bind(7, &flux_first_y),
                     bind(8, target),
@@ -648,7 +664,7 @@ impl<'a> DsTransportSolver<'a> {
                     bind(2, &capacity),
                     bind(3, &conductivity),
                     bind(4, &inv_capacity),
-                    bind(5, &mask_buffer),
+                    bind(5, &stage_mask_buffer),
                     bind(6, flux_x),
                     bind(7, flux_y),
                     bind(8, target),
@@ -1346,7 +1362,9 @@ impl<'a> DsTransportSolver<'a> {
             }
             match &self.mode {
                 Mode::Uniform(state) => {
-                    let geometry = [self.dx as f32, self.dy as f32, fine_dt as f32, 1.0];
+                    let moving = state.velocity != [0.0, 0.0];
+                    let stage_dt = if moving { coarse_dt } else { fine_dt };
+                    let geometry = [self.dx as f32, self.dy as f32, stage_dt as f32, 1.0];
                     let speed = [
                         state.velocity[0] as f32,
                         state.velocity[1] as f32,

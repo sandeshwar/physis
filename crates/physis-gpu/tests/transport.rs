@@ -159,6 +159,7 @@ fn smooth(grid: Grid) -> Vec<f64> {
 /// It mirrors `transport_stage.wgsl` (fluxes + masked fine update),
 /// `transport_coarse.wgsl` (averaged coarse update) and the combine step, in
 /// the same operation order, so the comparison isolates double-single rounding.
+/// A moving fluid takes one Heun step in every cell instead.
 fn cpu_step(
     state: &[f64],
     grid: Grid,
@@ -194,12 +195,13 @@ fn cpu_step(
         }
     }
     let coarse_dt = f64::from(requested.min(0.5 / max_rate) as f32);
-    let fine_dt = 0.5 * coarse_dt;
+    let moving = velocity != [0.0, 0.0];
+    let fine_dt = if moving { coarse_dt } else { 0.5 * coarse_dt };
     let mut fine = vec![false; grid.len()];
     for y in 0..ny {
         for x in 0..nx {
             let is_fine = rate(x, y) * (0.5 / max_rate) >= substep_threshold;
-            fine[grid.index(x as u32, y as u32)] = is_fine;
+            fine[grid.index(x as u32, y as u32)] = is_fine || moving;
         }
     }
     let harmonic = |a: f64, b: f64| -> f64 {
@@ -270,7 +272,7 @@ fn cpu_step(
     for j in 0..ny {
         for i in 0..nx {
             let index = grid.index(i as u32, j as u32);
-            if fine[index] {
+            if fine[index] && !moving {
                 continue;
             }
             let fx_index = j as usize * (nx as usize + 1);
@@ -363,7 +365,7 @@ fn mixed_buckets_match_the_f64_reference() {
     let mut model = TransportModel::new(
         1.0 / f64::from(grid.width()),
         1.0 / f64::from(grid.height()),
-        [0.05, 0.0],
+        [0.0, 0.0],
         capacity.clone(),
         diffusivity.clone(),
         0.5,
@@ -384,7 +386,7 @@ fn mixed_buckets_match_the_f64_reference() {
             grid,
             &capacity,
             &diffusivity,
-            [0.05, 0.0],
+            [0.0, 0.0],
             dt,
             model.substep_threshold,
         );

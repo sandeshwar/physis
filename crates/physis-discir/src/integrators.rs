@@ -120,12 +120,8 @@ where
     Ok(values)
 }
 
-fn scaled_max_norm(values: &[f64], reference: &[f64]) -> f64 {
-    values
-        .iter()
-        .zip(reference)
-        .map(|(value, scale)| value.abs() / (1.0 + scale.abs()))
-        .fold(0.0_f64, f64::max)
+fn max_norm(values: &[f64]) -> f64 {
+    values.iter().fold(0.0_f64, |norm, v| norm.max(v.abs()))
 }
 
 fn solve_linear_system(matrix: &[Vec<f64>], rhs: &[f64]) -> Result<Vec<f64>, IntegratorError> {
@@ -190,7 +186,9 @@ fn solve_linear_system(matrix: &[Vec<f64>], rhs: &[f64]) -> Result<Vec<f64>, Int
     Ok(solution)
 }
 
-fn fd_jacobian<F>(rhs: &F, t: f64, y: &[f64]) -> Result<Vec<Vec<f64>>, IntegratorError>
+/// `scale` is the size of the state, which sets the difference step of the
+/// components that are much smaller.
+fn fd_jacobian<F>(rhs: &F, t: f64, y: &[f64], scale: f64) -> Result<Vec<Vec<f64>>, IntegratorError>
 where
     F: Fn(f64, &[f64]) -> Vec<f64>,
 {
@@ -198,7 +196,7 @@ where
     let step_scale = f64::EPSILON.cbrt();
     let mut jacobian = vec![vec![0.0; n]; n];
     for col in 0..n {
-        let h = step_scale * (1.0 + y[col].abs());
+        let h = step_scale * (scale + y[col].abs());
         let mut y_plus = y.to_vec();
         y_plus[col] += h;
         let mut y_minus = y.to_vec();
@@ -237,11 +235,19 @@ where
             .zip(hist.iter().zip(f.iter()))
             .map(|(&yi, (&hi, &fi))| yi - hi - beta * fi)
             .collect();
-        last_residual = scaled_max_norm(&residual, &y);
+        // The size of the state itself, not an absolute floor: a floor would
+        // accept the initial guess for any state that is small in its units.
+        let scale = max_norm(&y)
+            .max(max_norm(hist))
+            .max(beta.abs() * max_norm(&f));
+        if scale == 0.0 {
+            return Ok(y);
+        }
+        last_residual = max_norm(&residual) / scale;
         if last_residual <= NEWTON_TOL {
             return Ok(y);
         }
-        let jacobian = fd_jacobian(rhs, t_new, &y)?;
+        let jacobian = fd_jacobian(rhs, t_new, &y, scale)?;
         let matrix: Vec<Vec<f64>> = (0..n)
             .map(|row| {
                 (0..n)
@@ -261,6 +267,11 @@ where
             return Err(IntegratorError::NewtonFailed(format!(
                 "non-finite Newton iterate at t = {t_new}"
             )));
+        }
+        // Rounding in a stiff right-hand side can keep the residual above the
+        // tolerance when the state no longer moves.
+        if max_norm(&delta) <= NEWTON_TOL * scale {
+            return Ok(y);
         }
     }
     Err(IntegratorError::NewtonFailed(format!(
@@ -637,6 +648,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bdf2_result_scales_with_the_state() {
+        // A linear problem: scaling the start scales every state.
+        let rhs = |_t: f64, y: &[f64]| vec![-50.0 * y[0], 50.0 * y[0] - y[1]];
+        let solve = |scale: f64| bdf2_integrate(&rhs, &[scale, 0.0], 0.0, 0.1, 20).unwrap();
+        let reference = solve(1.0);
+        for scale in [1e-20, 1e-13, 1e-6, 1e12] {
+            for (state, unit) in solve(scale).iter().zip(&reference) {
+                for (value, unit) in state.iter().zip(unit) {
+                    let error = (value / scale - unit).abs();
+                    assert!(error < 1e-10, "scale {scale}: error {error}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn bdf2_decay_shows_second_order() {

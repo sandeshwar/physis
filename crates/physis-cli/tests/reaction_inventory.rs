@@ -133,3 +133,52 @@ fn splitting_a_term_preserves_the_default_grid_and_analytic_length() {
         assert_eq!(number(&grouped, key), number(&split, key), "{key}");
     }
 }
+
+/// The accounting window starts from the steady state, so its length cannot
+/// change the profile.
+#[test]
+fn a_3d_run_starts_from_the_steady_state() {
+    for engine in ["--spatial-exact", "--spatial-tau"] {
+        let args = ["--grid", "8", engine];
+        let short = run(&SLAB.replace("for 5.0<s>", "for 0.001<s>"), &args);
+        let long = run(&SLAB.replace("for 5.0<s>", "for 40.0<s>"), &args);
+        for key in ["min_tissue_o2", "mean_tissue_o2"] {
+            let (short, long) = (number(&short, key), number(&long, key));
+            assert!(
+                (short - long).abs() < 1e-3 * long,
+                "{engine} {key}: {short} vs {long}"
+            );
+        }
+        assert!(short.contains("\"warmup_converged\": true"));
+    }
+}
+
+/// Two reactions far faster than the step share the oxygen by their rates, in
+/// either declaration order.
+#[test]
+fn fast_3d_reactions_share_the_substrate_in_any_order() {
+    let reaction = |name: &str, product: &str, rate: &str| {
+        format!(
+            "reaction {name} over Tissue conserves atoms {{\n    \
+             O2_tissue + E -> E + {product}\n    rate : mass_action({rate}<m³/(mol*s)>)\n}}\n"
+        )
+    };
+    let start = SLAB.find("reaction Aerobic").unwrap();
+    let end = SLAB.find("couple Capillary").unwrap();
+    let species = "species C1 in Tissue { formula: O2 }\n\
+                   species C2 in Tissue { formula: O2 }\n\
+                   species E in Tissue { formula: H2 }\n\
+                   field E : Scalar<mol/m³> @Cell over Tissue = 20.0<mol/m³>\n";
+    let fast = reaction("Fast", "C1", "1.0");
+    let slow = reaction("Slow", "C2", "0.1");
+    let head = SLAB[..start].replace("field O2_blood", &format!("{species}field O2_blood"));
+    let tail = SLAB[end..].replace("for 5.0<s>", "for 0.2<s>");
+    let totals = [[&fast, &slow], [&slow, &fast]].map(|[first, second]| {
+        let report = run(&format!("{head}{first}{second}{tail}"), &["--grid", "4"]);
+        [number(&report, "C1"), number(&report, "C2")]
+    });
+    for [c1, c2] in totals {
+        assert!((c2 / (c1 + c2) - 1.0 / 11.0).abs() < 1e-3, "{c1} {c2}");
+    }
+    assert!((totals[0][0] - totals[1][0]).abs() < 1e-6 * totals[0][0]);
+}

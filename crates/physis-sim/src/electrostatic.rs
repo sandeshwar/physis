@@ -4,8 +4,11 @@
 //!
 //! The nearest-neighbor graph Laplacian discretizes -∇²V = ρ/ε. Removing
 //! fixed nodes gives a symmetric positive definite system if at least one
-//! voltage is specified. The electric field is -∇V, sampled at nodes. At
-//! corners and conductor interfaces refine the grid to assess the error.
+//! voltage is specified. A node on an insulated face stands for half a cell
+//! across that face, so the links along the face and the charge count half
+//! there: the potential is second-order accurate up to the walls. The
+//! electric field is -∇V, sampled at nodes. At corners and conductor
+//! interfaces refine the grid to assess the error.
 
 /// Vacuum permittivity in F/m.
 pub use crate::em::EPSILON_0;
@@ -55,6 +58,14 @@ pub fn solve(
     }
     let strides = [1, shape[0], shape[0] * shape[1]];
     let at = |i: usize| std::array::from_fn(|a| i / strides[a] % shape[a]);
+    // The part of a cell that a node has along one axis.
+    let half = |index: [usize; 3], a: usize| {
+        if shape[a] > 1 && (index[a] == 0 || index[a] + 1 == shape[a]) {
+            0.5
+        } else {
+            1.0
+        }
+    };
     let mut fixed = vec![false; count];
     let mut voltage = vec![0.; count];
     let mut b = vec![0.; count];
@@ -65,7 +76,7 @@ pub fn solve(
                 voltage[i] = v;
             }
             Node::Charge(rho) => {
-                b[i] = scale * rho;
+                b[i] = scale * rho * (0..3).map(|a| half(at(i), a)).product::<f64>();
             }
         }
         if !voltage[i].is_finite() || !b[i].is_finite() {
@@ -75,6 +86,19 @@ pub fn solve(
     if !fixed.contains(&true) {
         return Err("at least one electrode is required to fix the potential".into());
     }
+
+    let area = |index: [usize; 3], a: usize| half(index, (a + 1) % 3) * half(index, (a + 2) % 3);
+    // Dividing by the diagonal undoes the part-cell weights, so the walls
+    // cost no extra iterations.
+    let inverse_diagonal: Vec<f64> = (0..count)
+        .map(|i| {
+            let index = at(i);
+            let links = |a: usize| {
+                usize::from(index[a] > 0) as f64 + usize::from(index[a] + 1 < shape[a]) as f64
+            };
+            1. / (0..3).map(|a| area(index, a) * links(a)).sum::<f64>()
+        })
+        .collect();
 
     // Applying this to a full potential includes the Dirichlet contribution.
     // Applying to search directions uses zero increments at electrodes.
@@ -87,11 +111,12 @@ pub fn solve(
             let mut sum = 0.;
             let index = at(i);
             for a in 0..3 {
+                let area = area(index, a);
                 if index[a] > 0 {
-                    sum += x[i] - x[i - strides[a]]
+                    sum += area * (x[i] - x[i - strides[a]])
                 }
                 if index[a] + 1 < shape[a] {
-                    sum += x[i] - x[i + strides[a]]
+                    sum += area * (x[i] - x[i + strides[a]])
                 }
             }
             *answer = sum;
@@ -111,7 +136,15 @@ pub fn solve(
         return Err("electrostatic source out of numerical range".into());
     }
     let norm0 = if rr == 0. { 1. } else { rr.sqrt() };
-    let mut p = r.clone();
+    let precondition = |r: &[f64], z: &mut [f64]| {
+        for ((z, r), scale) in z.iter_mut().zip(r).zip(&inverse_diagonal) {
+            *z = r * scale
+        }
+    };
+    let mut p = vec![0.; count];
+    precondition(&r, &mut p);
+    let mut rz = dot(&r, &p);
+    let mut z = p.clone();
     let mut ap = vec![0.; count];
     let mut iterations = 0;
     while rr.sqrt() / norm0 > tolerance {
@@ -125,7 +158,7 @@ pub fn solve(
         if denom <= 0. || !denom.is_finite() {
             return Err("electrostatic solver breakdown".into());
         }
-        let alpha = rr / denom;
+        let alpha = rz / denom;
         for i in 0..count {
             voltage[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
@@ -142,12 +175,16 @@ pub fn solve(
             if !rr.is_finite() {
                 return Err("non-finite potential residual".into());
             }
-            p.copy_from_slice(&r);
+            precondition(&r, &mut p);
+            rz = dot(&r, &p);
         } else {
-            let beta = next / rr;
+            precondition(&r, &mut z);
+            let next_rz = dot(&r, &z);
+            let beta = next_rz / rz;
             for i in 0..count {
-                p[i] = r[i] + beta * p[i]
+                p[i] = z[i] + beta * p[i]
             }
+            rz = next_rz;
             rr = next;
         }
     }

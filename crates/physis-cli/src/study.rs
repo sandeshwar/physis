@@ -105,10 +105,8 @@ pub(crate) fn explain_lines(
     let mut lines = vec!["explain:".to_string()];
     if let Some(config) = equations {
         let program = &config.program;
-        lines.push(format!(
-            "solver: compiled finite volume ({})",
-            program.integrator()
-        ));
+        let (solver, method) = program.solver(program.integrator());
+        lines.push(format!("solver: {solver} ({method})"));
         let grid = program.grid();
         let shape: Vec<String> = grid.shape[..grid.dim]
             .iter()

@@ -19,9 +19,15 @@
 //! time-averaged flux of the two fine stages, so the flux buffer is synchronised
 //! at the coarse boundary and no scalar or energy is created at the
 //! fine/coarse interface.
+//!
+//! Both buckets are forward-Euler steps, which second-order upwind advection
+//! amplifies. With [`TimeScheme::Heun`] a moving fluid therefore takes one Heun
+//! step in every cell. That costs the same two flux evaluations.
 
 use crate::field::Scalar2D;
-use crate::flux::{AdvectionDiffusion, FaceFluxes, StepError, divergence_of, face_fluxes};
+use crate::flux::{
+    AdvectionDiffusion, FaceFluxes, StepError, TimeScheme, divergence_of, face_fluxes,
+};
 use crate::grid::Grid2D;
 
 /// Builds a stable `dt` from the local velocity and diffusivity.
@@ -209,10 +215,10 @@ pub struct LocalAdvance {
 impl Scalar2D {
     /// Advances the field with two-level local time stepping.
     ///
-    /// When `fine_cells > 0`, the split update takes explicit forward-Euler
-    /// substeps and ignores `model.time` (including
-    /// [`crate::flux::TimeScheme::Heun`]). When all cells are coarse, it
-    /// delegates to [`Scalar2D::advance`] and honours `model.time`.
+    /// The split update takes forward-Euler substeps. It is used when some
+    /// cell is in the fine bucket and the fluid is at rest or `model.time` is
+    /// [`TimeScheme::Euler`]. Otherwise every cell is coarse and takes one
+    /// [`Scalar2D::advance`] step, which honours `model.time`.
     ///
     /// # Errors
     ///
@@ -229,10 +235,11 @@ impl Scalar2D {
         let fine_dt = 0.5 * coarse_dt;
         let grid = self.grid().clone();
         let local = cfl.local_cfl(model, coarse_dt);
+        let split = model.time == TimeScheme::Euler || model.velocity.max_speed() == 0.0;
         let mut fine = vec![false; grid.cell_count()];
         for (i, j) in grid.iter_cells() {
             fine[grid.flat_index(i, j)] =
-                local.value(i as isize, j as isize) >= cfl.substep_threshold;
+                split && local.value(i as isize, j as isize) >= cfl.substep_threshold;
         }
         let fine_cells = fine.iter().filter(|is_fine| **is_fine).count();
         let coarse_cells = grid.cell_count() - fine_cells;
@@ -307,7 +314,7 @@ fn update_masked(
 mod tests {
     use super::CflControl;
     use crate::field::Scalar2D;
-    use crate::flux::AdvectionDiffusion;
+    use crate::flux::{AdvectionDiffusion, TimeScheme};
     use crate::grid::{Bounds, Grid2D, Location};
 
     #[test]
@@ -363,8 +370,9 @@ mod tests {
         // A uniform current gives every cell the same CFL (about 0.16 at
         // dt = 0.01, dx = 1/8), so the threshold alone decides the bucket split.
         let grid = Grid2D::square(1.0, 8).unwrap();
-        let model =
-            AdvectionDiffusion::uniform(&grid, [1.0, 0.0], 0.0).with_bounds(Bounds::periodic());
+        let model = AdvectionDiffusion::uniform(&grid, [1.0, 0.0], 0.0)
+            .with_bounds(Bounds::periodic())
+            .with_time(TimeScheme::Euler);
         let mut field = Scalar2D::constant(grid.clone(), Location::Cell, 1.0);
         field.set_bounds(Bounds::periodic());
         let dt = 0.01;
@@ -395,7 +403,8 @@ mod tests {
         let mut model = AdvectionDiffusion::from_fields(
             velocity,
             Scalar2D::constant(grid.clone(), Location::Cell, 1.0e-5),
-        );
+        )
+        .with_time(TimeScheme::Euler);
         model.velocity.set_bounds(Bounds::neumann());
         let control = CflControl::new(0.5);
         let mut field = Scalar2D::from_fn(grid.clone(), Location::Cell, |x, y| {

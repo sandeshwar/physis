@@ -72,6 +72,11 @@ pub enum NetworkError {
     NonIntegerStoichiometry(String),
     /// A system volume was zero or negative.
     InvalidVolume(f64),
+    /// The kinetics need too many explicit substeps within one step.
+    TooStiff {
+        /// The operator step, seconds.
+        dt: f64,
+    },
 }
 
 impl std::fmt::Display for NetworkError {
@@ -106,6 +111,10 @@ impl std::fmt::Display for NetworkError {
                 write!(f, "reaction `{name}` does not have integer stoichiometry")
             }
             Self::InvalidVolume(volume) => write!(f, "system volume {volume} must be positive"),
+            Self::TooStiff { dt } => write!(
+                f,
+                "the reactions are too stiff for explicit substepping over a {dt} s step; refine the grid to shorten it"
+            ),
         }
     }
 }
@@ -415,6 +424,32 @@ impl ReactionNetwork {
         self
     }
 
+    /// The same kinetics with concentrations in `molecule/m³` in place of
+    /// `mol/m³`: what the solvers that count molecules evaluate.
+    ///
+    /// ```
+    /// use physis_reaction::{AVOGADRO, MassAction, ReactionNetwork, ReactionSpec};
+    ///
+    /// let mut net = ReactionNetwork::new(["A", "B", "C"]).unwrap();
+    /// net.add_reaction(
+    ///     ReactionSpec::new("bind", [("A", 1.0), ("B", 1.0)], [("C", 1.0)])
+    ///         .with_law(MassAction::new(1.0e3)), // m³/(mol s)
+    /// )
+    /// .unwrap();
+    /// let (c, volume) = (1.0e-3, 1.0e-18);
+    /// let count = (c * AVOGADRO * volume).round() as u64;
+    /// let events = net.clone().in_molecule_units().propensities(&[count, count, 0], volume).unwrap()[0];
+    /// let moles = net.reaction_rates(&[c, c, 0.0])[0] * volume;
+    /// assert!((events / (moles * AVOGADRO) - 1.0).abs() < 1e-2);
+    /// ```
+    #[must_use]
+    pub fn in_molecule_units(mut self) -> Self {
+        for reaction in &mut self.reactions {
+            reaction.law = reaction.law.in_molecule_units(reaction.expanded.len());
+        }
+        self
+    }
+
     /// Net stoichiometry matrix, indexed `[species][reaction]`.
     #[must_use]
     pub fn stoichiometry(&self) -> Vec<Vec<f64>> {
@@ -444,17 +479,28 @@ impl ReactionNetwork {
     /// Volumetric rate of every reaction at the given concentrations.
     #[must_use]
     pub fn reaction_rates(&self, concentrations: &[f64]) -> Vec<f64> {
-        self.reactions
-            .iter()
-            .map(|reaction| {
-                let substrates: Vec<f64> = reaction
-                    .expanded
-                    .iter()
-                    .map(|index| concentrations[*index])
-                    .collect();
-                reaction.law.rate(&substrates)
-            })
-            .collect()
+        let mut rates = vec![0.0; self.reactions.len()];
+        self.rates_into(concentrations, &mut rates);
+        rates
+    }
+
+    /// [`Self::reaction_rates`] into a caller's buffer.
+    pub(crate) fn rates_into(&self, concentrations: &[f64], rates: &mut [f64]) {
+        for (reaction, rate) in self.reactions.iter().zip(rates) {
+            let mut few = [0.0; 16];
+            let many;
+            let expanded = &reaction.expanded;
+            let substrates = if let Some(few) = few.get_mut(..expanded.len()) {
+                for (value, &index) in few.iter_mut().zip(expanded) {
+                    *value = concentrations[index];
+                }
+                &*few
+            } else {
+                many = (expanded.iter().map(|&index| concentrations[index])).collect::<Vec<_>>();
+                &many[..]
+            };
+            *rate = reaction.law.rate(substrates);
+        }
     }
 
     /// Validates a concentration vector: right length, finite, non-negative.
@@ -478,7 +524,8 @@ impl ReactionNetwork {
     /// Propensity in `1/s` of every reaction for the given molecule counts.
     ///
     /// `volume` is the well-mixed system volume in `m³`; concentrations are
-    /// `counts / volume`.
+    /// `counts / volume`, in `molecule/m³`, so the rate constants must be too.
+    /// [`Self::in_molecule_units`] converts constants given per `mol/m³`.
     pub fn propensities(&self, counts: &[u64], volume: f64) -> Result<Vec<f64>, NetworkError> {
         if counts.len() != self.species.len() {
             return Err(NetworkError::VectorLength {

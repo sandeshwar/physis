@@ -86,9 +86,9 @@ Modules: [`compile.rs`](../crates/physis-equations/src/compile.rs),
 [`lib.rs`](../crates/physis-equations/src/lib.rs)
 (`TensorClassification`), [`runtime.rs`](../crates/physis-equations/src/runtime.rs)
 API: `Program::algebraic_eliminated()`, `Program::dae_pointwise()`,
-`Program::tensor_classification()`;
+`Program::derived()`, `Program::tensor_classification()`;
 tests: [`classification.rs`](../crates/physis-equations/tests/classification.rs)
-(14 tests).
+(41 tests).
 
 **DAE classification and elimination.** A law (after expansion of lets)
 with no time derivative anywhere is algebraic; a scalar field with no
@@ -113,17 +113,22 @@ already-eliminated fields (never a still-pending candidate), the
 substitution `z := <expr>` (expanded AST) is applied to every remaining
 algebraic law and every differential law, and the eliminated field is
 dropped from `Program` fields and from `Solution` values, recorded in
-elimination order in `Program::algebraic_eliminated()`. **Nonlinear pointwise algebraic laws (in-loop Newton).** An algebraic
+elimination order in `Program::algebraic_eliminated()`. It is still an
+output: `Program::derived_values` computes it from the solution, and the
+run report, `--field` and the export offer it by name. A definition that no
+law reads and that contains a spatial derivative cannot be reported that
+way and is a compile error.
+
+**Nonlinear pointwise algebraic laws (in-loop Newton).** An algebraic
 law that is not explicitly eliminable but whose expanded tree is
 pointwise — it mentions no spatial operator, integral, or other
 non-local term — is kept instead: the field stays in `Program` and in
 every `Solution`, is recorded in `Program::dae_pointwise()`, and its
 residual `lhs - rhs` is solved **in-loop** by the compiler runtime.
 `solve_pointwise_algebraic` runs coupled Newton iteration independently
-in every active cell over all pointwise fields together (forward
-finite-difference Jacobian in the algebraic fields, dense Gaussian
-elimination, scaled tolerance `1e-12 * (1 + |z_i|)`, at most 50
-iterations), starting from the values already present (previous stage
+in every active cell over all pointwise fields together (exact Jacobian
+in the algebraic fields, dense Gaussian elimination, tolerance `1e-12`
+relative to the size of the fields, at most 100 iterations), starting from the values already present (previous stage
 or accepted state), at initialisation, at every stage, and after every
 accepted step — so inconsistent declared initial values are projected
 onto the constraint (consistent initialisation) and stage values always
@@ -178,7 +183,7 @@ must therefore be one of those two, with the density equal to the
 material's; a body force, damping, extra factor, explicit stress law or
 evolving temperature is a compile error at that statement. The same
 goes for a `let` no equation uses, except the thermal stress below, which
-must be exactly `-2 * (lambda + lame_mu) * alpha * (T - t_ref) * I`. A `fixed`
+must be exactly one of the two forms described there. A `fixed`
 step above the wave-speed limit is a compile error too, and `max_dt`
 only lowers the `max_courant` step.
 
@@ -195,12 +200,24 @@ classifies as plain `IsotropicElasticity2d` (a thermal stress written
 without `alpha` is an error, since nothing would apply it). Dispatch is a
 **frozen-temperature slice**: the temperature field's declared initial
 values seed `Elasticity2d` (`set_thermal_expansion(alpha, t_ref)`,
-stress from elastic strain `eps - alpha*(T - T_ref)*I`) and are held
+stress from elastic strain) and are held
 fixed for the whole mechanical run — the temperature entry in the
 solution stays at its initial values; coupled thermal evolution is
-composing the library API between steps (future work). Evidence: a
-uniform 20 K constrained rise at zero displacement gives the exact
-hydrostatic stress `sigma = -2*(lambda+mu)*alpha*dT` with `sigma_xy = 0`,
+composing the library API between steps (future work).
+
+The law states which two-dimensional idealisation applies, and `lambda` must
+be the constant that goes with it:
+
+| Idealisation | `lambda` | Thermal stress |
+|---|---|---|
+| Plane strain (thick, no movement out of the plane) | The material's Lamé constant | `-(3 * lambda + 2 * lame_mu) * alpha * (T - t_ref) * I` |
+| Plane stress (thin sheet, free faces) | `2 * lambda * lame_mu / (lambda + 2 * lame_mu)` of the material | `-2 * (lambda + lame_mu) * alpha * (T - t_ref) * I` |
+
+A material with Lamé constants 100 and 50 GPa and `alpha` = 12e-6 1/K, held in
+place and warmed by 20 K, carries −96 MPa in plane strain and −48 MPa in plane
+stress.
+Evidence: a uniform 20 K constrained rise at zero displacement gives the exact
+stress of either form with `sigma_xy = 0`,
 nothing moves, and the dispatched stress is bit-identical to a direct
 `Elasticity2d` reference; `alpha = 0` reproduces the plain isotropic
 run bitwise. Evidence (both patterns): the isotropic fixture matches a
@@ -418,19 +435,21 @@ restarted GMRES (modified Gram-Schmidt Arnoldi with one
 reorthogonalisation pass, Givens rotations, Eisenstat-Walker forcing)
 using only matrix-free forward-difference Jacobian-vector products
 `J_R v = alpha v - (rhs(t_new, y + s v) - rhs(t_new, y))/s` with
-`s = fd_step * (1 + ||y||) / ||v||` (`fd_step = 1e-7` default); no
+`s = fd_step * size / ||v||`, where `size` is the largest norm among
+`y`, `history/alpha` and `rhs/alpha` (`fd_step = 1e-7` default); no
 Jacobian matrix is ever formed. A backtracking line search (up to 40
 halvings) rejects corrections that fail to reduce the residual or
-produce non-finite values. Convergence is declared on the scaled max
-residual `max_i |R_i| / (1 + |y_i|)`; every failure reports Newton,
+produce non-finite values. Convergence is declared on the largest
+residual relative to the largest term of the equation, so a state that is
+small in its units is solved as well as any other; every failure reports Newton,
 Krylov and right-hand-side counts via `ImplicitError::NonConverged`.
 
 Evidence (measured): on a linear BDF2 step the Newton-Krylov result
-matches a direct dense solve to `1.865e-14` (3 Newton iterations, 4
+matches a direct dense solve to `6.128e-14` (3 Newton iterations, 4
 Krylov iterations, 14 rhs evaluations); on a 50-step reaction-diffusion
 problem the final state matches the dense-Jacobian `integrators` BDF2
-reference to `9.592e-14` (max 7 Newton iterations per step, 583 total
-Krylov iterations, 1239 rhs evaluations); the stiff manufactured
+reference to `1.064e-11` (max 5 Newton iterations per step, 482 total
+Krylov iterations, 985 rhs evaluations); the stiff manufactured
 solution `cos(2)` case gives error `6.292e-5` at `dt = 0.1` (asserted
 `< 1e-3`); a blow-up ODE fails honestly with `NonConverged` naming the
 counts. Bounded E2 (EQ-32).
@@ -462,20 +481,21 @@ API: `Lbm2d::new` (channel), `Lbm2d::new_periodic`, `equilibrium`,
 Formulation: D2Q9 BGK in lattice units (`dx = dt = 1`, `cs2 = 1/3`,
 `nu = (tau - 1/2)/3`; weights 4/9, 1/9 x4, 1/36 x4). Streaming is periodic
 in `x`; `new` adds solid rows top/bottom with halfway bounce-back (walls
-at `j=0.5` and `j=ny-1.5`, separation `H = ny-2`). Body force uses a
-Guo-lite velocity shift (`u + force*dt/rho` in the equilibrium, `dt=1`);
-reported velocity is the raw momentum over density. The module doc is
-explicit that Guo-lite forcing is not a second-order forcing scheme at
-large force.
+at `j=0.5` and `j=ny-1.5`, separation `H = ny-2`). Body force uses the
+forcing term of Guo, Zheng and Shi (2002), which adds exactly the force to
+the momentum each step at any `tau`; reported velocity is the raw momentum
+over density, without the half-force shift.
 
 Limits: 2D rectangular channel/periodic lattices in lattice units at
 low Mach number. No free surface, multiphase, thermal or non-rectangular
-geometry; forcing accuracy is limited as stated above.
+geometry. The bounce-back wall slips by `(16 (tau - 1/2)^2 - 3)/12` in units
+of `F/(2 rho nu)`.
 
 Evidence: equilibrium moments match density/momentum to `1e-13`;
 uniform periodic flow is preserved; mass drift `< 1e-10` over 500 forced
 steps; Poiseuille centreline measured 0.045250 vs analytic 0.045375
-(-0.3%, `H=11`, `u_max = F*H^2/(8*rho*nu)`). Bounded E2 (EQ-12).
+(-0.3%, `H=11`, `tau = 1`, `u_max = F*H^2/(8*rho*nu)`), and within `1e-3` of the
+parabola with the slip above at `tau` 0.6, 1 and 2. Bounded E2 (EQ-12).
 
 ## Smoothed particle hydrodynamics (kernel density + heat diffusion)
 
@@ -535,8 +555,10 @@ is omitted (including its cap inside `arg1`). Stepping is explicit
 Euler; the caller chooses a stable `dt` (the steppers reject
 non-positive/non-finite or grid-mismatched input but do not substep).
 
-Evidence: 11 in-module tests check SA `fv1` at `chi = 1` against the
-analytic value, large-`chi` asymptote and positive production, SST
+Evidence: 13 in-module tests check SA `fv1` at `chi = 1` against the
+analytic value, large-`chi` asymptote and positive production, the SA
+modified strain through the buffer and log layers, an SST log layer that stays
+steady on the inner constants, SST
 `k/omega` eddy viscosity when unlimited, inner/outer blending limits,
 the omega-source sign flip at the predicted equilibrium, uniform-field
 step growth, wall pinning/floors, finite/bounded stepped fields,
@@ -790,11 +812,8 @@ projection; `with_projection(..., false)` (or
 pipeline exactly. There is still no density/pressure equation of
 state and no solid geometry beyond the rectangular
 domain walls (opt-in multiphase/CSF physics landed in depth round 3; no sharp interface); particles are equal-weight unit-mass tracers and density
-is not tracked. At vigorous amplitudes unprojected pure FLIP still
-amplifies divergent grid noise and blows up over a few hundred steps
-(measured retained energy ~`1e33` in the module's vigorous fixture)
-— that is the documented consequence of switching the projection off,
-not of the default path.
+is not tracked. Each step the velocity through the domain walls is set to
+zero before the projection, so the box is closed.
 
 **Free-surface pressure (opt-in, off by default).**
 `with_free_surface(..., true)` / `set_free_surface(true)` restricts the
@@ -823,7 +842,7 @@ instead of letting numerical dissipation remove it. It is applied after
 the other grid forces and before the pressure projection (which then
 removes any divergence it introduces). Evidence: in the gentle-vortex
 fixture (blend 0.5, 300 steps) confinement at `epsilon = 2` retains
-measured ~35x the unconfined retained kinetic energy (still only ~2% of
+measured ~25x the unconfined retained kinetic energy (~46% of
 initial, so no net energy gain at that strength; the test asserts
 confined > 1.2x unconfined and confined < initial) — a flipped sign would
 dissipate faster than baseline, so the measurement also verifies the
@@ -831,22 +850,22 @@ Fedkiw sign. Free-surface evidence: a static pool stays bounded and a
 sloshing tank rises and stays bounded under the packed Dirichlet-half-cell
 solve (in-module tests).
 
-**Multiphase + CSF surface tension (opt-in, depth round 3).** Off by default (`multiphase=false`, `surface_tension=0`); the default pipeline is unchanged when disabled. `set_multiphase(true)` makes the variable-density projection use **harmonic face densities** `rho_face = 2*rho_L*rho_R/(rho_L+rho_R)` from the per-particle phase/density field (`set_particle_phases`, `set_phase_densities`, `density_field`), i.e. the pressure Poisson face coefficient is `dt/rho_face` with the harmonic mean — the correct averaging for a discontinuous density across a face. `set_surface_tension(sigma)` with finite positive `sigma` auto-enables multiphase and adds the **continuum-surface-force (CSF, Brackbill) force** `F = sigma * kappa * grad(alpha)` from the phase-indicator gradient, with the **sign convention documented in the module**: curvature `kappa = -div(n_hat)`, `n_hat = grad(alpha)/|grad(alpha)|` pointing into the `alpha=1` phase, force `sigma*kappa*grad(alpha)` added before projection — so a droplet pulls inward (pressure jump `p_in - p_out = sigma*kappa > 0`, verified below). Evidence: a static droplet's **measured Young-Laplace pressure jump 0.936 vs `sigma/R = 1.0`** (ratio asserted within 25%); variable-density projection keeps divergence behaviour on the tested fields. Bounded E1 (EQ-22, updated; qualitative multiphase checks, not interface-accuracy order).
+**Multiphase + CSF surface tension (opt-in, depth round 3).** Off by default (`multiphase=false`, `surface_tension=0`); the default pipeline is unchanged when disabled. `set_multiphase(true)` makes the variable-density projection use **harmonic face densities** `rho_face = 2*rho_L*rho_R/(rho_L+rho_R)` from the per-particle phase/density field (`set_particle_phases`, `set_phase_densities`, `density_field`), i.e. the pressure Poisson face coefficient is `dt/rho_face` with the harmonic mean — the correct averaging for a discontinuous density across a face. `set_surface_tension(sigma)` with finite positive `sigma` auto-enables multiphase and adds the **continuum-surface-force (CSF, Brackbill) force** `F = sigma * kappa * grad(alpha)` from the phase-indicator gradient, with the **sign convention documented in the module**: curvature `kappa = -div(n_hat)`, `n_hat = grad(alpha)/|grad(alpha)|` pointing into the `alpha=1` phase, force `sigma*kappa*grad(alpha)` added before projection — so a droplet pulls inward (pressure jump `p_in - p_out = sigma*kappa > 0`, verified below). Evidence: a static droplet's **measured Young-Laplace pressure jump 0.948 vs `sigma/R = 1.0`** (ratio asserted within 25%); variable-density projection keeps divergence behaviour on the tested fields. Bounded E1 (EQ-22, updated; qualitative multiphase checks, not interface-accuracy order).
 
-**Hydrostatic caveat (documented in the test).** The originally planned filled-tank hydrostatic test was **rejected**: the solver's Neumann walls are through-flow boundaries for the pressure gradient in the relevant sense, so a filled tank does not hold a static hydrostatic balance under this boundary treatment. The shipped evidence therefore uses the **free-surface pool** formulation (Dirichlet half-cell faces at the true surface), where the static pool stays bounded — the filled-tank variant is recorded in the test as rejected, not silently dropped.
+**Hydrostatic balance.** Water at rest stays at rest under gravity for 3 s, both in a free-surface pool and in a completely filled tank (particles move less than `1e-3` m).
 
-Evidence (qualitative/functional, not a PDE verification case): uniform
-translation is exact for both pure PIC and pure FLIP (divergence `< 1e-12`
-before and after projection); a strongly divergent sinusoidal face
+Evidence (qualitative/functional): a steady Taylor-Green cell in a closed
+box keeps its particle velocities to 6% after one time unit at 32 cells and
+3.5% at 64 for FLIP, and to 21% and 11% for the more dissipative PIC; uniform
+translation, run without the projection because a closed box admits no uniform
+flow, is exact for both pure PIC and pure FLIP; a strongly divergent sinusoidal face
 field drops in divergence L2 from ~44 to ~`4e-13` in one projected step
-(asserted as a >100x reduction); free fall under gravity reaches a mean
+(asserted as a >100x reduction); free fall in free-surface mode reaches a mean
 `vy` within 15% of `-9.81` after 1 s; in the gentle vortex over 300
 steps FLIP retains far more kinetic energy than PIC (asserted as
-FLIP > 1.5x PIC with both below their initial energies; earlier
-unprojected measurement ~0.522 vs ~0.0004), and at five times that
-amplitude the projected vigorous FLIP run stays bounded (measured
-retained fraction ~0.175 of initial energy over 300 steps, asserted
-below 5x initial). E1 (EQ-22): the energy ordering, the
+FLIP > 1.5x PIC, with FLIP within 5% of its initial energy), and at five
+times that amplitude FLIP keeps its energy to 5% with and without the
+projection. E1 (EQ-22): the energy ordering, the
 fall/translation checks, and divergence reduction on the tested fields
 only, never a general incompressible-flow accuracy claim.
 
@@ -929,7 +948,8 @@ numerics above:
   2.0, series 1.5). `effective_conductivity_2d` solves the same
   physics numerically on a cell-centred grid (harmonic face
   conductivities, Dirichlet left/right, insulated top/bottom) and
-  reproduces the laminate identities to solver tolerance. Evidence:
+  reproduces the laminate identities to rounding at any contrast, because
+  the cells are eliminated exactly instead of iterated. Evidence:
   bounded E2 (EQ-17) for the laminate identities; the 2D cell problem
   is a solver check, not a general homogenisation theory.
 - **Proper orthogonal decomposition** (`physis_scale::pod`, method of

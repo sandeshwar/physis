@@ -32,5 +32,12 @@ clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
 wgpu = "=31.0.1"
 
+# The tests are numerical and run about ten times faster optimised. Debug info
+# leaves an object file per codegen unit in target/debug/deps, which every rustc
+# call scans. Set CARGO_PROFILE_DEV_DEBUG=1 for line numbers in backtraces.
+[profile.dev]
+opt-level = 2
+debug = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"

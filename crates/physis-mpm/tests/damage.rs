@@ -634,3 +634,38 @@ fn free_damaging_bar_closes_two_sided() {
         initial
     );
 }
+
+/// Damage localises on layers of material points, not over the band width, so
+/// each failed layer costs `G_c` per area times the spacing over the band width.
+#[test]
+fn each_failed_layer_costs_the_fracture_energy_scaled_by_the_band() {
+    let (dx, strength) = (0.01, 50.0);
+    let opening = 0.5 * dx;
+    let energy = 0.5 * strength * opening;
+    let cost_per_layer = |band: f64| {
+        let material = NeoHookean::from_youngs(YOUNGS, 0.0, DENSITY).unwrap();
+        let params = FractureParams::new(strength, energy, band, YOUNGS).unwrap();
+        let (length, width, pad) = (0.16, 0.04, 0.05);
+        let high = [length + pad, width + pad];
+        let grid = Grid3D::new(-pad, -pad, -pad, high[0], high[1], high[1], 26, 14, 14).unwrap();
+        let bar = block([0.0; 3], [length, width, width], dx, DENSITY).unwrap();
+        let mut config = FractureConfig::new(0.2 * dx / material.dilatational_wave_speed());
+        let speed = 0.01;
+        config.grips = Some(Grips {
+            low_x: dx,
+            high_x: length - dx,
+            left_velocity: -speed,
+            right_velocity: speed,
+        });
+        let stretch = 2.0 * opening + 0.002 + length * strength / YOUNGS;
+        let steps = (stretch / (2.0 * speed) / config.dt).ceil() as usize;
+        let mut body = FractureBody::new(grid, material, bar, params, config);
+        let report = body.run(steps).unwrap();
+        assert!(report.mean_axial_stress < 0.2 * strength, "still intact");
+        let layers = report.broken_fraction * (length / dx);
+        report.damage_dissipation / (energy * width * width) / layers
+    };
+    let (one, two) = (cost_per_layer(dx), cost_per_layer(2.0 * dx));
+    assert!((1.0..1.4).contains(&one), "{one}");
+    assert!((0.5..0.7).contains(&two), "{two}");
+}

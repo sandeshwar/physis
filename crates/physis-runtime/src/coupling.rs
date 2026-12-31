@@ -109,10 +109,9 @@ pub trait Participant {
     fn id(&self) -> &str;
 
     /// Largest time step this participant considers stable for
-    /// its own subcycling. Must be positive and finite whenever
-    /// run_exchange is about to step the participant; other
-    /// values abort the round before any step in that round with
-    /// CouplingError::ExchangeFailed.
+    /// its own subcycling, or infinity for no limit. A NaN or
+    /// nonpositive value aborts the round before any step in that
+    /// round with CouplingError::ExchangeFailed.
     fn stable_dt(&self) -> f64;
 
     /// Advance the participant state by dt, consuming the frozen
@@ -128,6 +127,18 @@ pub trait Participant {
         dt: f64,
         exchange: &[(String, Vec<f64>)],
     ) -> Result<Vec<(String, Vec<f64>)>, CouplingError>;
+
+    /// A later substep of the same round: `exchange` is still what
+    /// the round started with. The default steps against it as it
+    /// is. A participant that advances its own copy of a partner
+    /// must go on from that copy instead.
+    fn substep(
+        &mut self,
+        dt: f64,
+        exchange: &[(String, Vec<f64>)],
+    ) -> Result<Vec<(String, Vec<f64>)>, CouplingError> {
+        self.step(dt, exchange)
+    }
 
     /// Snapshot the full continuation state as named fields.
     /// Field names should be namespaced by participant (see the
@@ -278,7 +289,7 @@ fn upsert_field(fields: &mut Vec<(String, Vec<f64>)>, name: String, values: Vec<
 ///
 /// CouplingError::ExchangeFailed if exchange_dt is not positive
 /// and finite, or if a participant reports a stable_dt that is
-/// not positive and finite (detected before any participant is
+/// NaN or not positive (detected before any participant is
 /// stepped in that round). CouplingError::ParticipantFailed if
 /// a participant step rejects. The report counts only completed
 /// rounds and substeps taken in completed rounds.
@@ -302,7 +313,7 @@ pub fn run_exchange(
         let mut substep_counts: Vec<usize> = Vec::with_capacity(participants.len());
         for participant in participants.iter() {
             let stable_dt = participant.stable_dt();
-            if !stable_dt.is_finite() || stable_dt <= 0.0 {
+            if stable_dt.is_nan() || stable_dt <= 0.0 {
                 return Err(CouplingError::ExchangeFailed(format!(
                     "participant {} reported invalid stable_dt {stable_dt}",
                     participant.id()
@@ -315,7 +326,7 @@ pub fn run_exchange(
                     participant.id()
                 )));
             }
-            let scaled = ratio.ceil();
+            let scaled = ratio.ceil().max(1.0);
             if scaled > usize::MAX as f64 {
                 return Err(CouplingError::ExchangeFailed(format!(
                     "participant {} needs {scaled} substeps, which exceeds the supported range",
@@ -329,9 +340,14 @@ pub fn run_exchange(
         'participants: for (index, participant) in participants.iter_mut().enumerate() {
             let substep_count = substep_counts[index];
             let sub_dt = exchange_dt / substep_count as f64;
-            for _substep in 0..substep_count {
+            for substep in 0..substep_count {
                 let participant_id = participant.id().to_owned();
-                match participant.step(sub_dt, &round_inputs) {
+                let stepped = if substep == 0 {
+                    participant.step(sub_dt, &round_inputs)
+                } else {
+                    participant.substep(sub_dt, &round_inputs)
+                };
+                match stepped {
                     Ok(outputs) => {
                         for (name, values) in outputs {
                             if exchange_fields.iter().any(|f| f.as_str() == name.as_str()) {
@@ -411,9 +427,7 @@ pub struct GridExchangeConfig {
     /// be diffusion-only. Later rounds use the exchange slice,
     /// and the seed is part of the checkpointed state.
     pub partner_temps: Vec<f64>,
-    /// Own explicit-diffusion diffusivity (>= 0). Must be
-    /// positive for use through `run_exchange`, whose driver
-    /// requires a finite positive `stable_dt`.
+    /// Own explicit-diffusion diffusivity (>= 0).
     pub diffusivity: f64,
     /// Partner diffusivity, used only inside this adapter's
     /// Strang step to advance the simulated partner copy
@@ -899,15 +913,30 @@ impl Participant for GridExchangeParticipant {
     }
 
     fn stable_dt(&self) -> f64 {
-        if self.diffusivity == 0.0 {
-            return f64::INFINITY;
-        }
-        let min_width = self
-            .edges
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .fold(f64::INFINITY, f64::min);
-        min_width * min_width / (2.0 * self.diffusivity)
+        // Each side advances a copy of the other. Heat is conserved only when
+        // both take the same substeps, so both use the smaller limit.
+        let limit = |edges: &[f64], diffusivity: f64| {
+            if diffusivity == 0.0 {
+                return f64::INFINITY;
+            }
+            let min_width = edges
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .fold(f64::INFINITY, f64::min);
+            min_width * min_width / (2.0 * diffusivity)
+        };
+        limit(&self.edges, self.diffusivity)
+            .min(limit(&self.partner_edges, self.partner_diffusivity))
+    }
+
+    // The partner cools or heats during the round too: go on from the copy
+    // that the last substep advanced, not from the start of the round.
+    fn substep(
+        &mut self,
+        dt: f64,
+        _exchange: &[(String, Vec<f64>)],
+    ) -> Result<Vec<(String, Vec<f64>)>, CouplingError> {
+        self.step(dt, &[])
     }
 
     fn step(

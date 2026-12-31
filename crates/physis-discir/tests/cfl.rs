@@ -68,7 +68,8 @@ fn stepping_at_the_clamped_dt_stays_stable() {
 fn local_substepping_uses_both_buckets_and_conserves() {
     let n = 64;
     let grid = Grid2D::square(1.0, n).unwrap();
-    let model = fast_slow_model(&grid);
+    // Only the Euler scheme splits a moving fluid into buckets.
+    let model = fast_slow_model(&grid).with_time(TimeScheme::Euler);
     let control = CflControl::new(0.5);
     let mut field = Scalar2D::from_fn(grid.clone(), Location::Cell, |x, y| {
         (-((x - 0.25) * (x - 0.25) + (y - 0.5) * (y - 0.5)) / 0.01).exp()
@@ -124,4 +125,26 @@ fn local_substepping_uses_both_buckets_and_conserves() {
         difference < 0.05,
         "two-level stepping drifted {difference:e}"
     );
+}
+
+/// Local stepping must not amplify a step carried around a periodic box, where
+/// nothing can leave through the walls. It used to reach -19.6 and 22.9.
+#[test]
+fn local_stepping_keeps_an_advected_step_bounded() {
+    let grid = Grid2D::new(0.0, 0.0, 1.0, 1.0 / 32.0, 128, 4).unwrap();
+    let bounds = Bounds::periodic();
+    let model = AdvectionDiffusion::uniform(&grid, [1.0, 0.0], 0.0).with_bounds(bounds);
+    let mut local = Scalar2D::from_fn(grid, Location::Cell, |x, _| {
+        f64::from(u8::from(x > 0.1 && x < 0.3))
+    });
+    local.set_bounds(bounds);
+    let mut whole = local.clone();
+    let control = CflControl::default();
+    let dt = control.stable_dt(&model).unwrap();
+    for _ in 0..(8.0 / dt) as usize {
+        local = local.advance_local(&model, &control, dt).unwrap().state;
+        whole = whole.advance(&model, dt).unwrap().state;
+    }
+    assert!(local.max_abs() < 1.1, "{}", local.max_abs());
+    assert_eq!(local, whole);
 }

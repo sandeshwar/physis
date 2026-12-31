@@ -40,8 +40,8 @@
 //! A backtracking line search halves the correction step (up to 40
 //! times) whenever a trial state fails to reduce the residual norm or
 //! produces a non-finite right-hand-side value. Convergence is declared
-//! when the scaled maximum residual norm, max_i |R_i| / (1 + |y_i|),
-//! reaches newton_tol.
+//! when the largest residual is newton_tol times the largest term of the
+//! equation, alpha y, the history or the right-hand side.
 //!
 //! Every failure to converge is reported as
 //! ImplicitError::NonConverged with a message naming the Newton
@@ -96,8 +96,8 @@ impl Error for ImplicitError {}
 /// actually deliver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplicitConfig {
-    /// Convergence tolerance on the scaled maximum residual norm
-    /// max_i |R_i| / (1 + |y_i|) of the BDF residual equation.
+    /// Convergence tolerance on the largest residual of the BDF equation,
+    /// relative to the largest of its terms.
     pub newton_tol: f64,
     /// Floor for the per-correction GMRES relative-residual tolerance
     /// (the Eisenstat-Walker forcing term described in the module
@@ -235,12 +235,8 @@ fn euclidean_norm(values: &[f64]) -> f64 {
     values.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
 
-fn scaled_max_norm(values: &[f64], reference: &[f64]) -> f64 {
-    values
-        .iter()
-        .zip(reference)
-        .map(|(value, scale)| value.abs() / (1.0 + scale.abs()))
-        .fold(0.0_f64, f64::max)
+fn max_norm(values: &[f64]) -> f64 {
+    values.iter().fold(0.0_f64, |norm, v| norm.max(v.abs()))
 }
 
 fn eval_rhs_counted<F>(
@@ -569,7 +565,16 @@ where
             .zip(history.iter().zip(f_current.iter()))
             .map(|(&yi, (&hi, &fi))| alpha * yi - hi - fi)
             .collect();
-        let scaled_residual = scaled_max_norm(&residual, &y);
+        // Relative to the terms of the equation, so that a state which is small
+        // in its units is solved as well as any other.
+        let scale = (alpha.abs() * max_norm(&y))
+            .max(max_norm(history))
+            .max(max_norm(&f_current));
+        let scaled_residual = if scale > 0.0 {
+            max_norm(&residual) / scale
+        } else {
+            0.0
+        };
         if scaled_residual <= config.newton_tol {
             return Ok(ImplicitStepResult {
                 state: y,
@@ -590,6 +595,9 @@ where
         let neg_residual: Vec<f64> = residual.iter().map(|value| -value).collect();
         let y_base = y.clone();
         let f_base = f_current.clone();
+        let state_size = euclidean_norm(&y_base)
+            .max(euclidean_norm(history) / alpha.abs())
+            .max(euclidean_norm(&f_base) / alpha.abs());
         let counter_ref = &counter;
         let mut matvec = |v: &[f64]| -> Result<Vec<f64>, ImplicitError> {
             if v.len() != n {
@@ -603,9 +611,9 @@ where
                 return Ok(vec![0.0_f64; n]);
             }
             // Forward-difference step along v, scaled so the
-            // perturbation magnitude is fd_step * (1 + ||y||_2)
-            // regardless of the direction norm.
-            let step_scale = config.fd_step * (1.0 + euclidean_norm(&y_base)) / v_norm;
+            // perturbation magnitude is fd_step times the size of the
+            // state, regardless of the direction norm.
+            let step_scale = config.fd_step * state_size / v_norm;
             let y_plus: Vec<f64> = y_base
                 .iter()
                 .zip(v)
@@ -829,6 +837,25 @@ where
 mod tests {
     use super::*;
     use crate::integrators::bdf2_integrate;
+
+    #[test]
+    fn result_scales_with_the_state() {
+        // A linear problem: scaling the start scales every state.
+        let rhs = |_t: f64, y: &[f64]| vec![-50.0 * y[0], 50.0 * y[0] - y[1]];
+        let config = ImplicitConfig::default();
+        let solve = |scale: f64| {
+            integrate_bdf2_newton_krylov(&rhs, &[scale, 0.0], 0.0, 0.1, 20, &config).unwrap()
+        };
+        let reference = solve(1.0);
+        for scale in [1e-20, 1e-13, 1e-6, 1e12] {
+            for (state, unit) in solve(scale).iter().zip(&reference) {
+                for (value, unit) in state.iter().zip(unit) {
+                    let error = (value / scale - unit).abs();
+                    assert!(error < 1e-9, "scale {scale}: error {error}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn stiff_manufactured_solution_matches_cos() {

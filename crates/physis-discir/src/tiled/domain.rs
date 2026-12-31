@@ -227,6 +227,8 @@ pub struct TiledDomain {
     capacity_field: Scalar2D,
     tally: BucketTally,
     bucket_steps: [u64; MAX_BUCKETS],
+    /// Energy in and out through the domain boundary in the current run.
+    boundary: [KahanSum; 2],
 }
 
 impl TiledDomain {
@@ -301,6 +303,7 @@ impl TiledDomain {
             state_bounds: Bounds::default(),
             tally: BucketTally::default(),
             bucket_steps: [0; MAX_BUCKETS],
+            boundary: [KahanSum::new(), KahanSum::new()],
         })
     }
 
@@ -467,6 +470,7 @@ impl TiledDomain {
         let stats_before = *self.schedule.stats();
         let tally_before = self.tally;
         let bucket_steps_before = self.bucket_steps;
+        self.boundary = [KahanSum::new(), KahanSum::new()];
 
         let mut max_fine_bricks = 0;
         let mut max_coarse_bricks = 0;
@@ -498,6 +502,8 @@ impl TiledDomain {
             scalar_end,
             energy_start,
             energy_end,
+            energy_in: self.boundary[0].value(),
+            energy_out: self.boundary[1].value(),
             steps: BucketTally {
                 fine_brick_steps: self.tally.fine_brick_steps - tally_before.fine_brick_steps,
                 coarse_brick_steps: self.tally.coarse_brick_steps - tally_before.coarse_brick_steps,
@@ -575,6 +581,10 @@ impl TiledDomain {
                     woken.insert(key);
                 }
             };
+
+            // Every brick applies these fluxes for `dt`, now or when its
+            // bucket closes, so the ledger can take them all here.
+            self.record_boundary(&built.exchange, dt);
 
             // Bucket 0 and woken bricks advance on every finest substep.
             for key in plan.fine.iter().chain(woken.iter()) {
@@ -697,6 +707,34 @@ impl TiledDomain {
             value = 2.0 * wall - value;
         }
         value
+    }
+
+    /// Adds the energy that crosses the domain boundary in one substep.
+    fn record_boundary(&mut self, exchange: &FaceExchange, dt: f64) {
+        let bounds = self.state_bounds;
+        let (dx, dy, side) = (self.grid.dx(), self.grid.dy(), self.brick_side);
+        let ends = [self.grid.nx(), self.grid.ny()];
+        // A periodic axis has no boundary: both its ends are the same faces.
+        let open = [bounds.left, bounds.bottom].map(|low| low != Bc::Periodic);
+        for brick in &self.bricks {
+            for (local, end) in [(0, 0), (side, 1)] {
+                let at_end =
+                    |axis: usize| open[axis] && brick.origin[axis] + local == end * ends[axis];
+                for row in 0..side {
+                    let mut record = |face: Face, area: f64| {
+                        let inward = if end == 0 { 1.0 } else { -1.0 };
+                        let amount = inward * exchange.rate(face) * area * dt;
+                        self.boundary[usize::from(amount < 0.0)].add(amount.abs());
+                    };
+                    if at_end(0) {
+                        record(brick.x_face([local, row]), dy);
+                    }
+                    if at_end(1) {
+                        record(brick.y_face([row, local]), dx);
+                    }
+                }
+            }
+        }
     }
 
     /// Largest absolute exchange flux on a sleeping brick's four sides.

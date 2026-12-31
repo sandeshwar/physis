@@ -7,9 +7,11 @@ use std::collections::{BTreeSet, HashMap};
 use physis_space::{Cell3, Key3, Space3};
 
 use crate::bridge::Wall;
+use crate::kinetics::Kinetics;
 use crate::network::{NetworkError, ReactionNetwork};
 use crate::rng::Rng;
 use crate::sampling::exponential;
+use crate::spatial::edges::{Edge, exchange};
 use crate::spatial::fenwick::Fenwick;
 use crate::spatial::{Diffusivity, SpatialRunReport, SpatialStep};
 
@@ -511,6 +513,8 @@ pub struct SpatialSsa3 {
     edge_residual: Vec<f64>,
     /// Walls by side index, see [`WallSide3::ALL`].
     walls: [Option<Wall>; 6],
+    /// `walls` in series with the half cell between face and cell centre.
+    face_walls: [Option<Wall>; 6],
     /// The side index of the wall owning each slot's outer face, if any.
     slot_walls: Vec<Option<usize>>,
     /// Fractional wall transfer not yet materialised, `[slot][species]`.
@@ -570,6 +574,7 @@ impl SpatialSsa3 {
             reaction_residual: Vec::new(),
             edge_residual: Vec::new(),
             walls: [None, None, None, None, None, None],
+            face_walls: [None, None, None, None, None, None],
             slot_walls: Vec::new(),
             wall_residual: Vec::new(),
             scratch: Vec::new(),
@@ -665,13 +670,48 @@ impl SpatialSsa3 {
         self.sync()
     }
 
+    /// Copies the molecule counts of every occupied cell of `other`, which must
+    /// have the same grid.
+    pub fn seed_like(&mut self, other: &Self) -> Result<(), SpatialError3> {
+        if self.grid != other.grid {
+            return Err(SpatialError3::InvalidGrid("the grids differ"));
+        }
+        for state in other.slots.iter().filter(|state| state.total > 0) {
+            let total = self.seed_total(&state.counts)?;
+            self.write_seed(state.cell, &state.counts, total)?;
+        }
+        self.sync()
+    }
+
+    /// Replaces the counts of species `kind` in every occupied cell with those
+    /// that `count` returns for the cell and its present count.
+    pub fn replace_counts(
+        &mut self,
+        kind: usize,
+        count: impl Fn(Cell3, u64) -> u64,
+    ) -> Result<(), SpatialError3> {
+        for slot in 0..self.slots.len() {
+            let state = &self.slots[slot];
+            if state.total == 0 || kind >= state.counts.len() {
+                continue;
+            }
+            let mut counts = state.counts.clone();
+            counts[kind] = count(state.cell, counts[kind]);
+            let total = self.seed_total(&counts)?;
+            self.slots[slot].counts = counts;
+            self.slots[slot].total = total;
+        }
+        self.sync()
+    }
+
     /// Holds `cell` fixed at its current counts.
     ///
     /// A pinned cell never reacts and its counts never change: stochastic hops
     /// out of it are emitted from the fixed reservoir, hops into it are
     /// absorbed, and a continuum edge touching it only moves the other side.
-    /// This gives a Dirichlet boundary for a fixed source plane — the
-    /// `p → ∞` limit of [`Self::set_wall`]. A pinned cell ignores any wall on
+    /// This gives a Dirichlet boundary at the cell centres of a fixed source
+    /// plane; the `p → ∞` limit of [`Self::set_wall`] is one at the wall face.
+    /// A pinned cell ignores any wall on
     /// its outer face.
     pub fn pin(&mut self, cell: Cell3) -> Result<(), SpatialError3> {
         self.check_cell(cell)?;
@@ -686,14 +726,15 @@ impl SpatialSsa3 {
     /// wetted face `h²` of a boundary cell as
     ///
     /// ```text
-    /// p_s · h² · (c_outside,s − c_inside,s)     molecules / s
+    /// p_s · h² · (c_outside,s − c_face,s)     molecules / s
     /// ```
     ///
-    /// with `c_inside = n / h³` the cell's own count concentration and
-    /// `c_outside` the reservoir outside the wall (see [`Wall::flux`], the same
-    /// law the 1D [`crate::bridge::ContinuumBridge`] uses). The signed rate is
-    /// split into two non-negative channels, `p·h²·c_outside` inward and
-    /// `p·h²·n/h³` outward ([`Wall::split_flux`]), so a stochastic cell samples
+    /// with `c_outside` the reservoir outside the wall and `c_face` the
+    /// concentration on its inner face. Diffusion across the half cell carries
+    /// the same flux from the face to the cell's own `c_inside = n / h³`, which
+    /// gives `P · h² · (c_outside − c_inside)` with `1/P = 1/p + h/(2D)`
+    /// ([`Wall::behind_half_cell`]). The signed rate is split into two
+    /// non-negative channels, `P·h²·c_outside` inward and `P·h²·n/h³` outward ([`Wall::split_flux`]), so a stochastic cell samples
     /// both directions exactly as Gillespie events and a continuum cell
     /// materialises them through a carried fractional residual. Every transfer
     /// moves whole molecules across the face and is counted in
@@ -759,6 +800,10 @@ impl SpatialSsa3 {
                 self.wall_residual[slot * species..(slot + 1) * species].fill(0.0);
             }
         }
+        let spacing = self.grid.spacing();
+        self.face_walls[side.index()] = replacement
+            .as_ref()
+            .map(|wall| wall.behind_half_cell(|kind| 2.0 * self.diffusivities[kind] / spacing));
         self.walls[side.index()] = replacement;
         self.sync()
     }
@@ -770,12 +815,12 @@ impl SpatialSsa3 {
     }
 
     /// Largest step stable for the explicit continuum wall flux, `h / (2·p_max)`
-    /// for the strongest permeability (`p → ∞` never reaches it: sealed and
-    /// wall-free configurations return `inf`).
+    /// for the strongest permeability in series with its half cell. Sealed and
+    /// wall-free configurations return `inf`.
     #[must_use]
     pub fn wall_max_dt(&self) -> f64 {
         let mut max_permeability: f64 = 0.0;
-        for wall in self.walls.iter().flatten() {
+        for wall in self.face_walls.iter().flatten() {
             if let Wall::Permeable { permeability, .. } = wall {
                 for p in permeability {
                     max_permeability = max_permeability.max(*p);
@@ -895,6 +940,19 @@ impl SpatialSsa3 {
         self.step_with_diffuser::<dyn EdgeDiffuser>(dt, None)
     }
 
+    /// Largest step stable for a continuum cell that both diffuses and faces a
+    /// wall.
+    #[must_use]
+    pub fn continuum_max_dt(&self) -> f64 {
+        let diff_dt = self.grid.max_stable_dt();
+        let wall_dt = self.wall_max_dt();
+        if diff_dt.is_finite() && wall_dt.is_finite() {
+            1.0 / (1.0 / diff_dt + 1.0 / wall_dt)
+        } else {
+            diff_dt.min(wall_dt)
+        }
+    }
+
     /// Runs one reaction step, delegating the continuum edge diffusion to
     /// `diffuser` when one is supplied.
     ///
@@ -906,16 +964,6 @@ impl SpatialSsa3 {
     ///
     /// Returns a message when the solver rejects the step or the backend
     /// fails.
-    fn continuum_max_dt(&self) -> f64 {
-        let diff_dt = self.grid.max_stable_dt();
-        let wall_dt = self.wall_max_dt();
-        if diff_dt.is_finite() && wall_dt.is_finite() {
-            1.0 / (1.0 / diff_dt + 1.0 / wall_dt)
-        } else {
-            diff_dt.min(wall_dt)
-        }
-    }
-
     pub fn step_with_diffuser<D: EdgeDiffuser + ?Sized>(
         &mut self,
         dt: f64,
@@ -1251,7 +1299,7 @@ impl SpatialSsa3 {
                 && hops
                 && !state.pinned
             {
-                let wall = self.walls[side]
+                let wall = self.face_walls[side]
                     .as_ref()
                     .expect("slot_walls only names configured walls");
                 let area = self.grid.face_area();
@@ -1390,42 +1438,25 @@ impl SpatialSsa3 {
         let reactions = self.net.reactions().len();
         let volume = self.grid.cell_volume();
 
+        let mut kinetics = Kinetics::new(&self.net);
         for slot in 0..self.slots.len() {
             if self.slots[slot].total == 0 || self.stochastic[slot] || self.slots[slot].pinned {
                 continue;
             }
-            let concentrations: Vec<f64> = self.slots[slot]
-                .counts
-                .iter()
-                .map(|count| *count as f64 / volume)
-                .collect();
-            let rates = self.net.reaction_rates(&concentrations);
-            for (index, rate) in rates.iter().enumerate() {
-                let residual = &mut self.reaction_residual[slot * reactions + index];
-                *residual += volume * rate * dt;
-                let reaction = &self.net.reactions()[index];
-                let fired =
-                    (residual.floor() as u64).min(reaction.firing_limit(&self.slots[slot].counts));
-                // Keep rounding remainder only, never inaccessible events.
-                *residual = residual.fract();
-                if fired == 0 {
-                    continue;
-                }
-                for &(kind, delta) in reaction.net() {
-                    if delta >= 0 {
-                        self.slots[slot].counts[kind] += delta as u64 * fired;
-                    } else {
-                        self.slots[slot].counts[kind] -= delta.unsigned_abs() * fired;
-                    }
-                }
-                firings[index] += fired;
+            if kinetics.fire(
+                &mut self.slots[slot].counts,
+                volume,
+                dt,
+                &mut self.reaction_residual[slot * reactions..(slot + 1) * reactions],
+                firings,
+            )? {
                 touched.push(slot);
             }
             self.slots[slot].total = self.slots[slot].counts.iter().sum();
         }
 
         // A wall on a continuum cell moves whole molecules at the net rate
-        // `p·A·(c_out − c_in)`, carrying the fractional part so the wall's
+        // `P·A·(c_out − c_in)`, carrying the fractional part so the wall's
         // time-averaged flux is exact and no molecule is invented or lost.
         if self.wall_channels() > 0 {
             let area = self.grid.face_area();
@@ -1436,7 +1467,7 @@ impl SpatialSsa3 {
                 if self.stochastic[slot] || self.slots[slot].pinned {
                     continue;
                 }
-                let wall = self.walls[side]
+                let wall = self.face_walls[side]
                     .as_ref()
                     .expect("slot_walls only names configured walls");
                 for kind in 0..species {
@@ -1479,66 +1510,48 @@ impl SpatialSsa3 {
         if let Some(backend) = diffuser {
             self.diffuse_edges_with(backend, dt, spacing, area, touched)?;
         } else {
-            for slot in 0..self.slots.len() {
-                for axis in POSITIVE_AXES {
-                    let Some(target) = self.neighbours[slot][axis] else {
-                        continue;
-                    };
-                    let left_pinned = self.slots[slot].pinned;
-                    let right_pinned = self.slots[target].pinned;
-                    if (left_pinned && right_pinned)
-                        || (self.stochastic[slot] && self.stochastic[target])
-                    {
-                        continue;
-                    }
-                    for kind in 0..species {
-                        let source = self.slots[slot].counts[kind];
-                        let sink = self.slots[target].counts[kind];
-                        if source == 0 && sink == 0 {
-                            continue;
-                        }
-                        let left = source as f64 / volume;
-                        let right = sink as f64 / volume;
-                        let flux = self.diffusivities[kind] * (left - right) / spacing;
-                        let residual = &mut self.edge_residual[(slot * 6 + axis) * species + kind];
-                        *residual += flux * area * dt;
-                        let mut moved = residual.trunc();
-                        if moved > 0.0 {
-                            moved = moved.min(source as f64);
-                        } else if moved < 0.0 {
-                            moved = -(-moved).min(sink as f64);
-                        }
-                        *residual -= moved;
-                        let moved = moved as i64;
-                        if moved == 0 {
-                            continue;
-                        }
-                        let amount = moved.unsigned_abs();
-                        if moved > 0 {
-                            if !left_pinned {
-                                self.slots[slot].counts[kind] -= amount;
-                            }
-                            if !right_pinned {
-                                self.slots[target].counts[kind] += amount;
-                            }
-                        } else {
-                            if !right_pinned {
-                                self.slots[target].counts[kind] -= amount;
-                            }
-                            if !left_pinned {
-                                self.slots[slot].counts[kind] += amount;
-                            }
-                        }
-                        touched.push(slot);
-                        touched.push(target);
-                    }
-                }
-            }
+            self.diffuse_edges(dt, touched);
         }
         for state in &mut self.slots {
             state.total = state.counts.iter().sum();
         }
         Ok(())
+    }
+
+    /// Advances every edge that touches a continuum cell on the host.
+    fn diffuse_edges(&mut self, dt: f64, touched: &mut Vec<usize>) {
+        let species = self.net.species_count();
+        let mut edges = Vec::with_capacity(3 * self.slots.len());
+        for (left, neighbours) in self.neighbours.iter().enumerate() {
+            for (axis, dir) in POSITIVE_AXES.into_iter().enumerate() {
+                let Some(right) = neighbours[dir] else {
+                    continue;
+                };
+                if (self.slots[left].pinned && self.slots[right].pinned)
+                    || (self.stochastic[left] && self.stochastic[right])
+                {
+                    continue;
+                }
+                let residual = (left * 6 + dir) * species;
+                edges.push(Edge {
+                    axis,
+                    left,
+                    right,
+                    residual,
+                });
+            }
+        }
+        let alpha: Vec<f64> = self.hop_rates.iter().map(|rate| rate * dt).collect();
+        let pinned: Vec<bool> = self.slots.iter().map(|state| state.pinned).collect();
+        let mut counts: Vec<u64> = Vec::with_capacity(self.slots.len() * species);
+        for state in &self.slots {
+            counts.extend_from_slice(&state.counts);
+        }
+        let residuals = &mut self.edge_residual;
+        exchange(&edges, &alpha, &pinned, &mut counts, residuals, touched);
+        for (state, counts) in self.slots.iter_mut().zip(counts.chunks_exact(species)) {
+            state.counts.copy_from_slice(counts);
+        }
     }
 
     /// Packs the slot graph into flat views, hands the edge diffusion to
@@ -1725,8 +1738,9 @@ mod tests {
 
     #[test]
     fn wall_channels_are_the_two_directions_of_p_area_delta_c() {
-        // p = 0.5, A = 1, c_out = 4: inward p·A·c_out = 2/s, outward p·A·c_in
-        // with c_in = 2 molecules in a unit-volume cell = 1/s.
+        // p = 0.5 behind a half cell of conductance 2D/h = 2 is P = 0.4. With
+        // A = 1 and c_out = 4 the inward rate is P·A·c_out = 1.6/s; with 2
+        // molecules in a unit-volume cell the outward rate is 0.8/s.
         let net = ReactionNetwork::new(["A"]).unwrap();
         let grid = SpatialGrid3::uniform(2, 1, 1, 1.0, 1.0).unwrap();
         let mut solver = SpatialSsa3::new(net, grid, 1).unwrap();
@@ -1739,8 +1753,8 @@ mod tests {
         let wall_base = reactions + 6;
         let left = solver.index[&Cell3::new(0, 0, 0)];
         let right = solver.index[&Cell3::new(1, 0, 0)];
-        assert_eq!(solver.propensities[left * channels + wall_base], 2.0);
-        assert_eq!(solver.propensities[left * channels + wall_base + 1], 1.0);
+        assert_eq!(solver.propensities[left * channels + wall_base], 1.6);
+        assert_eq!(solver.propensities[left * channels + wall_base + 1], 0.8);
         // Only the cell that owns the outer face has a wall channel.
         assert_eq!(solver.propensities[right * channels + wall_base], 0.0);
         assert_eq!(solver.propensities[right * channels + wall_base + 1], 0.0);

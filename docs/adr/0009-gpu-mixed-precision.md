@@ -32,6 +32,9 @@ five-point stencil in that representation across **two dispatches per step**.
 
 `Ds { hi, lo }` with Knuth's `ds_two_sum`, `ds_quick_two_sum`, an fma-based
 `ds_two_prod`, and `ds_add` / `ds_sub` / `ds_mul_f32` / `ds_mul` built on them.
+Each of them returns a normalised pair, `|lo| <= ulp(hi)/2`. `ds_add` used not
+to: the pairs it left in the state lost bits at every step, and the energy of a
+closed box drifted by 2.4e-7 in 119,798 steps.
 
 The hardware path uses fused multiplication. wgpu never calls
 `MTLCompileOptions::setFastMathEnabled`, so Metal compiles WGSL with fast math
@@ -105,7 +108,7 @@ iterations after 5 warm-up), four runs.
 | Throughput, 512x512 | 2.64-2.94e9 cells/s | 1.78-2.06e9 cells/s |
 | Relative cost | 1.00x | **1.30-1.56x** |
 | Max relative error, 512x512 | 2.34e-6 after 105 steps | **1.26e-13 after 500 steps** |
-| Max relative error, 128x128 | 2.22e-6 after 500 steps | **4.30e-14 after 500 steps** |
+| Max relative error, 128x128 | 2.22e-6 after 500 steps | **1.42e-14 after 500 steps** |
 | Conserved-mass drift, 256x256, 5000 steps, buckets of 500 | 4.36e-6 | **2.81e-14** |
 | State per cell | 4 B | 8 B |
 | Dispatches per step | 1 | 2 |

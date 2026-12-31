@@ -4,6 +4,9 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CONDUCTION: &str = include_str!("../../../examples/conduction_2d.phys");
+const SPHERE_2D: &str = include_str!("../../../examples/hot_sphere_2d.phys");
+const SOFT_BLOCK: &str = include_str!("../../../examples/soft_block_2d.phys");
+const PHASES: &str = include_str!("../../../examples/thermal_phases_2d.phys");
 const SPHERE_3D: &str = include_str!("../../../examples/hot_sphere_3d.phys");
 const TISSUE: &str = include_str!("../../../examples/tissue_oxygen_2d.phys");
 const TISSUE_3D: &str = include_str!("../../../examples/tissue_oxygen_3d.phys");
@@ -483,5 +486,221 @@ fn a_velocity_cannot_carry_heat_through_a_body_of_another_material() {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn accepted(source: &str, message: &str) {
+    let output = invoke("run", source);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout.contains(message) || stderr.contains(message),
+        "missing `{message}`\n{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+fn buoyancy_uses_the_gravity_the_source_declares() {
+    let law = "    let f_buoy";
+    assert!(SPHERE_2D.contains(law) && SPHERE_3D.contains(law));
+    let with_g =
+        |g: &str| SPHERE_2D.replace(law, &format!("    let g : Vector<m/s^2> = {g}\n{law}"));
+    let released = |source: &str, gravity: &str| {
+        let changed = source.replace(
+            "body Sphere : RigidBody<Steel> {",
+            &format!("body Sphere : RigidBody<Steel> {{\n    gravity: {gravity},"),
+        );
+        assert_ne!(changed, source);
+        changed
+    };
+    // Neither, the law alone, the body alone, and both in agreement.
+    accepted(SPHERE_2D, "g [0.0, -9.80665] m/s² (standard gravity");
+    accepted(
+        &with_g("(0, 0)<m/s^2>"),
+        "g [0.0, 0.0] m/s² (declared by the law)",
+    );
+    accepted(
+        &with_g("(150, 0)<cm/s^2>"),
+        "g [1.5, 0.0] m/s² (declared by the law)",
+    );
+    accepted(
+        &released(SPHERE_2D, "(0, -1.62)<m/s^2>"),
+        "g [0.0, -1.62] m/s² (the body's declared gravity)",
+    );
+    accepted(
+        &released(&with_g("(0, -1.62)<m/s^2>"), "(0, -1.62)<m/s^2>"),
+        "g [0.0, -1.62] m/s² (declared by the law)",
+    );
+    rejected(
+        &released(&with_g("(0, -9.81)<m/s^2>"), "(0, -1.62)<m/s^2>"),
+        "the fluid and the body share one gravity",
+    );
+    accepted(
+        &released(SPHERE_3D, "(0, 0, -1.62)<m/s^2>"),
+        "g [0.0, 0.0, -1.62] m/s² (the body's declared gravity)",
+    );
+}
+
+#[test]
+fn a_soft_body_uses_or_rejects_every_declared_property() {
+    let named = SOFT_BLOCK
+        .replace("E: 200.0<GPa>", "youngs_modulus: 200.0<GPa>")
+        .replace("nu: 0.3", "poisson_ratio: 0.3");
+    accepted(&named, "E = 2e11 Pa, nu = 0.3");
+    let with = |property: &str| SOFT_BLOCK.replace("nu: 0.3", &format!("nu: 0.3, {property}"));
+    accepted(
+        &with("cp: 490<J/(kg*K)>"),
+        "`cp` is not used by the MPM solve",
+    );
+    rejected(
+        &with("youngs_modulu: 1<Pa>"),
+        "`youngs_modulu` is not used by an MPM material",
+    );
+    rejected(
+        &with("poisson: 0.2"),
+        "`nu` and `poisson` declare the same property",
+    );
+    let body = |property: &str| {
+        SOFT_BLOCK.replace(
+            "pos: (0.2, 0.25)<m>,",
+            &format!("pos: (0.2, 0.25)<m>, {property},"),
+        )
+    };
+    rejected(
+        &body("yield_strength: 1<Pa>"),
+        "body property `yield_strength` is not supported",
+    );
+    rejected(
+        &body("yield_stress: 1<Pa>, sigma_y: 2<Pa>"),
+        "`yield_stress` and `sigma_y` declare the same property",
+    );
+    accepted(&body("label: \"block\""), "E = 2e11 Pa");
+}
+
+/// Outside the range where a crack costs its fracture energy, a run says so.
+#[test]
+fn an_uncalibrated_fracture_energy_is_reported() {
+    let bar = |properties: &str| {
+        let source = format!(
+            "domain Air : Volume3D<m> [box: (-0.06..0.12, -0.06..0.12, -0.06..0.26), adaptive: 1mm..5cm]
+material Tissue {{ rho: 1000.0<kg/m³>, E: 1.0e4<Pa>, nu: 0.3 }}
+body Bar : SoftBody<Tissue> {{
+    shape: Box3D(size: (0.06, 0.06, 0.2)<m>), pos: (0.03, 0.03, 0.1)<m>,
+    spacing: 0.02<m>, grip_velocity: 0.05<m/s>, {properties}
+}}
+solve Tension for 0.001<s> {{ timestep : local_cfl(max_courant: 0.1) }}"
+        );
+        let output = invoke("run", &source);
+        let notes = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{notes}");
+        notes
+    };
+    let within = bar("fracture_strength: 200<Pa>, fracture_energy: 1.6<J/m^2>");
+    assert!(!within.contains("warning"), "{within}");
+    let wide =
+        bar("fracture_strength: 200<Pa>, fracture_energy: 1.6<J/m^2>, fracture_band: 0.05<m>");
+    assert!(wide.contains("about 0.40 times G_c per layer"), "{wide}");
+    let tough = bar("fracture_strength: 200<Pa>, fracture_energy: 4.0<J/m^2>");
+    assert!(tough.contains("material points lose contact"), "{tough}");
+}
+
+#[test]
+fn declarations_the_chosen_solver_would_drop_are_refused() {
+    let population = "\nspecies Bacterium in Tank\n\
+        population Colony : Agents<Bacterium> over Tank {\n\
+            species: Bacterium\n count: 100\n birth: 0.5<1/s>\n death: 0.1<1/s>\n}\n";
+    rejected(
+        &format!("{CONDUCTION}{population}"),
+        "runs only the stochastic population solver",
+    );
+    for extra in [
+        "body Extra : RigidBody<Steel> { shape: Circle2D(radius: 1<cm>), pos: (0.1, 0.1)<m> }",
+        "field T : Scalar<K> @Cell over Air = 300<K>",
+    ] {
+        rejected(
+            &format!("{SOFT_BLOCK}\n{extra}\n"),
+            "runs only the material point solver",
+        );
+    }
+}
+
+#[test]
+fn local_checks_of_an_energy_law_are_evaluated() {
+    let accepted = invoke("run", PHASES);
+    let error = String::from_utf8_lossy(&accepted.stderr);
+    assert!(accepted.status.success(), "{error}");
+    for (held, stated, name) in [
+        ("alpha == 1.437e-7<m²/s>", "alpha == 5.0<m²/s>", "alpha"),
+        ("alpha == 1.437e-7<m²/s>", "alpha == 1.0e-7<m²/s>", "alpha"),
+        ("parity == 1", "parity == 42", "parity"),
+        ("vx == 0<m/s>", "vx == 1e-9<m/s>", "vx"),
+        ("T_view == 600.0<K>", "T_view == 5.0<K>", "T_view"),
+    ] {
+        assert!(PHASES.contains(held));
+        rejected(
+            &PHASES.replace(held, stated),
+            &format!("the check on `{name}` does not hold"),
+        );
+    }
+    // A check that cannot be evaluated is refused as well.
+    rejected(
+        &PHASES.replace("remainder(7, 2)", "erf(2)"),
+        "cannot evaluate the check on `parity`",
+    );
+}
+
+#[test]
+fn a_soft_body_cannot_leave_the_domain_unnoticed() {
+    let falling = SOFT_BLOCK
+        .replace("0.005<s>", "0.4<s>")
+        .replace("200.0<GPa>", "1.0e6<Pa>");
+    let run = |source: &str| {
+        let file = std::env::temp_dir().join(format!(
+            "physis-soft-{}-{}.phys",
+            std::process::id(),
+            source.len()
+        ));
+        fs::write(&file, source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_physis"))
+            .args(["run", "--backend", "cpu", "--json"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        fs::remove_file(file).unwrap();
+        output
+    };
+    // The lowest material points start 0.175 m above the face: 0.189 s.
+    let open = run(&falling);
+    let error = String::from_utf8_lossy(&open.stderr);
+    assert!(!open.status.success());
+    assert!(
+        error.contains("leaves the domain through its low y face at t = 1.89"),
+        "{error}"
+    );
+    for wall in ["free_slip", "no_slip"] {
+        let closed = run(&falling.replace("5cm]", &format!("5cm, boundary: {wall}]")));
+        let error = String::from_utf8_lossy(&closed.stderr);
+        assert!(closed.status.success(), "{error}");
+        // It bounces: it stays above the floor and gains no energy over the
+        // 154 J that gravity gave it (m g y, with the mass and height above).
+        let report = String::from_utf8_lossy(&closed.stdout);
+        let figure = |name: &str| -> f64 {
+            let line = report.lines().find(|line| line.contains(name)).unwrap();
+            let (_, value) = line.split_once(": ").unwrap();
+            value.trim_end_matches(',').parse().unwrap()
+        };
+        let height = figure("\"centre_of_mass_height\"");
+        assert!((0.05..0.25).contains(&height), "{wall}: {height}");
+        let energy = figure("\"total_mechanical_energy\"");
+        assert!((0.0..154.1).contains(&energy), "{wall}: {energy}");
+    }
+    rejected(
+        &SOFT_BLOCK.replace("5cm]", "5cm, boundary: periodic]"),
+        "`boundary` must be `free_slip` or `no_slip` for a `SoftBody`",
+    );
+    rejected(
+        &CONDUCTION.replace("5cm]", "5cm, boundary: free_slip]"),
+        "the boundary attribute requires a scalar equation system",
     );
 }

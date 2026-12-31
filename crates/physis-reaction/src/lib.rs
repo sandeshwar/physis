@@ -12,6 +12,7 @@
 //! | [`rate`] | mass action, Michaelis–Menten (`Vmax`/`Km`), Arrhenius, power law |
 //! | [`network`] | named species, reactions, stoichiometry, propensities |
 //! | [`deterministic`] | RK4 with step-doubling and per-step error estimates |
+//! | [`kinetics`] | sub-stepped RK4 in reaction extents, for operator-split cells |
 //! | [`stochastic`] | Gillespie direct, fixed-step tau-leaping |
 //! | [`rng`] | seeded xoshiro256\*\* / SplitMix64, no external crates |
 //! | [`bridge`] | 1D diffusion, capillary-wall permeability, hybrid switching |
@@ -19,6 +20,14 @@
 //!
 //! Everything is `f64`. The stochastic solvers use integer molecule counts, and
 //! the hybrid bridge conserves the total count exactly across region switches.
+//!
+//! # Units
+//!
+//! Rate constants are normally per `mol/m³`, which is what the deterministic
+//! solver takes. The solvers that count molecules ([`stochastic`], [`spatial`],
+//! [`spatial3d`] and [`HybridBridge`]) form `counts / volume`, so they need
+//! constants per `molecule/m³`: convert with
+//! [`ReactionNetwork::in_molecule_units`].
 //!
 //! ```
 //! use physis_reaction::{
@@ -41,6 +50,7 @@
 pub mod bridge;
 pub mod deterministic;
 pub mod elements;
+pub mod kinetics;
 pub mod network;
 pub mod rate;
 pub mod rng;
@@ -63,8 +73,8 @@ pub use network::{
     reversible_pair,
 };
 pub use rate::{
-    Arrhenius, BLUEPRINT_KM, BLUEPRINT_VMAX, GAS_CONSTANT, MassAction, MichaelisMenten, PowerLaw,
-    RateError, RateLaw,
+    AVOGADRO, Arrhenius, BLUEPRINT_KM, BLUEPRINT_VMAX, GAS_CONSTANT, MassAction, MichaelisMenten,
+    PowerLaw, RateError, RateLaw,
 };
 pub use rng::Rng;
 pub use sampling::{binomial, exponential, poisson};

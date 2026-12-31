@@ -9,11 +9,11 @@ use std::time::Duration;
 use physis_discir::amr::AmrDomain;
 use physis_discir::amr3d::AmrDomain3D;
 use physis_discir::flow::{
-    FlowAngularImpulse, FlowBc, FlowImpulse, FlowStep, IncompressibleFlow, InflowProfile,
+    Brinkman, FlowAngularImpulse, FlowBc, FlowImpulse, FlowStep, IncompressibleFlow, InflowProfile,
 };
 use physis_discir::flow3d::{
-    Flow3DBody, FlowBc3D, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D, MomentumPrediction3D,
-    RigidBody3D,
+    Brinkman3D, Flow3DBody, FlowBc3D, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D,
+    MomentumPrediction3D, RigidBody3D,
 };
 use physis_discir::{
     AdvectionDiffusion, AdvectionScheme, CflControl, ConservationLedger3D, ConservationReport,
@@ -558,6 +558,7 @@ pub fn execute_tiled(
 
     let scalar_end = scalar_integral(&latest, grid, volume);
     let energy_end = energy(&latest, &capacity, grid, volume);
+    let (energy_in, energy_out) = solver.boundary_totals();
     let sphere_mean = gpu_region_mean(&latest, grid, &config.sphere);
     let water_mean = gpu_region_mean(&latest, grid, &config.sphere.complement());
 
@@ -576,6 +577,8 @@ pub fn execute_tiled(
         scalar_end,
         energy_start,
         energy_end,
+        energy_in,
+        energy_out,
         fine_cells: solver.fine_cells(),
         coarse_cells: solver.coarse_cells(),
         dispatches_per_step: solver.dispatches_per_step(),
@@ -1445,10 +1448,23 @@ fn max_divergence_3d(velocity: &FaceVector3D, grid: &Grid3D, region: &Region3D) 
     max
 }
 
-/// Largest speed on a face touching the immersed body, matching the CPU
-/// Brinkman slip diagnostic.
-fn slip_speed_3d(velocity: &FaceVector3D, grid: &Grid3D, region: &Region3D) -> f64 {
+/// Largest speed relative to the body on a face touching it, matching the CPU
+/// Brinkman slip diagnostic. Zero without a Brinkman body.
+fn slip_speed_3d(
+    velocity: &FaceVector3D,
+    grid: &Grid3D,
+    region: &Region3D,
+    brinkman: Option<&Brinkman3D>,
+) -> f64 {
+    let Some(brinkman) = brinkman else {
+        return 0.0;
+    };
     let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+    let [x0, y0, z0] = grid.origin();
+    let solid = |axis: usize, i: f64, j: f64, k: f64| {
+        brinkman.solid_velocity_at([x0 + i * grid.dx(), y0 + j * grid.dy(), z0 + k * grid.dz()])
+            [axis]
+    };
     let mut slip: f64 = 0.0;
     for k in 0..nz {
         for j in 0..ny {
@@ -1456,7 +1472,9 @@ fn slip_speed_3d(velocity: &FaceVector3D, grid: &Grid3D, region: &Region3D) -> f
                 let west = i > 0 && region.contains(i - 1, j, k);
                 let east = i < nx && region.contains(i, j, k);
                 if west || east {
-                    slip = slip.max(velocity.x_at(i as isize, j as isize, k as isize).abs());
+                    let fluid = velocity.x_at(i as isize, j as isize, k as isize);
+                    let solid = solid(0, i as f64, j as f64 + 0.5, k as f64 + 0.5);
+                    slip = slip.max((fluid - solid).abs());
                 }
             }
         }
@@ -1467,7 +1485,9 @@ fn slip_speed_3d(velocity: &FaceVector3D, grid: &Grid3D, region: &Region3D) -> f
                 let south = j > 0 && region.contains(i, j - 1, k);
                 let north = j < ny && region.contains(i, j, k);
                 if south || north {
-                    slip = slip.max(velocity.y_at(i as isize, j as isize, k as isize).abs());
+                    let fluid = velocity.y_at(i as isize, j as isize, k as isize);
+                    let solid = solid(1, i as f64 + 0.5, j as f64, k as f64 + 0.5);
+                    slip = slip.max((fluid - solid).abs());
                 }
             }
         }
@@ -1478,7 +1498,9 @@ fn slip_speed_3d(velocity: &FaceVector3D, grid: &Grid3D, region: &Region3D) -> f
                 let back = k > 0 && region.contains(i, j, k - 1);
                 let front = k < nz && region.contains(i, j, k);
                 if back || front {
-                    slip = slip.max(velocity.z_at(i as isize, j as isize, k as isize).abs());
+                    let fluid = velocity.z_at(i as isize, j as isize, k as isize);
+                    let solid = solid(2, i as f64 + 0.5, j as f64 + 0.5, k as f64);
+                    slip = slip.max((fluid - solid).abs());
                 }
             }
         }
@@ -1976,7 +1998,12 @@ fn execute_coupled_3d_held(
         flow_step.pressure_residual = metrics.residual;
         flow_step.max_divergence = metrics.max_divergence;
         flow_step.max_speed = flow.velocity().max_speed();
-        flow_step.slip_speed = slip_speed_3d(flow.velocity(), &config.grid, sphere);
+        flow_step.slip_speed = slip_speed_3d(
+            flow.velocity(),
+            &config.grid,
+            sphere,
+            flow.config().brinkman.as_ref(),
+        );
 
         let model = flow.thermal_model(capacity.field(), &diffusivity);
         let substeps = moving::thermal_steps(flow_step.dt, config.cfl.stable_dt(&model))?;
@@ -2177,8 +2204,12 @@ fn execute_coupled_3d_free(
             stage.flow.max_divergence = metrics.max_divergence;
             stage.flow.max_speed = coupled.flow().velocity().max_speed();
             stage.flow.courant = coupled.flow().projected_courant(stage.flow.dt, &config.cfl);
-            stage.flow.slip_speed =
-                slip_speed_3d(coupled.flow().velocity(), &config.grid, &region_before);
+            stage.flow.slip_speed = slip_speed_3d(
+                coupled.flow().velocity(),
+                &config.grid,
+                &region_before,
+                coupled.flow().config().brinkman.as_ref(),
+            );
             let step = coupled
                 .finish_device_projection(stage, body_pressure_impulse, body_pressure_torque)
                 .map_err(|error| format!("body step failed: {error}"))?;
@@ -2842,7 +2873,7 @@ impl CoupledFlow for DeviceFlow<'_> {
             max_divergence,
             courant,
             max_speed: projected.max_speed(),
-            slip_speed: slip_speed(projected, &grid, region),
+            slip_speed: slip_speed(projected, &grid, region, flow.config().brinkman.as_ref()),
             impulse: FlowImpulse {
                 advective: [
                     momentum_pred[0] - momentum_before[0] - prediction.drag[0],
@@ -3023,17 +3054,30 @@ fn face_angular_momentum(
     density * sum
 }
 
-/// Largest speed on a face touching the immersed body, matching the host
-/// Brinkman slip diagnostic.
-fn slip_speed(velocity: &FaceVector2D, grid: &Grid2D, region: &Region) -> f64 {
+/// Largest speed relative to the body on a face touching it, matching the host
+/// Brinkman slip diagnostic. Zero without a Brinkman body.
+fn slip_speed(
+    velocity: &FaceVector2D,
+    grid: &Grid2D,
+    region: &Region,
+    brinkman: Option<&Brinkman>,
+) -> f64 {
+    let Some(brinkman) = brinkman else {
+        return 0.0;
+    };
     let (nx, ny) = (grid.nx(), grid.ny());
+    let [x0, y0] = grid.origin();
+    let solid = |axis: usize, i: f64, j: f64| {
+        brinkman.solid_velocity_at([x0 + i * grid.dx(), y0 + j * grid.dy()])[axis]
+    };
     let mut slip: f64 = 0.0;
     for j in 0..ny {
         for i in 0..=nx {
             let west = i > 0 && region.contains(i - 1, j);
             let east = i < nx && region.contains(i, j);
             if west || east {
-                slip = slip.max(velocity.x_at(i as isize, j as isize).abs());
+                let fluid = velocity.x_at(i as isize, j as isize);
+                slip = slip.max((fluid - solid(0, i as f64, j as f64 + 0.5)).abs());
             }
         }
     }
@@ -3042,7 +3086,8 @@ fn slip_speed(velocity: &FaceVector2D, grid: &Grid2D, region: &Region) -> f64 {
             let south = j > 0 && region.contains(i, j - 1);
             let north = j < ny && region.contains(i, j);
             if south || north {
-                slip = slip.max(velocity.y_at(i as isize, j as isize).abs());
+                let fluid = velocity.y_at(i as isize, j as isize);
+                slip = slip.max((fluid - solid(1, i as f64 + 0.5, j as f64)).abs());
             }
         }
     }

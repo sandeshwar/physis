@@ -44,7 +44,7 @@ const MAX_SWEEPS: usize = 100;
 /// Computes all eigenvalues and eigenvectors of a real symmetric matrix.
 ///
 /// Uses cyclic Jacobi rotations until the off-diagonal Frobenius norm is
-/// below 1e-13 * (1 + diagonal norm), with at most 100 sweeps. Returns
+/// below 1e-13 times the norm of the matrix, with at most 100 sweeps. Returns
 /// eigenvalues in ascending order together with an orthonormal eigenvector
 /// matrix whose columns are the corresponding eigenvectors: entry (i, j)
 /// of the second return value is component i of eigenvector j.
@@ -53,7 +53,7 @@ const MAX_SWEEPS: usize = 100;
 ///
 /// * 'EigenError::NonSquare' if any row length differs from the row count.
 /// * 'EigenError::NonSymmetric' if a[i][j] and a[j][i] differ by more than
-///   a 1e-10 relative tolerance.
+///   1e-10 times the largest entry.
 /// * 'EigenError::NonConverged' if the iteration does not converge, or if
 ///   any entry is non-finite.
 pub fn symmetric_eigen(a: &[Vec<f64>]) -> Result<(Vec<f64>, Vec<Vec<f64>>), EigenError> {
@@ -67,10 +67,12 @@ pub fn symmetric_eigen(a: &[Vec<f64>]) -> Result<(Vec<f64>, Vec<Vec<f64>>), Eige
     if a.iter().flatten().any(|value| !value.is_finite()) {
         return Err(EigenError::NonConverged);
     }
+    // All tolerances are relative to the matrix, so that scaling it scales the
+    // eigenvalues and changes nothing else.
+    let scale = a.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
     for (i, row_i) in a.iter().enumerate() {
         for (j, &aij) in row_i.iter().enumerate().skip(i + 1) {
             let aji = a[j][i];
-            let scale = 1.0 + aij.abs().max(aji.abs());
             if (aij - aji).abs() > SYMMETRY_TOL * scale {
                 return Err(EigenError::NonSymmetric);
             }
@@ -94,12 +96,18 @@ pub fn symmetric_eigen(a: &[Vec<f64>]) -> Result<(Vec<f64>, Vec<Vec<f64>>), Eige
         row[i] = 1.0;
     }
 
-    let diag_norm = (0..n).map(|i| work[i][i] * work[i][i]).sum::<f64>().sqrt();
-    let threshold = OFF_DIAGONAL_TOL * (1.0 + diag_norm);
+    // Work on entries of order one: squaring very small ones would underflow.
+    if scale > 0.0 {
+        for value in work.iter_mut().flatten() {
+            *value /= scale;
+        }
+    }
+    let norm = work.iter().flatten().map(|v| v * v).sum::<f64>().sqrt();
+    let threshold = OFF_DIAGONAL_TOL * norm;
 
     let mut converged = false;
     for _sweep in 0..MAX_SWEEPS {
-        if off_diagonal_norm(&work) < threshold {
+        if off_diagonal_norm(&work) <= threshold {
             converged = true;
             break;
         }
@@ -109,7 +117,7 @@ pub fn symmetric_eigen(a: &[Vec<f64>]) -> Result<(Vec<f64>, Vec<Vec<f64>>), Eige
             }
         }
     }
-    if !converged && off_diagonal_norm(&work) >= threshold {
+    if !converged && off_diagonal_norm(&work) > threshold {
         return Err(EigenError::NonConverged);
     }
 
@@ -120,7 +128,7 @@ pub fn symmetric_eigen(a: &[Vec<f64>]) -> Result<(Vec<f64>, Vec<Vec<f64>>), Eige
             .partial_cmp(&work[j][j])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let values: Vec<f64> = order.iter().map(|&j| work[j][j]).collect();
+    let values: Vec<f64> = order.iter().map(|&j| scale * work[j][j]).collect();
     let mut sorted_vecs: Vec<Vec<f64>> = vec![vec![0.0; n]; n];
     for (new_col, &old_col) in order.iter().enumerate() {
         for i in 0..n {
@@ -278,6 +286,31 @@ mod tests {
         close(vals[0], 1.0, 1e-12);
         close(vals[1], 3.0, 1e-12);
         assert!(residual(&a, &vals, &vecs) < 1e-12);
+    }
+
+    #[test]
+    fn scaling_the_matrix_scales_the_eigenvalues() {
+        let base = [[2.0, 1.0, 0.5], [1.0, 2.0, -0.3], [0.5, -0.3, 1.0]];
+        let solve = |factor: f64| {
+            let a: Vec<Vec<f64>> = base
+                .iter()
+                .map(|row| row.iter().map(|v| v * factor).collect())
+                .collect();
+            symmetric_eigen(&a).unwrap()
+        };
+        let (values, vectors) = solve(1.0);
+        for factor in [1e-200, 1e-14, 1e-6, 1e9, 1e200] {
+            let (scaled, turned) = solve(factor);
+            for j in 0..3 {
+                close(scaled[j] / factor, values[j], 1e-12);
+                let cosine: f64 = (0..3).map(|i| vectors[i][j] * turned[i][j]).sum();
+                close(cosine.abs(), 1.0, 1e-12);
+            }
+        }
+        let skew = [[0.0, 1e-14], [2e-14, 0.0]].map(|row| row.to_vec());
+        assert_eq!(symmetric_eigen(&skew), Err(EigenError::NonSymmetric));
+        let zero = vec![vec![0.0; 2]; 2];
+        assert_eq!(symmetric_eigen(&zero).unwrap().0, [0.0, 0.0]);
     }
 
     #[test]

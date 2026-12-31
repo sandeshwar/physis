@@ -11,8 +11,9 @@
 //! ∂cᵢ/∂t = D ∂²cᵢ/∂x² + Rᵢ(c)   with   D (cᵢ₊₁ − 2cᵢ + cᵢ₋₁) / dx²
 //! ```
 //!
-//! Time stepping is explicit (RK4) and CFL-checked against the diffusive bound
-//! `dt ≤ dx² / (2D)`; violating it is an error, not a warning.
+//! Time stepping is explicit (RK4) and checked against the diffusive bound
+//! `dt ≤ dx² / (2D)`, the wall and the speed of the kinetics at the current
+//! state; violating it is an error, not a warning.
 //!
 //! ## Capillary wall (blueprint 5.4)
 //!
@@ -40,6 +41,7 @@
 //! of molecules between two cells, so the total molecule count is conserved
 //! exactly across any sequence of region switches.
 
+use crate::kinetics::Kinetics;
 use crate::network::{NetworkError, ReactionNetwork};
 use crate::rng::Rng;
 use crate::sampling::{binomial, exponential};
@@ -61,12 +63,18 @@ pub enum BridgeError {
         /// Species in the network.
         species: usize,
     },
-    /// The requested step violates the explicit diffusion CFL bound.
+    /// The requested step violates an explicit stability bound.
     CflViolated {
         /// Requested step.
         dt: f64,
-        /// Largest stable step for this grid.
+        /// Largest stable step.
         max_dt: f64,
+    },
+    /// The step ended in a negative or non-finite concentration. The state is
+    /// left as it was.
+    Unphysical {
+        /// Requested step.
+        dt: f64,
     },
 }
 
@@ -84,6 +92,10 @@ impl std::fmt::Display for BridgeError {
             Self::CflViolated { dt, max_dt } => {
                 write!(f, "CFL violated: dt={dt:e} > max_dt={max_dt:e}")
             }
+            Self::Unphysical { dt } => write!(
+                f,
+                "a step of {dt:e} s gives a negative or non-finite concentration; take a smaller one"
+            ),
         }
     }
 }
@@ -181,6 +193,36 @@ impl Wall {
                 outside,
                 permeability,
             } => permeability[species] * (outside[species] - inside),
+        }
+    }
+
+    /// The wall as a cell-centre value sees it, in series with the half-cell
+    /// diffusive conductance `conductance(species) = 2 D / dx`.
+    ///
+    /// Its permeabilities are `g p / (g + p)`, so [`Self::flux`] and
+    /// [`Self::split_flux`] at the cell value give [`Self::face_flux`].
+    #[must_use]
+    pub fn behind_half_cell(&self, conductance: impl Fn(usize) -> f64) -> Self {
+        match self {
+            Self::Sealed => Self::Sealed,
+            Self::Permeable {
+                outside,
+                permeability,
+            } => Self::Permeable {
+                outside: outside.clone(),
+                permeability: permeability
+                    .iter()
+                    .enumerate()
+                    .map(|(species, &p)| {
+                        let g = conductance(species);
+                        if p == 0.0 || g == 0.0 {
+                            0.0
+                        } else {
+                            1.0 / (1.0 / g + 1.0 / p)
+                        }
+                    })
+                    .collect(),
+            },
         }
     }
 
@@ -407,10 +449,14 @@ impl ContinuumBridge {
         )
     }
 
-    /// Largest step stable for both diffusion and the explicit wall coupling.
+    /// Largest step stable for diffusion, the explicit wall coupling and the
+    /// kinetics at the current concentrations.
     ///
     /// Diffusion needs `dx²/(2D)`; a permeable wall injects at rate `p/dx`, so
-    /// the explicit stability limit for it is `dx/(2p)`. The smaller wins.
+    /// the explicit stability limit for it is `dx/(2p)`. RK4 is stable while
+    /// `dt` times the sum of all rates stays below 2.78; with reactions that
+    /// sum is kept below 2.5, and the reactions' own share below 1.25, where
+    /// every stage of a decay is still positive.
     #[must_use]
     pub fn max_stable_dt(&self) -> f64 {
         let mut max_dt = self.grid.max_stable_dt();
@@ -424,6 +470,18 @@ impl ContinuumBridge {
         }
         if max_wall_rate > 0.0 {
             max_dt = max_dt.min(self.grid.dx / (2.0 * max_wall_rate));
+        }
+        let mut kinetics = Kinetics::new(&self.net);
+        let mut cell_values = vec![0.0; self.net.species_count()];
+        let mut fastest: f64 = 0.0;
+        for cell in self.state.chunks_exact(cell_values.len()) {
+            cell_values.copy_from_slice(cell);
+            fastest = fastest.max(kinetics.speed(&mut cell_values, 0.0));
+        }
+        if fastest > 0.0 {
+            let dx = self.grid.dx;
+            let transport = 4.0 * self.grid.diffusivity / (dx * dx) + max_wall_rate / dx;
+            max_dt = max_dt.min(1.25 / fastest).min(2.5 / (transport + fastest));
         }
         max_dt
     }
@@ -443,7 +501,10 @@ impl ContinuumBridge {
         let mut cell_values = vec![0.0; species];
         for cell in 0..cells {
             let base = cell * species;
-            cell_values.copy_from_slice(&state[base..base + species]);
+            // Diffusion can take a stage, unlike a finished step, below zero.
+            for (value, &stage) in cell_values.iter_mut().zip(&state[base..]) {
+                *value = stage.max(0.0);
+            }
             let rates = self.net.reaction_rates(&cell_values);
             for (reaction, rate) in self.net.reactions().iter().zip(rates) {
                 for &(s, delta) in reaction.net() {
@@ -470,8 +531,13 @@ impl ContinuumBridge {
         }
     }
 
-    /// Advances one explicit RK4 step of size `dt`, checking the diffusive CFL
-    /// bound first.
+    /// Advances one explicit RK4 step of size `dt`, checking
+    /// [`Self::max_stable_dt`] first.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a step above the bound, and one that ends in a negative or
+    /// non-finite concentration. The state is unchanged on error.
     pub fn step(&mut self, dt: f64) -> Result<(), BridgeError> {
         self.check_dt(dt)?;
         let n = self.state.len();
@@ -492,13 +558,24 @@ impl ContinuumBridge {
         self.derivative(&s3, &mut k3);
         let s4 = stage(&self.state, &k3, 1.0);
         self.derivative(&s4, &mut k4);
+        let mut next = self.state.clone();
         for i in 0..n {
-            self.state[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+            next[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
         }
+        // Rounding may leave a spent reactant just below zero.
+        let rounding = 1e-12 * self.state.iter().copied().fold(0.0, f64::max);
+        for value in &mut next {
+            if !value.is_finite() || *value < -rounding {
+                return Err(BridgeError::Unphysical { dt });
+            }
+            *value = value.max(0.0);
+        }
+        self.state = next;
         Ok(())
     }
 
-    /// Advances to `t_end` in steps no larger than `dt`.
+    /// Advances to `t_end` in steps no larger than `dt`, or than the stable
+    /// step where the reactions become faster on the way.
     pub fn integrate(&mut self, t_end: f64, dt: f64) -> Result<(), BridgeError> {
         if !(t_end.is_finite() && t_end >= 0.0) {
             return Err(BridgeError::InvalidGrid(
@@ -508,7 +585,7 @@ impl ContinuumBridge {
         self.check_dt(dt)?;
         let mut time = 0.0;
         while time < t_end {
-            let step = dt.min(t_end - time);
+            let step = dt.min(self.max_stable_dt()).min(t_end - time);
             self.step(step)?;
             time += step;
         }
@@ -625,14 +702,6 @@ impl HybridBridge {
         self.counts[cell].iter().sum::<u64>() < self.threshold
     }
 
-    fn cell_concentrations(&self, cell: usize) -> Vec<f64> {
-        let volume = self.grid.cell_volume();
-        self.counts[cell]
-            .iter()
-            .map(|n| *n as f64 / volume)
-            .collect()
-    }
-
     fn react_stochastic(&mut self, cell: usize, dt: f64) -> Result<(), BridgeError> {
         let volume = self.grid.cell_volume();
         let mut remaining = dt;
@@ -666,40 +735,6 @@ impl HybridBridge {
             self.counts[cell] = updated;
             self.stochastic_events += 1;
         }
-    }
-
-    fn react_continuum(&mut self, cell: usize, dt: f64) -> Result<(), BridgeError> {
-        let volume = self.grid.cell_volume();
-        let concentrations = self.cell_concentrations(cell);
-        let rates = self.net.reaction_rates(&concentrations);
-        for (reaction_index, (reaction, rate)) in self.net.reactions().iter().zip(rates).enumerate()
-        {
-            let expected = volume * rate * dt;
-            let residual = &mut self.reaction_residual[cell][reaction_index];
-            *residual += expected;
-            let mut firings = residual.floor().max(0.0) as u64;
-            if firings > 0 {
-                // Never consume more molecules than the cell holds.
-                for &(species, delta) in reaction.net() {
-                    if delta < 0 {
-                        let available = self.counts[cell][species] / delta.unsigned_abs();
-                        firings = firings.min(available);
-                    }
-                }
-            }
-            *residual -= firings as f64;
-            if firings == 0 {
-                continue;
-            }
-            for &(species, delta) in reaction.net() {
-                if delta >= 0 {
-                    self.counts[cell][species] += delta as u64 * firings;
-                } else {
-                    self.counts[cell][species] -= delta.unsigned_abs() * firings;
-                }
-            }
-        }
-        Ok(())
     }
 
     fn diffuse(&mut self, dt: f64) {
@@ -810,12 +845,22 @@ impl HybridBridge {
         self.previous_regions = regions.clone();
         let stochastic_cells = regions.iter().filter(|s| **s).count();
 
-        for (cell, &stochastic) in regions.iter().enumerate() {
-            if stochastic {
-                self.react_stochastic(cell, dt)?;
-            } else {
-                self.react_continuum(cell, dt)?;
-            }
+        for (cell, _) in regions.iter().enumerate().filter(|(_, s)| **s) {
+            self.react_stochastic(cell, dt)?;
+        }
+        // Whole firings of the ODE rate; only the fraction that is left over
+        // is carried, not firings that the reactants could not support.
+        let volume = self.grid.cell_volume();
+        let mut kinetics = Kinetics::new(&self.net);
+        let mut firings = vec![0; self.net.reactions().len()];
+        for (cell, _) in regions.iter().enumerate().filter(|(_, s)| !**s) {
+            kinetics.fire(
+                &mut self.counts[cell],
+                volume,
+                dt,
+                &mut self.reaction_residual[cell],
+                &mut firings,
+            )?;
         }
         self.diffuse(dt);
         Ok(HybridStep {
@@ -830,7 +875,61 @@ impl HybridBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::reversible_pair;
+    use crate::network::{ReactionSpec, reversible_pair};
+    use crate::{MassAction, MichaelisMenten};
+
+    #[test]
+    fn a_fast_reaction_limits_the_continuum_step() {
+        let decay = |rate: f64| {
+            let mut net = ReactionNetwork::new(["A", "B"]).unwrap();
+            net.add_reaction(
+                ReactionSpec::new("decay", [("A", 1.0)], [("B", 1.0)])
+                    .with_law(MassAction::new(rate)),
+            )
+            .unwrap();
+            let grid = Grid1D::new(2, 1.0, 1.0, 0.0).unwrap();
+            let start = vec![vec![1.0, 0.0]; 2];
+            ContinuumBridge::new(net, grid, &start, Wall::Sealed, Wall::Sealed).unwrap()
+        };
+        let mut bridge = decay(1e3);
+        assert!(matches!(
+            bridge.step(5.0),
+            Err(BridgeError::CflViolated { .. })
+        ));
+        assert_eq!(bridge.concentration(0, 0), 1.0);
+        bridge.integrate(5e-3, 1e-4).unwrap();
+        let expected = (-5.0_f64).exp();
+        assert!((bridge.concentration(1, 0) - expected).abs() < 1e-5 * expected);
+        // A step at the bound stays positive.
+        let mut coarse = decay(1e3);
+        coarse.step(coarse.max_stable_dt()).unwrap();
+        assert!(coarse.concentration(0, 0) > 0.0);
+    }
+
+    #[test]
+    fn firings_without_a_co_reactant_are_not_saved_up() {
+        let mut net = ReactionNetwork::new(["S", "O", "P"]).unwrap();
+        net.add_reaction(
+            ReactionSpec::new("mm", [("S", 1.0), ("O", 1.0)], [("P", 1.0)])
+                .with_law(MichaelisMenten::new(100.0, 1.0))
+                .with_substrate("S"),
+        )
+        .unwrap();
+        let grid = Grid1D::new(1, 1.0, 1.0, 0.0).unwrap();
+        let mut bridge = HybridBridge::new(net, grid, &[vec![100_000, 0, 0]], 1, 3).unwrap();
+        for _ in 0..100 {
+            bridge.step(1.0).unwrap();
+        }
+        assert_eq!(bridge.counts()[0][2], 0);
+        bridge.counts[0][1] = 5_000;
+        bridge.step(1.0).unwrap();
+        // At most 100 per second, not the backlog of the 100 s before.
+        assert!(
+            (99..=101).contains(&bridge.counts()[0][2]),
+            "{:?}",
+            bridge.counts()
+        );
+    }
 
     fn capwall_net() -> ReactionNetwork {
         reversible_pair(1.0, 0.5).unwrap()

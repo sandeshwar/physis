@@ -398,6 +398,41 @@ fn thermoelastic_classifies_and_constrained_rise_is_hydrostatic() {
     assert_eq!(s.values[3], flat_sigma);
 }
 
+/// A constrained 20 K rise in a material with Lame constants 100 and 50 GPa
+/// (E = 133 GPa, nu = 1/3): E alpha dT / (1 - 2 nu) in plane strain and
+/// E alpha dT / (1 - nu) in plane stress.
+#[test]
+fn constrained_thermal_stress_matches_both_plane_idealisations() {
+    const SHEET: &str = "-2 * (m.lambda + m.lame_mu) * m.alpha * (temp - m.t_ref) * I";
+    const SLAB: &str = "-(3 * m.lambda + 2 * m.lame_mu) * m.alpha * (temp - m.t_ref) * I";
+    let (young, nu) = (4e11 / 3.0, 1.0 / 3.0);
+    let free = 12e-6 * 20.0;
+    let slab = THERMO.replace(SHEET, SLAB);
+    // In plane stress lambda is 2 lambda mu / (lambda + 2 mu).
+    let sheet = THERMO.replace("lambda: 1e11<Pa>", "lambda: 5e10<Pa>");
+    for (source, expected) in [
+        (&slab, -young * free / (1.0 - 2.0 * nu)),
+        (&sheet, -young * free / (1.0 - nu)),
+    ] {
+        let s = run(&plan(source, 4), None, |_, _, _| Ok(())).unwrap();
+        for triple in s.values[3].chunks_exact(3) {
+            for normal in &triple[..2] {
+                let error = (normal - expected).abs() / expected.abs();
+                assert!(error < 1e-9, "{normal} vs {expected}");
+            }
+        }
+    }
+    let both = THERMO.replace(
+        SHEET,
+        &format!("{SHEET}\n    let other : SymTensor<Pa> = {SLAB}"),
+    );
+    let error = compile_err(&both).to_string();
+    assert!(
+        error.contains("second, different thermal stress"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_thermal_stress_without_an_alpha_binding_is_rejected_not_dropped() {
     // The coefficient is a literal rather than an `alpha` /
@@ -1166,4 +1201,82 @@ fn elasticity_never_steps_beyond_its_wave_speed_limit() {
     assert!(s.max_courant <= 1.0, "{}", s.max_courant);
     let largest = s.values[0].iter().fold(0.0_f64, |m, u| m.max(u.abs()));
     assert!(largest > 0.0 && largest < 1e-3, "{largest}");
+}
+
+/// The algebraic solves are as accurate for small values as for large ones.
+#[test]
+fn algebraic_solves_have_no_absolute_floor() {
+    for q in ["1000000", "1", "0.000001", "0.0000000000001"] {
+        let exact: f64 = q.parse().unwrap();
+        for (law, z) in [
+            (
+                format!("z * z + z == {q}"),
+                2.0 * exact / (1.0 + (1.0 + 4.0 * exact).sqrt()),
+            ),
+            (format!("z == {q} + 0.01<m^2> * div(grad(z))"), exact),
+        ] {
+            let source = format!(
+                "domain D : Volume2D<m> [box: (0..1, 0..1)]
+                 field y : Scalar<1> @Cell over D = 0
+                 field z : Scalar<1> @Cell over D = 0
+                 law A() over D {{ d/dt(y) == z / 1<s> }}
+                 law P() over D {{ {law} }}
+                 solve S for 1<s> {{ max_dt: 100<ms> }}"
+            );
+            let p = compile(&parse(&source).unwrap(), Some(4)).unwrap();
+            let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+            for values in &s.values {
+                assert!(
+                    (values[0] / z - 1.0).abs() < 1e-9,
+                    "{law}: {} instead of {z}",
+                    values[0]
+                );
+            }
+        }
+    }
+}
+
+/// The reported solver is the one that runs.
+#[test]
+fn the_solver_name_is_the_one_dispatched_to() {
+    let program = |boundary: &str, law: &str| {
+        let source = format!(
+            "domain D : Volume2D<m> [box: (0..1, 0..1), boundary: {boundary}]
+             field c : Scalar<1> @Cell over D = sin(6.283185307179586 * x[0] / 1<m>)
+             law A() over D {{ {law} }}
+             solve S for 0.1<s> {{}}"
+        );
+        compile(&parse(&source).unwrap(), Some(8)).unwrap()
+    };
+    let name = |p: &physis_equations::Program| {
+        let (solver, method) = p.solver(p.integrator());
+        format!("{solver} ({method})")
+    };
+    let advection = "d/dt(c) == -div((0.7, 0.4)<m/s> * c)";
+    let dg = program("periodic", advection);
+    assert_eq!(name(&dg), "discontinuous Galerkin, degree 2 (RK4)");
+    assert!(dg.to_string().starts_with("solver: discontinuous Galerkin"));
+    let diffusion = program("periodic", "d/dt(c) == 0.1<m^2/s> * div(grad(c))");
+    assert_eq!(name(&diffusion), "compiled finite volume (SSP-RK2)");
+}
+
+/// An eliminated field is still an output, evaluated on the solution.
+#[test]
+fn eliminated_fields_can_be_read_back() {
+    let source = "domain D : Volume2D<m> [box: (0..1, 0..1)]
+        field y : Scalar<1> @Cell over D = 2
+        field z : Scalar<1> @Cell over D = 0
+        law A() over D { d/dt(y) == 1 / 1<s> }
+        law B() over D { z == 3 * y + t / 1<s> }
+        solve S for 1<s> { max_dt: 100<ms> }";
+    let p = compile(&parse(source).unwrap(), Some(4)).unwrap();
+    let s = run(&p, None, |_, _, _| Ok(())).unwrap();
+    assert_eq!(p.derived()[0].name, "z");
+    let z = p.derived_values(0, &s.values, s.time).unwrap();
+    assert!(z.iter().all(|z| (z - 10.0).abs() < 1e-12), "{z:?}");
+
+    // Nothing reads it and it cannot be evaluated cell by cell.
+    let unread = source.replace("3 * y + t / 1<s>", "1<m^2> * div(grad(y))");
+    let error = compile(&parse(&unread).unwrap(), Some(4)).unwrap_err();
+    assert!(error.to_string().contains("no law reads 'z'"), "{error}");
 }

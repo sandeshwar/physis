@@ -90,6 +90,15 @@ pub struct Field {
     pub initial: Scalar,
 }
 
+/// A field eliminated by its own algebraic law. It has no state of its own;
+/// its definition is evaluated on the solution.
+#[derive(Debug, Clone)]
+pub struct DerivedField {
+    pub name: String,
+    pub unit: String,
+    pub value: Scalar,
+}
+
 /// Spatial discretization for constant-coefficient self-diffusion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DiffusionScheme {
@@ -105,10 +114,11 @@ pub enum DiffusionScheme {
 /// Time stepping for the compiled equations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Integrator {
-    /// Apply SSP-RK2 to all terms.
+    /// Apply SSP-RK2 to all terms, or SSP-RK3 when fields feed back on
+    /// each other (see [`Program::method`]).
     #[default]
     Explicit,
-    /// Follow SSP-RK2 on sources, transport and cross-diffusion with
+    /// Follow the same explicit stages on sources, transport and cross-diffusion with
     /// backward Euler line solves for self-diffusion. This splitting is
     /// first order in time and requires the second-order spatial stencil.
     Imex,
@@ -134,6 +144,8 @@ pub struct Program {
     /// (see `compile` DAE classification), in elimination order. Empty for
     /// ordinary ODE programs. Eliminated fields are absent from `fields`.
     algebraic_eliminated: Vec<String>,
+    /// Definitions of the eliminated fields, for reporting them.
+    derived: Vec<DerivedField>,
     /// Algebraic fields kept in the state and solved pointwise in-loop at
     /// every RK stage (see `compile` DAE classification), in declaration
     /// order. Unlike eliminated fields they appear in `fields()` and in
@@ -264,7 +276,9 @@ pub enum TensorClassification {
     /// plus a temperature scalar field mentioned in a stress statement
     /// and a numeric `alpha` / `thermal_expansion` binding (1/K) in the
     /// same flat material binding as `lambda` / `mu`. Stress uses the
-    /// elastic strain `eps - alpha * (T - T_ref) * I` with `T` frozen at
+    /// elastic strain `eps - e * (T - T_ref) * I`, where the expansion `e`
+    /// within the plane follows from the thermal stress the law states (see
+    /// [`tensor::Elasticity2d::set_thermal_expansion`]), with `T` frozen at
     /// the temperature field's declared initial values during dispatch.
     ThermoElastic2d { lambda: f64, mu: f64, alpha: f64 },
     /// Two-dimensional anisotropic elasticity: the isotropic structural
@@ -376,6 +390,7 @@ pub(crate) struct ElasticitySpec {
     pub(crate) stress: usize,
     pub(crate) velocity: Option<usize>,
     pub(crate) init: [f64; 2],
+    /// Free expansion within the plane.
     pub(crate) alpha: f64,
     pub(crate) t_ref: f64,
     pub(crate) temperature: Option<usize>,
@@ -460,9 +475,33 @@ impl Program {
     /// time, in elimination order. Empty when the program has no explicit
     /// algebraic laws. Eliminated fields do not appear in `fields()` or in
     /// `Solution::values`; their expressions were substituted into every
-    /// remaining law before normalization.
+    /// remaining law before normalization. [`Program::derived`] gives them
+    /// back as outputs.
     pub fn algebraic_eliminated(&self) -> &[String] {
         &self.algebraic_eliminated
+    }
+
+    /// The eliminated fields as outputs. A field whose definition holds a
+    /// spatial derivative is left out: it exists only inside the laws that
+    /// read it.
+    pub fn derived(&self) -> &[DerivedField] {
+        &self.derived
+    }
+
+    /// Evaluates a derived field on `values`, indexed as in [`Solution::values`].
+    ///
+    /// # Errors
+    ///
+    /// Reports an unknown index or a non-finite value.
+    pub fn derived_values(
+        &self,
+        index: usize,
+        values: &[Vec<f64>],
+        time: f64,
+    ) -> Result<Vec<f64>, String> {
+        let field = self.derived.get(index).ok_or("unknown derived field")?;
+        runtime::sample(self, &field.value, values, time)
+            .map_err(|e| format!("field {}: {e}", field.name))
     }
 
     /// Algebraic fields with pointwise nonlinear laws solved in-loop at
@@ -496,6 +535,40 @@ impl Program {
     /// see [`AdvectionClassification`].
     pub fn advection_classification(&self) -> &AdvectionClassification {
         &self.advection_classification
+    }
+
+    /// The number of explicit stages per step: two, or three when evolving
+    /// fields feed back on each other. Such a system can oscillate without
+    /// damping, and two stages would amplify that at any step size.
+    pub fn explicit_stages(&self, integrator: Integrator) -> usize {
+        if runtime::has_feedback(self, integrator) {
+            3
+        } else {
+            2
+        }
+    }
+
+    /// The solver this program is dispatched to and its time integrator, as
+    /// reported by a run.
+    pub fn solver(&self, integrator: Integrator) -> (&'static str, String) {
+        if self.elasticity.is_some() {
+            ("finite difference elasticity", "velocity Verlet".into())
+        } else if self.advection_classification != AdvectionClassification::None {
+            ("discontinuous Galerkin, degree 2", "RK4".into())
+        } else {
+            ("compiled finite volume", self.method(integrator))
+        }
+    }
+
+    /// The name of the finite-volume method that `integrator` runs this
+    /// program with.
+    pub fn method(&self, integrator: Integrator) -> String {
+        let name = integrator.to_string();
+        if self.explicit_stages(integrator) == 3 {
+            name.replace("SSP-RK2", "SSP-RK3")
+        } else {
+            name
+        }
     }
 
     /// Indices of the evolving fields in equation order.

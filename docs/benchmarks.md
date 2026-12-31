@@ -82,7 +82,7 @@ Taken on 2026-12-25 (Apple M4 Max GPU).
 | `mms_coupled3d_temperature_order` | 1.9108 | ±0.2 absolute |
 | `rayleigh_benard3d_critical_ra` | 1677.0 | ±5% of baseline |
 | `natural_convection3d_plume_peak` | 0.2619 m/s | ±20% of baseline |
-| `tau_leap_accuracy` | 3.787e-3 | ±0.01 absolute |
+| `tau_leap_accuracy` | 6.674e-4 | ±0.01 absolute |
 | `tau_leap_speedup` | 6.28× | ±50% of baseline |
 
 This refresh re-measured the timing metrics after the TVD, 3D momentum, tiled

@@ -54,7 +54,7 @@
 //! ```text
 //! fv1(chi) = chi^3 / (chi^3 + cv1^3),   fv2(chi) = 1 - chi / (1 + chi fv1)
 //! nu_t    = nu_tilde * fv1(chi)
-//! S_tilde = S + (nu_tilde / (kappa^2 d^2)) * fv2(chi)
+//! S_tilde = max(S + (nu_tilde / (kappa^2 d^2)) * fv2(chi), 0.3 S)
 //! P       = cb1 * S_tilde * nu_tilde
 //! D       = cw1 * fw * (nu_tilde / d)^2,  cw1 = cb1/kappa^2 + (1+cb2)/sigma
 //! r       = nu_tilde / (S_tilde kappa^2 d^2),  g = r + cw2 (r^6 - r)
@@ -81,9 +81,9 @@
 //! its `4 sqrt(k) / (CD d^2)` cap inside `arg1`):
 //!
 //! ```text
-//! arg1 = max(sqrt(k) / (beta_star^(1/4) omega d), 500 nu / (d^2 omega))
+//! arg1 = max(sqrt(k) / (beta_star omega d), 500 nu / (d^2 omega))
 //! F1   = tanh(arg1^4)
-//! arg2 = max(2 sqrt(k) / (beta_star^(1/4) omega d), 500 nu / (d^2 omega))
+//! arg2 = max(2 sqrt(k) / (beta_star omega d), 500 nu / (d^2 omega))
 //! F2   = tanh(arg2^2)
 //! nu_t = a1 k / max(a1 omega, S F2)   (Bradshaw limiter, hence nu_t <= k/omega)
 //! ```
@@ -103,7 +103,7 @@
 //! `(Pk_prod - beta_star k omega, Pw_prod - beta omega^2, nu_t)` that the
 //! stepper applies, so a homogeneous equilibrium is a sign change of the
 //! returned net omega source. The stepper's diffusion coefficients are
-//! `(nu + nu_t) / sigma_k` and `(nu + nu_t) / sigma_w` (blended sigmas;
+//! `nu + sigma_k nu_t` and `nu + sigma_w nu_t` (blended sigmas;
 //! see [`KOomegaSst::diffusion_coeffs`]).
 //!
 //! [`KOomegaSst::eddy_viscosity`] has no wall distance or molecular
@@ -472,6 +472,7 @@ impl SpalartAllmaras {
     /// Damping function `fv2(chi) = 1 - chi / (1 + chi fv1(chi))`.
     ///
     /// Evaluated as `1 - 1 / (fv1 + 1/chi)`, which is the same expression.
+    /// Negative for `chi` between about 1 and 18, in the buffer layer.
     pub fn fv2(&self, chi: f64) -> f64 {
         if chi.is_nan() || chi <= 0.0 {
             return 1.0;
@@ -483,7 +484,7 @@ impl SpalartAllmaras {
         if denom <= 0.0 || !denom.is_finite() {
             1.0
         } else {
-            (1.0 - 1.0 / denom).clamp(0.0, 1.0)
+            1.0 - 1.0 / denom
         }
     }
 
@@ -506,8 +507,10 @@ impl SpalartAllmaras {
     }
 
     /// Modified strain magnitude
-    /// `S_tilde = S + (nu_tilde / (kappa^2 d^2)) fv2`.
+    /// `S_tilde = S + (nu_tilde / (kappa^2 d^2)) fv2`, at least `0.3 S`.
     ///
+    /// The lower bound is the one the authors of the model recommend, since a
+    /// negative `fv2` could otherwise turn production negative.
     /// A non-positive or non-finite wall distance disables the wall term
     /// (the strain magnitude alone is returned); masked wall cells are
     /// handled by the stepper, not here.
@@ -524,7 +527,8 @@ impl SpalartAllmaras {
         }
         let kappa = positive_or(self.kappa, 0.41);
         let fv2 = self.fv2(self.chi(nt));
-        strain + (nt / (kappa * kappa * wall_distance * wall_distance)) * fv2
+        let wall = nt / (kappa * kappa * wall_distance * wall_distance);
+        (strain + wall * fv2).max(0.3 * strain)
     }
 
     /// Destruction function `fw` at the given state (see module formulas).
@@ -799,9 +803,8 @@ impl KOomegaSst {
         if om == 0.0 {
             return if kk > 0.0 { 1.0 } else { 0.0 };
         }
-        let root = self.beta_star_clean().powf(0.25);
         let arg_a = if kk > 0.0 {
-            kk.sqrt() / (root * om * wall_distance)
+            kk.sqrt() / (self.beta_star_clean() * om * wall_distance)
         } else {
             0.0
         };
@@ -830,9 +833,8 @@ impl KOomegaSst {
         if om == 0.0 {
             return if kk > 0.0 { 1.0 } else { 0.0 };
         }
-        let root = self.beta_star_clean().powf(0.25);
         let arg_a = if kk > 0.0 {
-            2.0 * kk.sqrt() / (root * om * wall_distance)
+            2.0 * kk.sqrt() / (self.beta_star_clean() * om * wall_distance)
         } else {
             0.0
         };
@@ -954,7 +956,7 @@ impl KOomegaSst {
     }
 
     /// Stepper diffusion coefficients `(D_k, D_omega, nu_t)` with
-    /// `D_k = (nu + nu_t) / sigma_k` and `D_omega = (nu + nu_t) / sigma_w`
+    /// `D_k = nu + sigma_k nu_t` and `D_omega = nu + sigma_w nu_t`
     /// using blended sigmas.
     pub fn diffusion_coeffs(
         &self,
@@ -967,8 +969,8 @@ impl KOomegaSst {
         let blended = self.blended(k, omega, wall_distance, nu);
         let nu_t = self.eddy_viscosity_at(k, omega, strain_magnitude, wall_distance, nu);
         let nu_clean = nonneg(nu);
-        let dk = (nu_clean + nu_t) / positive_or(blended.sigma_k, 1.0);
-        let dw = (nu_clean + nu_t) / positive_or(blended.sigma_w, 1.0);
+        let dk = nu_clean + positive_or(blended.sigma_k, 1.0) * nu_t;
+        let dw = nu_clean + positive_or(blended.sigma_w, 1.0) * nu_t;
         (dk, dw, nu_t)
     }
 
@@ -1113,10 +1115,78 @@ mod tests {
         assert!((expected - 0.00278).abs() < 1e-4);
         assert_eq!(model.fv1(0.0), 0.0);
         assert!((model.nut(1.0e-5) - 1.0e-5 * expected).abs() < 1e-18);
-        for chi in [0.0, 0.1, 1.0, 10.0, 1.0e6] {
-            let fv2 = model.fv2(chi);
-            assert!((0.0..=1.0).contains(&fv2), "fv2({chi}) = {fv2}");
+        for chi in [0.1, 1.0, 5.0, 12.0, 100.0, 1.0e6] {
+            let published = 1.0 - chi / (1.0 + chi * model.fv1(chi));
+            assert!((model.fv2(chi) - published).abs() < 1e-12, "fv2({chi})");
         }
+        assert_eq!(model.fv2(0.0), 1.0);
+        assert!(model.fv2(5.0) < -1.0);
+    }
+
+    /// With `nu_tilde = kappa u_tau y` and the strain of a constant total
+    /// stress, the model is built so that `S_tilde = u_tau / (kappa y)` through
+    /// the buffer and log layers.
+    #[test]
+    fn sa_modified_strain_follows_the_wall_layer() {
+        let (nu, friction, kappa) = (1.0e-5, 0.05, 0.41);
+        let model = SpalartAllmaras::new(nu);
+        for wall_units in [5.0, 12.0, 30.0, 100.0] {
+            let y = wall_units * nu / friction;
+            let nu_tilde = kappa * friction * y;
+            let strain = friction * friction / (nu + model.nut(nu_tilde));
+            let modified = model.modified_strain_magnitude(nu_tilde, strain, y);
+            let expected = friction / (kappa * y);
+            assert!((modified / expected - 1.0).abs() < 1e-9, "y+ {wall_units}");
+        }
+        // Where the wall term outweighs the strain, production stays positive.
+        assert_eq!(model.modified_strain_magnitude(5.0e-5, 1.0, 1.0e-4), 0.3);
+    }
+
+    /// The log layer must use the inner constants and be steady, up to the
+    /// error of the grid.
+    #[test]
+    fn sst_keeps_the_log_layer_steady() {
+        let model = KOomegaSst::new();
+        let (nu, friction, kappa) = (1.0e-6, 0.05, 0.41);
+        let k = friction * friction / 0.3;
+        let omega = |y: f64| friction / (0.3 * kappa * y);
+        for y in [0.005, 0.02, 0.05] {
+            assert!(model.blending_f1(k, omega(y), y, nu) > 0.99);
+            assert!(model.blending_f2(k, omega(y), y, nu) > 0.99);
+            let strain = friction / (kappa * y);
+            let (dk, dw, nu_t) = model.diffusion_coeffs(k, omega(y), strain, y, nu);
+            assert!((dk / (nu + 0.85 * nu_t) - 1.0).abs() < 0.01);
+            assert!((dw / (nu + 0.5 * nu_t) - 1.0).abs() < 0.01);
+        }
+        let n = 128;
+        let grid = Grid2D::new(0.0, 0.01, 0.01, 0.05, 2, n).unwrap();
+        let height = |j: usize| 0.01 + (j as f64 + 0.5) * grid.dy();
+        let field = |f: &dyn Fn(f64) -> f64| {
+            let mut out = Scalar2D::cell(grid.clone());
+            for (i, j) in grid.iter_cells() {
+                out.set_value(i, j, f(height(j)));
+            }
+            out
+        };
+        let (mut k_field, mut omega_field) = (field(&|_| k), field(&omega));
+        let (strain, distance) = (field(&|y| friction / (kappa * y)), field(&|y| y));
+        let dt = 1.0e-7;
+        let options = TurbulenceStepOptions::new();
+        model
+            .step(
+                &mut k_field,
+                &mut omega_field,
+                &strain,
+                &distance,
+                nu,
+                dt,
+                options,
+            )
+            .unwrap();
+        let middle = omega(height(n / 2));
+        let rate = (omega_field.value(0, n as isize / 2) - middle) / dt;
+        let imbalance = rate / (0.075 * middle * middle);
+        assert!(imbalance.abs() < 0.05, "{imbalance}");
     }
 
     #[test]
@@ -1179,8 +1249,8 @@ mod tests {
         let f2_wall = model.blending_f2(1.0, 10.0, 1.0e-4, 1.0e-5);
         assert!(f1_wall > 0.999);
         assert!(f2_wall > 0.999);
-        let f1_far = model.blending_f1(1.0, 10.0, 10.0, 1.0e-5);
-        let f2_far = model.blending_f2(1.0, 10.0, 10.0, 1.0e-5);
+        let f1_far = model.blending_f1(1.0, 10.0, 100.0, 1.0e-5);
+        let f2_far = model.blending_f2(1.0, 10.0, 100.0, 1.0e-5);
         assert!(f1_far < 1e-6);
         assert!(f2_far < 0.01);
     }
@@ -1188,7 +1258,7 @@ mod tests {
     #[test]
     fn ko_omega_source_flips_sign_at_predicted_equilibrium() {
         let model = KOomegaSst::new();
-        let (k, strain, dist, nu) = (1.0, 10.0, 1.0, 1.0e-5);
+        let (k, strain, dist, nu) = (1.0, 10.0, 10.0, 1.0e-5);
         let omega_eq = strain * (model.alpha2 / model.beta2).sqrt();
         let (_, pw_low, _) = model.source_terms(k, 0.5 * omega_eq, strain, dist, nu);
         let (_, pw_high, _) = model.source_terms(k, 2.0 * omega_eq, strain, dist, nu);
