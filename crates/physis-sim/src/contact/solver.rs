@@ -2,7 +2,8 @@
 //! projected Gauss–Seidel solve for normal and tangential impulses.
 
 use super::{
-    Body, DistanceLink, PairMaterial, Shape, Slider, V, add, advance_orientation,
+    Body, ContactEvent, ContactPoint, DistanceLink, PairMaterial, Shape, Slider, SurfaceLaw, V,
+    add, advance_orientation,
     convex::{Pair, Pairs},
     cross, dot, norm, rotate, scale, sub, surface, unrotate,
 };
@@ -153,6 +154,12 @@ pub(super) struct State<'a> {
     pub cache: Cache,
     pub stats: SolverStats,
     pub locate_impacts: bool,
+    pub mesh_corners: bool,
+    /// Surface values chosen for each contact, and what the contacts did.
+    pub law: Option<&'a SurfaceLaw<'a>>,
+    pub events: Vec<ContactEvent>,
+    /// Simulated time at the start of the current internal step.
+    pub time: f64,
     settings: SolverSettings,
     restitution_mode: RestitutionMode,
     manifolds: bool,
@@ -177,6 +184,10 @@ impl<'a> State<'a> {
             cache,
             stats: SolverStats::default(),
             locate_impacts: true,
+            mesh_corners: false,
+            law: None,
+            events: Vec::new(),
+            time: 0.,
             settings,
             restitution_mode,
             manifolds,
@@ -364,7 +375,7 @@ fn detect(
             if let Some(solids) = &pair.solids {
                 let ((a0, a1), (b0, b1)) = (bounds_x(a)?, bounds_x(b)?);
                 if a1 >= b0 && b1 >= a0 {
-                    *points = surface::contacts(solids, a, b)?;
+                    *points = surface::contacts(solids, a, b, 0.)?;
                 }
                 match points.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)) {
                     Some(p) => Overlap {
@@ -400,7 +411,7 @@ struct Lever {
     tensor: Option<super::inertia::Symmetric>,
 }
 impl Lever {
-    fn new(body: &Body, other: &Body, normal: V, position: V) -> Self {
+    fn new(body: &Body, other: &Body, normal: V, position: Option<V>) -> Self {
         if body.mass > 0. {
             if let Shape::Sphere { radius } = body.shape {
                 return Self {
@@ -416,8 +427,9 @@ impl Lever {
                     Shape::Sphere { radius } => {
                         add(sub(other.position, body.position), scale(normal, radius))
                     }
-                    Shape::Plane { .. } => lowest(mesh, body, normal),
-                    _ => sub(position, body.position),
+                    Shape::Plane { .. } => position
+                        .map_or_else(|| lowest(mesh, body, normal), |p| sub(p, body.position)),
+                    _ => sub(position.unwrap_or_default(), body.position),
                 };
                 if let Some(tensor) = &body.mesh_inertia_tensor {
                     return Self {
@@ -515,9 +527,78 @@ struct Contact<'p> {
     tangent_impulse: V,
     rolling_impulse: V,
     torsion_impulse: f64,
+    // Solve friction in one go; see Contact::exact_friction.
+    exact_friction: bool,
+    // Only set when the caller chooses the surface values.
+    point: Option<ContactPoint>,
+}
+
+// Friction impulse for a sliding velocity `free + response * impulse`, where
+// `response` holds the entries xx, xy and yy of a positive definite matrix. It
+// stops the sliding, or has the size `limit` and points against what is left.
+fn friction_in_plane(response: [f64; 3], free: [f64; 2], limit: f64) -> [f64; 2] {
+    if limit <= 0. {
+        return [0.; 2];
+    }
+    let [a, b, d] = response;
+    // Turn to the two directions that do not influence each other.
+    let (sin, cos) = (0.5 * (2. * b).atan2(a - d)).sin_cos();
+    let mean = 0.5 * (a + d);
+    let half = (0.5 * (a - d)).hypot(b);
+    let response = [mean + half, mean - half];
+    let free = [cos * free[0] + sin * free[1], cos * free[1] - sin * free[0]];
+    // The impulse is -free / (response + extra). Zero `extra` stops the
+    // sliding; otherwise it is the ratio of sliding to impulse.
+    let size =
+        |extra: f64| (free[0] / (response[0] + extra)).hypot(free[1] / (response[1] + extra));
+    let mut extra = 0.;
+    if size(0.) > limit {
+        // Newton on 1/size, which is concave and nearly straight.
+        for _ in 0..64 {
+            let now = size(extra);
+            let slope: f64 = (0..2)
+                .map(|k| free[k].powi(2) / (response[k] + extra).powi(3))
+                .sum();
+            let next = extra + (now / limit - 1.) * now * now / slope;
+            if next.is_nan() || next <= extra * (1. + 1e-15) {
+                break;
+            }
+            extra = next;
+        }
+    }
+    let [x, y] = [0, 1].map(|k| -free[k] / (response[k] + extra));
+    // Rounding must not carry the impulse past the limit.
+    let excess = (x.hypot(y) / limit).max(1.);
+    [(cos * x - sin * y) / excess, (sin * x + cos * y) / excess]
 }
 
 impl Contact<'_> {
+    // Work done against the contact: each impulse times the mean of the
+    // relative velocities before and after it. Summed over all contacts and
+    // joints this is exactly the kinetic energy that the solve removed.
+    fn event(&self, bodies: &[Body], time: f64) -> Option<ContactEvent> {
+        let point = self.point?;
+        let (a, b) = (&bodies[self.i], &bodies[self.j]);
+        let after = sub(self.first.velocity(a), self.second.velocity(b));
+        let impulse = add(
+            scale(self.normal, self.normal_impulse),
+            self.tangent_impulse,
+        );
+        let turning = add(
+            self.rolling_impulse,
+            scale(self.normal, self.torsion_impulse),
+        );
+        let spin = sub(a.angular_velocity, b.angular_velocity);
+        let twice = dot(impulse, add(point.velocity, after)) + dot(turning, add(point.spin, spin));
+        Some(ContactEvent {
+            point,
+            time,
+            impulse,
+            velocity_after: after,
+            energy_lost: -0.5 * twice,
+        })
+    }
+
     // Warm-start only persistent, single-feature primitive contacts.
     // Reproject tangential impulses onto the current Coulomb disk and scale
     // by substep duration, as gravity delivers an impulse proportional to h.
@@ -592,6 +673,50 @@ impl Contact<'_> {
         true
     }
 
+    // Friction impulse that is exact for this contact alone: either it stops
+    // the sliding, or it has the size `limit` and points against the sliding
+    // that is left. The bound used otherwise holds for the lightest direction,
+    // so for a thin body, which is much heavier along its length than across
+    // it, it needs thousands of sweeps.
+    fn exact_friction(&self, sliding: V, inv: f64, limit: f64) -> Option<V> {
+        let n = self.normal;
+        let least = (0..3).fold(0, |k, i| if n[i].abs() < n[k].abs() { i } else { k });
+        let mut axis = [0.; 3];
+        axis[least] = 1.;
+        let u = cross(n, axis);
+        let u = scale(u, 1. / norm(u));
+        let v = cross(n, u);
+        // Velocity along one direction caused by a unit impulse along another.
+        let entry = |a: V, b: V| {
+            let turning: f64 = [self.first, self.second]
+                .into_iter()
+                .map(|lever| {
+                    let (x, y) = (cross(lever.arm, a), cross(lever.arm, b));
+                    match lever.tensor {
+                        Some(tensor) => dot(x, tensor.apply(y)),
+                        None => lever.inverse * dot(x, y),
+                    }
+                })
+                .sum();
+            inv * dot(a, b) + turning
+        };
+        let response = [entry(u, u), entry(u, v), entry(v, v)];
+        let along = |vector: V| [dot(vector, u), dot(vector, v)];
+        let [x, y] = along(self.tangent_impulse);
+        let [p, q] = along(sliding);
+        // Sliding that would be left without any friction here.
+        let free = [
+            p - response[0] * x - response[1] * y,
+            q - response[1] * x - response[2] * y,
+        ];
+        let [x, y] = friction_in_plane(response, free, limit);
+        let impulse = add(scale(u, x), scale(v, y));
+        impulse
+            .iter()
+            .all(|part| part.is_finite())
+            .then_some(impulse)
+    }
+
     // Returns the remaining linear (m/s) and angular (rad/s) corrections made
     // in this sweep so the caller can test convergence and report residuals.
     fn solve(&mut self, a: &mut Body, b: &mut Body) -> Result<(f64, f64), String> {
@@ -630,6 +755,11 @@ impl Contact<'_> {
         }
         if magnitude > limit {
             jt = scale(jt, limit / magnitude);
+        }
+        if self.exact_friction
+            && let Some(exact) = self.exact_friction(vt, inv, limit)
+        {
+            jt = exact;
         }
         let djt = sub(jt, self.tangent_impulse);
         self.tangent_impulse = jt;
@@ -839,9 +969,70 @@ fn box_plane_manifold(
     }
 }
 
+// The corners of a mesh that touch a plane, or that gravity would bring there
+// within one more step. Supporting only the lowest feature makes a body that
+// stands on several corners rock from one to the next.
+fn mesh_plane_corners(a: &Body, b: &Body, normal: V, reach: f64, out: &mut Vec<surface::Point>) {
+    let (mesh, body, plane, fixed) = match (&a.shape, &b.shape) {
+        (Shape::Mesh(mesh), Shape::Plane { normal, offset }) => (mesh, a, (*normal, *offset), b),
+        (Shape::Plane { normal, offset }, Shape::Mesh(mesh)) => (mesh, b, (*normal, *offset), a),
+        _ => return,
+    };
+    if !body.mesh_rotation_enabled() {
+        return;
+    }
+    let mut used = vec![false; mesh.vertices().len()];
+    for &i in mesh.triangles().iter().flatten() {
+        if std::mem::replace(&mut used[i], true) {
+            continue;
+        }
+        let position = body.world_point(mesh.vertices()[i]);
+        let depth = plane.1 - dot(plane.0, sub(position, fixed.position));
+        if depth >= -reach {
+            out.push(surface::Point {
+                normal,
+                position,
+                depth: depth.max(0.),
+            });
+        }
+    }
+    spread(out, normal);
+}
+
+// Keep at most four points that span the same patch: the deepest one, the one
+// farthest from it, and the farthest on either side of the line between them.
+// A rigid body needs no more, and many almost redundant points make the
+// velocity solve very slow.
+fn spread(points: &mut Vec<surface::Point>, normal: V) {
+    if points.len() <= 2 {
+        return;
+    }
+    let most = |of: &dyn Fn(&surface::Point) -> f64| {
+        let start = (points[0], of(&points[0]));
+        points[1..].iter().fold(start, |best, p| {
+            let value = of(p);
+            if value > best.1 { (*p, value) } else { best }
+        })
+    };
+    let (first, _) = most(&|p| p.depth);
+    let (second, length) = most(&|p| norm(sub(p.position, first.position)));
+    let across = cross(normal, sub(second.position, first.position));
+    let side = |p: &surface::Point| dot(across, sub(p.position, first.position));
+    let (left, left_area) = most(&side);
+    let (right, right_area) = most(&|p| -side(p));
+    let mut kept = vec![first, second];
+    for (point, area) in [(left, left_area), (right, right_area)] {
+        if area > 1e-6 * length * length {
+            kept.push(point);
+        }
+    }
+    *points = kept;
+}
+
 fn candidates<'p>(
     bodies: &[Body],
     dv: V,
+    h: f64,
     pairs: &'p Pairs,
     state: &mut State<'_>,
 ) -> Result<Vec<Contact<'p>>, String> {
@@ -873,15 +1064,26 @@ fn candidates<'p>(
             if state.manifolds && points.is_empty() && pair.is_none_or(|p| p.solids.is_none()) {
                 primitive_manifold(a, b, normal, depth, &mut points);
             }
+            if state.mesh_corners {
+                let reach = 0.5 * norm(dv) * h;
+                mesh_plane_corners(a, b, normal, reach, &mut points);
+                if let Some(solids) = pair.and_then(|p| p.solids.as_ref())
+                    && !points.is_empty()
+                {
+                    points = surface::contacts(solids, a, b, reach)?;
+                    spread(&mut points, normal);
+                }
+            }
             let num = points.len().max(1);
             for index in 0..num {
                 let (normal, position) = points
                     .get(index)
-                    .map_or((normal, [0.; 3]), |p| (p.normal, p.position));
+                    .map_or((normal, None), |p| (p.normal, Some(p.position)));
                 // Suppress spurious bounce caused by a single gravity kick at rest.
                 let first = Lever::new(a, b, normal, position);
                 let second = Lever::new(b, a, scale(normal, -1.), position);
-                let closing = -dot(sub(first.velocity(a), second.velocity(b)), normal);
+                let relative = sub(first.velocity(a), second.velocity(b));
+                let closing = -dot(relative, normal);
                 // A shared gravitational acceleration cancels from the
                 // relative velocity of two freely moving bodies.
                 let resting_kick = if a.mass == 0. || b.mass == 0. {
@@ -890,6 +1092,34 @@ fn candidates<'p>(
                     0.
                 };
                 let active = closing > 1.5 * resting_kick;
+                let mut material = material;
+                let mut point = None;
+                if let Some(law) = state.law {
+                    // The levers meet at the contact; a body that cannot turn has none.
+                    let position = if first.arm != [0.; 3] || (second.arm == [0.; 3] && a.mass > 0.)
+                    {
+                        add(a.position, first.arm)
+                    } else {
+                        add(b.position, second.arm)
+                    };
+                    let kick = match (a.mass == 0., b.mass == 0.) {
+                        (false, true) => dv,
+                        (true, false) => scale(dv, -1.),
+                        _ => [0.; 3],
+                    };
+                    let known = ContactPoint {
+                        bodies: [i, j],
+                        position,
+                        normal,
+                        velocity: relative,
+                        kick,
+                        spin: sub(a.angular_velocity, b.angular_velocity),
+                    };
+                    let chosen = law(&known);
+                    chosen.check()?;
+                    material = Material::for_pair(a, b, Some(&chosen));
+                    point = Some(known);
+                }
                 let (target, restitution) = match state.restitution_mode {
                     RestitutionMode::VelocityTarget => (
                         if active {
@@ -931,6 +1161,8 @@ fn candidates<'p>(
                     tangent_impulse: [0.; 3],
                     rolling_impulse: [0.; 3],
                     torsion_impulse: 0.,
+                    exact_friction: state.mesh_corners,
+                    point,
                 });
             }
         }
@@ -943,7 +1175,7 @@ pub(super) fn initial_contacts(
     pairs: &Pairs,
     state: &mut State<'_>,
 ) -> Result<usize, String> {
-    let contacts = candidates(bodies, [0.; 3], pairs, state)?;
+    let contacts = candidates(bodies, [0.; 3], 0., pairs, state)?;
     resolve(bodies, contacts, state, 0.)
 }
 
@@ -989,7 +1221,7 @@ pub(super) fn advance(
     };
     predict_all(predicted, h, state)?;
     let dv = scale(gravity, h);
-    let mut contacts = candidates(predicted, dv, pairs, state)?;
+    let mut contacts = candidates(predicted, dv, h, pairs, state)?;
     let mut elapsed = h;
     let locate = state.locate_impacts;
     for pair in contacts.iter().filter(|p| p.leader && locate) {
@@ -1049,7 +1281,7 @@ pub(super) fn advance(
     }
     if elapsed < h || (linked && !contacts.is_empty()) {
         predict_all(predicted, elapsed, state)?;
-        contacts = candidates(predicted, scale(gravity, elapsed), pairs, state)?;
+        contacts = candidates(predicted, scale(gravity, elapsed), elapsed, pairs, state)?;
     }
     Ok((elapsed, resolve(predicted, contacts, state, elapsed)?))
 }
@@ -1153,6 +1385,14 @@ fn resolve(
         }
         state.stats.velocity_residual = state.stats.velocity_residual.max(linear);
         state.stats.angular_residual = state.stats.angular_residual.max(angular);
+    }
+    if state.law.is_some() {
+        let time = state.time + duration;
+        let events = contacts
+            .iter()
+            .filter(|c| c.normal_impulse > 0.)
+            .filter_map(|c| c.event(bodies, time));
+        state.events.extend(events);
     }
     for c in &contacts {
         if c.support && c.normal_impulse > 0. {
@@ -1327,4 +1567,34 @@ fn velocity_phase(
         }
     }
     Ok((converged, last_linear, last_angular))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friction_in_a_plane_stops_or_opposes_the_sliding() {
+        // Hardly moved along one slanted direction, easily along the other.
+        let response = [2.3, 1.4, 1.1];
+        for step in 0..12 {
+            let (y, x) = (f64::from(step) * 0.5).sin_cos();
+            let left = |impulse: [f64; 2]| {
+                [
+                    x + response[0] * impulse[0] + response[1] * impulse[1],
+                    y + response[1] * impulse[0] + response[2] * impulse[1],
+                ]
+            };
+            let grip = friction_in_plane(response, [x, y], 100.);
+            assert!(left(grip)[0].hypot(left(grip)[1]) < 1e-12);
+
+            let limit = 0.1;
+            let slip = friction_in_plane(response, [x, y], limit);
+            let [p, q] = left(slip);
+            assert!((slip[0].hypot(slip[1]) - limit).abs() < 1e-14);
+            let along = p * slip[0] + q * slip[1];
+            assert!((along + p.hypot(q) * limit).abs() < 1e-13);
+        }
+        assert_eq!(friction_in_plane(response, [1., 0.], 0.), [0.; 2]);
+    }
 }

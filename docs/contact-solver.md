@@ -117,6 +117,22 @@ position_sweeps }`; zero budgets are rejected).
   debris such as the [shattering vase](fracture.md#shattering-a-vase), where
   locating each of thousands of small impacts dominates the cost. It is on by
   default, so existing trajectories stay unchanged.
+- **Surface values per contact, and a report of each one:**
+  `World::step_with(dt, &law)` steps like `World::step`, but asks `law` for the
+  friction and restitution of every contact. The law sees the `ContactPoint`:
+  the two bodies, the position and normal, and how fast the surfaces close and
+  slide there. The step returns a `ContactEvent` for each contact that pushed,
+  with its time, impulse, the velocity afterwards and the energy it took. The
+  losses of all contacts add up to the kinetic energy that the solve removed.
+  Used with constant values it gives the same trajectories, bit for bit.
+- **Several corners on a plane:** `World::set_mesh_plane_corners(true)` holds a
+  turning mesh at up to four corners that touch a plane, instead of at the middle
+  of its lowest feature. A body that stands on several corners then stays still
+  instead of rocking between them, also when others lie on it. It also solves
+  the friction of each contact exactly. For a single corner of a thin bar that
+  takes about 20 sweeps instead of 240; for two close corners with very high
+  friction it can take more. It is off by default, so existing trajectories stay
+  unchanged.
 
 ## Reproduce the sparse-scene benchmark
 

@@ -1,4 +1,4 @@
-//! Three-component vectors and unit quaternions `[w, x, y, z]`.
+//! Three-component vectors, unit quaternions `[w, x, y, z]` and placements.
 
 pub(crate) type Vector = [f64; 3];
 
@@ -46,4 +46,124 @@ pub(crate) fn rotate([w, x, y, z]: [f64; 4], point: Vector) -> Vector {
 
 pub(crate) fn unrotate([w, x, y, z]: [f64; 4], point: Vector) -> Vector {
     rotate([w, -x, -y, -z], point)
+}
+
+/// Where something is and how it is turned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Place {
+    pub position: Vector,
+    pub orientation: [f64; 4],
+}
+
+impl Place {
+    pub const ORIGIN: Self = Self {
+        position: [0.0; 3],
+        orientation: [1.0, 0.0, 0.0, 0.0],
+    };
+
+    /// From the placed thing's own coordinates to those around it.
+    pub fn outward(&self, point: Vector) -> Vector {
+        add(self.position, rotate(self.orientation, point))
+    }
+
+    /// From the coordinates around the placed thing to its own.
+    pub fn inward(&self, point: Vector) -> Vector {
+        unrotate(self.orientation, sub(point, self.position))
+    }
+
+    /// The place of `inner`, which is given in this thing's own coordinates.
+    pub fn hold(&self, inner: &Self) -> Self {
+        Self {
+            position: self.outward(inner.position),
+            orientation: multiply(self.orientation, inner.orientation),
+        }
+    }
+
+    pub fn shifted(&self, by: Vector) -> Self {
+        Self {
+            position: add(self.position, by),
+            ..*self
+        }
+    }
+}
+
+fn multiply(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let (p, q) = ([a[1], a[2], a[3]], [b[1], b[2], b[3]]);
+    let [x, y, z] = add(add(scale(q, a[0]), scale(p, b[0])), cross(p, q));
+    unit([a[0] * b[0] - dot(p, q), x, y, z])
+}
+
+fn unit(q: [f64; 4]) -> [f64; 4] {
+    let length = q.iter().map(|part| part * part).sum::<f64>().sqrt();
+    q.map(|part| part / length)
+}
+
+/// The turn that takes one right-handed set of perpendicular unit vectors to
+/// another.
+pub(crate) fn turn_between(from: [Vector; 3], to: [Vector; 3]) -> [f64; 4] {
+    // Rows of the rotation matrix, R = sum of to_k from_k^T.
+    let r: [Vector; 3] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| (0..3).map(|k| to[k][i] * from[k][j]).sum())
+    });
+    // Start from the largest part of the quaternion, which is at least 1/2.
+    let squares = [
+        1.0 + r[0][0] + r[1][1] + r[2][2],
+        1.0 + r[0][0] - r[1][1] - r[2][2],
+        1.0 - r[0][0] + r[1][1] - r[2][2],
+        1.0 - r[0][0] - r[1][1] + r[2][2],
+    ];
+    let largest = (0..4)
+        .max_by(|&a, &b| squares[a].total_cmp(&squares[b]))
+        .unwrap_or(0);
+    let (a, b, c) = (r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]);
+    let (d, e, f) = (r[1][0] + r[0][1], r[0][2] + r[2][0], r[2][1] + r[1][2]);
+    unit(match largest {
+        0 => [squares[0], a, b, c],
+        1 => [a, squares[1], d, e],
+        2 => [b, d, squares[2], f],
+        _ => [c, e, f, squares[3]],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_takes_one_set_of_axes_to_the_other() {
+        let start = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // Every largest quaternion part occurs among these.
+        for turn in [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.1, 0.9, 0.2, -0.3],
+            [0.1, 0.2, -0.9, 0.3],
+            [-0.1, 0.2, 0.3, 0.9],
+            [0.9, -0.2, 0.3, 0.1],
+        ]
+        .map(unit)
+        {
+            let from = start.map(|axis| rotate(unit([0.5, 0.1, -0.7, 0.2]), axis));
+            let to = from.map(|axis| rotate(turn, axis));
+            let found = turn_between(from, to);
+            for (axis, expected) in from.into_iter().zip(to) {
+                assert!(norm(sub(rotate(found, axis), expected)) < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn places_nest() {
+        let outer = Place {
+            position: [1.0, 2.0, 3.0],
+            orientation: unit([0.9, 0.1, 0.2, 0.3]),
+        };
+        let inner = Place {
+            position: [-0.5, 0.1, 0.0],
+            orientation: unit([0.1, 0.8, 0.0, 0.3]),
+        };
+        let point = [0.3, -0.2, 0.7];
+        let direct = outer.hold(&inner).outward(point);
+        assert!(norm(sub(direct, outer.outward(inner.outward(point)))) < 1e-14);
+        assert!(norm(sub(outer.inward(outer.outward(point)), point)) < 1e-14);
+    }
 }

@@ -2,7 +2,7 @@
 
 use physis_sim::geometry::Mesh;
 
-use crate::vector::Vector;
+use crate::vector::{Vector, cross, norm, scale, sub};
 use crate::{BlockError, invalid};
 
 /// Flat faces that stand in for the round side of a cylinder in collisions.
@@ -30,7 +30,132 @@ pub enum Shape {
     },
 }
 
+/// A flat side of a box or cylinder, named by the shape's own axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Towards +z.
+    Top,
+    /// Towards -z.
+    Bottom,
+    /// Towards +x. A cylinder has no such flat side.
+    Right,
+    /// Towards -x. A cylinder has no such flat side.
+    Left,
+    /// Towards +y. A cylinder has no such flat side.
+    Back,
+    /// Towards -y. A cylinder has no such flat side.
+    Front,
+}
+
+/// Outline of a flat side around its middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Outline {
+    /// Half lengths along the two directions of [`Flat`].
+    Rectangle([f64; 2]),
+    Disc(f64),
+}
+
+/// A flat side in the shape's own coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Flat {
+    pub middle: Vector,
+    /// Unit vector out of the shape.
+    pub normal: Vector,
+    /// The shape's other two axes, in the order x, y, z.
+    pub along: [Vector; 2],
+    pub outline: Outline,
+}
+
+/// Corners and directions that decide whether two convex shapes overlap.
+#[derive(Clone, Debug)]
+pub(crate) struct Hull {
+    pub corners: Vec<Vector>,
+    pub normals: Vec<Vector>,
+    pub edges: Vec<Vector>,
+}
+
 impl Shape {
+    /// The flat side, or `None` if this shape is round there.
+    pub(crate) fn flat(&self, side: Side) -> Option<Flat> {
+        let (axis, sign) = match side {
+            Side::Top => (2, 1.0),
+            Side::Bottom => (2, -1.0),
+            Side::Right => (0, 1.0),
+            Side::Left => (0, -1.0),
+            Side::Back => (1, 1.0),
+            Side::Front => (1, -1.0),
+        };
+        let unit = |axis: usize| {
+            let mut vector = [0.0; 3];
+            vector[axis] = 1.0;
+            vector
+        };
+        let others = match axis {
+            0 => [1, 2],
+            1 => [0, 2],
+            _ => [0, 1],
+        };
+        let (half_depth, outline) = match *self {
+            Self::Box { size } => (
+                0.5 * size[axis],
+                Outline::Rectangle(others.map(|other| 0.5 * size[other])),
+            ),
+            Self::Cylinder { radius, height } if axis == 2 => (0.5 * height, Outline::Disc(radius)),
+            _ => return None,
+        };
+        let normal = scale(unit(axis), sign);
+        Some(Flat {
+            middle: scale(normal, half_depth),
+            normal,
+            along: others.map(unit),
+            outline,
+        })
+    }
+
+    /// Distance from a point to the shape, zero inside it.
+    pub(crate) fn distance(&self, point: Vector) -> f64 {
+        match *self {
+            Self::Sphere { radius } => (norm(point) - radius).max(0.0),
+            Self::Box { size } => norm(std::array::from_fn(|axis| {
+                (point[axis].abs() - 0.5 * size[axis]).max(0.0)
+            })),
+            Self::Cylinder { radius, height } => {
+                let out = (point[0].hypot(point[1]) - radius).max(0.0);
+                out.hypot((point[2].abs() - 0.5 * height).max(0.0))
+            }
+        }
+    }
+
+    /// The flat-sided form used for collisions, or `None` for a sphere.
+    pub(crate) fn hull(&self) -> Result<Option<Hull>, BlockError> {
+        let Some(mesh) = self.collision_mesh()? else {
+            return Ok(None);
+        };
+        let direction = |vector: Vector| scale(vector, 1.0 / norm(vector));
+        let mut hull = Hull {
+            corners: mesh.vertices().to_vec(),
+            normals: Vec::new(),
+            edges: Vec::new(),
+        };
+        let push = |list: &mut Vec<Vector>, vector: Vector| {
+            if !list.iter().any(|&known| norm(cross(known, vector)) < 1e-9) {
+                list.push(vector);
+            }
+        };
+        for face in mesh.triangles() {
+            let [a, b, c] = face.map(|index| mesh.vertices()[index]);
+            push(&mut hull.normals, direction(cross(sub(b, a), sub(c, a))));
+        }
+        // The outline runs around the bottom, and the sides stand upright.
+        let around = hull.corners.len() / 2;
+        for k in 0..around {
+            let edge = sub(hull.corners[(k + 1) % around], hull.corners[k]);
+            push(&mut hull.edges, direction(edge));
+        }
+        push(&mut hull.edges, [0.0, 0.0, 1.0]);
+        Ok(Some(hull))
+    }
+
     /// Check that every length is finite and positive.
     ///
     /// # Errors
@@ -108,7 +233,7 @@ impl Shape {
     pub fn contains(&self, point: [f64; 3]) -> bool {
         let slack = 1.0 + 1e-9;
         match *self {
-            Self::Sphere { radius } => crate::vector::norm(point) <= radius * slack,
+            Self::Sphere { radius } => norm(point) <= radius * slack,
             Self::Box { size } => (0..3).all(|axis| point[axis].abs() <= 0.5 * size[axis] * slack),
             Self::Cylinder { radius, height } => {
                 point[0].hypot(point[1]) <= radius * slack && point[2].abs() <= 0.5 * height * slack
@@ -211,6 +336,43 @@ mod tests {
         assert_eq!(cube.surface_area(), 24.0);
         assert!((cube.reach() - 3.0_f64.sqrt()).abs() < 1e-15);
         assert!(cube.contains([1.0, -1.0, 0.0]) && !cube.contains([1.1, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn flat_sides_lie_on_the_surface() {
+        use Side::{Back, Bottom, Front, Left, Right, Top};
+        for shape in SHAPES {
+            for side in [Top, Bottom, Right, Left, Back, Front] {
+                let Some(flat) = shape.flat(side) else {
+                    assert!(
+                        matches!(shape, Shape::Cylinder { .. }) && !matches!(side, Top | Bottom)
+                    );
+                    continue;
+                };
+                let step = scale(flat.normal, 1e-6);
+                assert!(shape.contains(sub(flat.middle, step)));
+                assert!(
+                    (shape.distance(crate::vector::add(flat.middle, step)) - 1e-6).abs() < 1e-15
+                );
+                let normal = cross(flat.along[0], flat.along[1]);
+                assert!((crate::vector::dot(normal, flat.normal).abs() - 1.0).abs() < 1e-15);
+            }
+        }
+        assert!(Shape::Sphere { radius: 1.0 }.flat(Top).is_none());
+    }
+
+    #[test]
+    fn a_hull_has_each_direction_once() {
+        let hull = SHAPES[0].hull().unwrap().unwrap();
+        assert_eq!(
+            (hull.corners.len(), hull.normals.len(), hull.edges.len()),
+            (8, 3, 3)
+        );
+        let hull = SHAPES[1].hull().unwrap().unwrap();
+        assert_eq!(
+            (hull.corners.len(), hull.normals.len(), hull.edges.len()),
+            (128, 33, 33)
+        );
     }
 
     #[test]

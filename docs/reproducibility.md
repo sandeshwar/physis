@@ -266,7 +266,7 @@ Without an adapter:
   **530** on `7961e19` (506 library/integration plus 24 doctests). This clean
   run at `64bc4f2` measured **805** (771 library/integration plus 34 doctests,
   0 failed, 0 ignored). That figure is historical: on 2026-12-31 the workspace
-  lists 2842 tests (2789 library/integration plus 53 doctests, two ignored),
+  lists 2878 tests (2823 library/integration plus 55 doctests, two ignored),
   and README, `docs/architecture.md`, the dashboard and `docs/claims-audit.md`
   have been refreshed to that count. A fresh `fresh-build.sh` run is still
   needed to record a current clean-checkout full pass.

@@ -1,8 +1,9 @@
 # 0017: Physical building blocks
 
 **Status:** Accepted on 2026-12-31 with the [decisions](#decisions) below.
-Stage 1, [material data](../materials.md#strength-and-toughness), and stage 2,
-[one piece](../blocks.md), are done. The rest is not implemented.
+Stage 1, [material data](../materials.md#strength-and-toughness), stage 2, one
+piece, and stage 3, [connections and objects](../blocks.md), are done. The rest is
+not implemented.
 
 ## Goal
 
@@ -63,8 +64,8 @@ large deformation. The material properties stand in for everything smaller.
 |---|---|---|
 | Materials | 20 records with density, heat and mostly stiffness values; strength for 14 solids, toughness for 6; friction or bounce for 11 *pairs* of materials; units, spread and source | The [listed gaps](../materials.md#missing-values); glue |
 | Shapes | Sphere, box and cylinder as [pieces](../blocks.md); combinations of them and imported surfaces in other crates | A link from combinations and imported surfaces to collision bodies; a round cylinder in the contact solver |
-| Motion | [Contact solver](../contact-solver.md) for many rigid bodies; one piece on a floor with friction and bounce chosen for each contact | The same for several pieces; peak force of a hit: the solver computes impulse only |
-| Connections | Centre-to-centre rods and sliders; a [static frame solver](../truss.md) | Glue, bolts, hinges, and heat across a contact |
+| Motion | [Contact solver](../contact-solver.md) for many rigid bodies; friction and bounce chosen, and impulse and loss reported, for each contact | Peak force of a hit: the solver computes impulse only |
+| Connections | Centre-to-centre rods and sliders; a [static frame solver](../truss.md); unbreakable [glue](../blocks.md) that conducts heat | Glue that fails, bolts, hinges, and heat between objects that touch |
 | Deformation | [Material points](0013-material-point-method.md) with yielding and damage | More than one body in `physis run` |
 | Several solvers together | An exchange interface with rollback in `physis-runtime` | Pieces that take part in it |
 | Reuse | Pure functions in `.phys` | Reusable objects and imports |
@@ -99,12 +100,14 @@ Each stage ends with a check that can fail.
    energy record closes, with impact losses listed. *Result:* both hold; the
    [checks and limits](../blocks.md#what-was-checked) are listed. A steel ball
    already needs an assumed value for its slow bounces.
-3. **Connections and objects.** Glue first, treated as unbreakable.
+3. **Connections and objects (done).** Glue first, treated as unbreakable.
    *Check:* a bar cut in two and glued back together must match the whole bar:
    the same mass, balance point and inertia to rounding, the same motion up to
    the first impact, and the same heat flow within 1 % when the glue layer has
    the bar's own material. After several bounces small differences grow
    naturally, so only totals are compared there. The hammer is the first object.
+   *Result:* all of it holds; the [checks and limits](../blocks.md#what-was-checked)
+   are listed. The library still has no epoxy, so the hammer is glued with acrylic.
 4. **Breaking.** Connections fail first, then pieces. *Check:* a bar in bending
    fails at the load given by the textbook formula, and the weaker of glue and
    wood gives way.
@@ -117,11 +120,11 @@ modules and results do not change.
 
 ## Known difficulties
 
-- **Several pieces need more from the contact solver.** With one piece on one
-  floor, the speed of a hit and its loss can be worked out from outside. With
-  several pieces they cannot be told apart. Stage 3 needs the solver to report
-  each contact, and to ask for a bounce value at its speed. That adds to an
-  existing module, without changing its results.
+- **Several pieces need more from the contact solver (solved in stage 3).** The
+  solver now asks for the values of each contact and reports what it did. Results
+  of existing programs do not change. Objects wedged between others remain the
+  hardest case: they are slow, and up to about 1 % of the energy can stay
+  unexplained.
 - **Force of a hit.** Stress needs a force and a duration, and the contact solver
   has neither. Stage 4 needs a contact stiffness, estimated from the two
   materials and shapes. This is the largest uncertainty in the plan.

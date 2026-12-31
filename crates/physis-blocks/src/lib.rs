@@ -1,14 +1,16 @@
 //! Physical building blocks: say what a thing is made of and its shape, and
 //! its behaviour follows.
 //!
-//! This is stage 2 of ADR 0017: one [`Piece`], which is one [`Shape`] filled
-//! with one material, in simple [`Surroundings`]. Its mass, balance point and
-//! inertia come from the shape and density. It falls, bounces, slides, tumbles
-//! and cools without any behaviour being attached to it.
+//! This is stage 3 of ADR 0017. A [`Piece`] is one [`Shape`] filled with one
+//! material, and an [`Object`] is several of them held together by [`Glue`].
+//! Mass, balance point and inertia follow from the pieces. In their
+//! [`Surroundings`], objects fall, bounce off each other, slide, tumble and
+//! cool without any behaviour being attached to them.
 //!
 //! - [`shape`] holds the shapes and their geometry;
 //! - [`piece`] fills a shape with a material from the [`Library`];
-//! - [`scene`] puts a piece in its surroundings and moves time forward;
+//! - [`object`] glues pieces and objects together;
+//! - [`scene`] puts objects in their surroundings and moves time forward;
 //! - [`report`] says where the energy went, which values were used, and which
 //!   effects were computed or left out.
 //!
@@ -38,10 +40,34 @@
 //! println!("{}", scene.report());
 //! # Ok::<(), physis_blocks::BlockError>(())
 //! ```
+//!
+//! A hammer is two pieces and a layer of glue:
+//!
+//! ```
+//! use physis_blocks::{Glue, Joint, Library, Object, Piece, Shape, Side, Spot};
+//!
+//! let library = Library::builtin()?;
+//! let handle = Shape::Cylinder { radius: 0.015, height: 0.3 };
+//! let head = Shape::Box { size: [0.1, 0.03, 0.03] };
+//! let glue = Glue { material: "pmma".to_string(), thickness: 2e-4 };
+//!
+//! let handle = Piece::new(handle, "oak_along_grain", &library)?;
+//! let mut hammer = Object::new("hammer", "handle", handle);
+//! let joint = Joint::new(Spot::on(Side::Top), Spot::on(Side::Bottom), glue);
+//! let head = Piece::new(head, "structural_steel", &library)?;
+//! hammer.glue("head", head, &joint, &library)?;
+//!
+//! // Most of the mass is in the head, so the balance point is near it.
+//! assert!(hammer.mass() > 0.8 && hammer.balance_point()[2] > 0.13);
+//! # Ok::<(), physis_blocks::BlockError>(())
+//! ```
 
 mod effects;
+mod field;
 mod heat;
 mod motion;
+pub mod object;
+mod overlap;
 pub mod piece;
 pub mod report;
 pub mod scene;
@@ -54,11 +80,12 @@ use std::fmt;
 
 use physis_materials::{MaterialError, pairs::PairLibrary, registry::MaterialLibrary};
 
+pub use object::{Glue, Joint, Object, Spot};
 pub use physis_materials::pairs::PairProperty;
 pub use piece::Piece;
 pub use report::{Effect, EnergyRecord, Hit, Origin, Report, Treatment, UsedValue};
 pub use scene::{Air, Floor, Scene, State, Surroundings, Tolerances};
-pub use shape::Shape;
+pub use shape::{Shape, Side};
 
 /// Where blocks look up material values.
 #[derive(Clone, Debug, PartialEq)]

@@ -1,45 +1,86 @@
-//! Lists the physical effects on a piece: which were computed, which were
+//! Lists the physical effects on an object: which were computed, which were
 //! estimated and small enough to leave out, and which are not available yet.
 
+use physis_materials::MaterialError;
 use physis_materials::registry::MaterialLibrary;
 
 use crate::heat::{Cooling, UNIFORM_BIOT};
 use crate::report::{Effect, Treatment};
 use crate::vector::norm;
-use crate::{Piece, Shape, Surroundings, Tolerances};
+use crate::{Object, Shape, Surroundings, Tolerances};
 
 /// Drag coefficient that no sphere, box or cylinder exceeds by much: that of a
 /// long flat plate facing the flow.
 const HIGHEST_DRAG: f64 = 2.0;
 
+/// How the temperature of an object is worked out.
+pub(crate) enum HeatFlow<'a> {
+    /// It stays as it was.
+    Off,
+    Piece(&'a Cooling),
+    /// Several pieces, with heat flowing through the glue.
+    Pieces,
+}
+
 pub(crate) struct Facts<'a> {
-    pub piece: &'a Piece,
+    pub object: &'a Object,
     pub surroundings: &'a Surroundings,
     pub tolerances: &'a Tolerances,
     pub materials: &'a MaterialLibrary,
-    pub cooling: Option<&'a Cooling>,
-    pub start_k: f64,
+    pub heat: HeatFlow<'a>,
+    /// Largest difference between the temperatures of its pieces and the air at
+    /// the start, in K.
+    pub difference: f64,
     pub top_speed: f64,
     pub touched: bool,
-    /// Energy of motion lost so far in J.
+    /// Energy of motion lost so far in the whole scene, in J.
     pub lost: f64,
 }
 
 pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
-    let mut effects = vec![Effect {
-        name: "falling, turning and sliding",
-        treatment: Treatment::Computed("as a rigid body".to_string()),
-    }];
-    let mut add = |name, treatment| effects.push(Effect { name, treatment });
+    let mut effects = Vec::new();
+    let mut add = |name, treatment| {
+        effects.push(Effect {
+            of: facts.object.name().to_string(),
+            name,
+            treatment,
+        });
+    };
+    add(
+        "falling, turning and sliding",
+        Treatment::Computed("as a rigid body".to_string()),
+    );
+    if !facts.object.layers().is_empty() {
+        add(
+            "stretching or failing of the glue",
+            Treatment::NotAvailable("glue cannot break yet".to_string()),
+        );
+    }
     if facts.surroundings.air.is_some() {
         add("drag and lift of the air", air_forces(facts));
         add("heat exchange with the air", heat_exchange(facts));
-        add("change of size with temperature", expansion(facts));
     } else {
         add(
             "air",
             Treatment::Computed("none, because the surroundings have no air".to_string()),
         );
+    }
+    if facts.object.layers().is_empty() {
+        // A single piece has no other source of heat than the air.
+        if facts.surroundings.air.is_some() {
+            add("change of size with temperature", expansion(facts));
+        }
+    } else {
+        add(
+            "heat flow through the glue",
+            match facts.heat {
+                HeatFlow::Pieces => Treatment::Computed(
+                    "between the pieces it holds together, but not from its edge to the air".into(),
+                ),
+                _ => judge(facts.difference, facts.tolerances.temperature, " K"),
+            },
+        );
+        add("change of size with temperature", expansion(facts));
     }
     if facts.touched {
         add(
@@ -51,32 +92,30 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
         );
         add("warming by hits and sliding", warming(facts));
         add(
-            "heat into the floor",
-            Treatment::NotAvailable("heat across a contact comes with connections".to_string()),
+            "heat into whatever it touches",
+            Treatment::NotAvailable("heat flows only through glue so far".to_string()),
         );
         add(
             "denting and breaking",
             Treatment::NotAvailable("the force of a hit is not computed yet".to_string()),
         );
-        match facts.piece.shape() {
-            Shape::Box { .. } => {}
-            Shape::Sphere { .. } => add("rolling resistance", no_rolling_resistance()),
-            Shape::Cylinder { .. } => {
-                add("rolling resistance", no_rolling_resistance());
-                add(
-                    "rolling on a round side",
-                    Treatment::Computed(
-                        "on 64 flat faces, so it slows down sooner than a real cylinder".into(),
-                    ),
-                );
-            }
+        let shapes = || facts.object.pieces().map(|(_, piece)| piece.shape());
+        if shapes().any(|shape| !matches!(shape, Shape::Box { .. })) {
+            add(
+                "rolling resistance",
+                Treatment::NotAvailable("the library has no values for it".to_string()),
+            );
+        }
+        if shapes().any(|shape| matches!(shape, Shape::Cylinder { .. })) {
+            add(
+                "rolling on a round side",
+                Treatment::Computed(
+                    "on 64 flat faces, so it slows down sooner than a real cylinder".into(),
+                ),
+            );
         }
     }
     effects
-}
-
-fn no_rolling_resistance() -> Treatment {
-    Treatment::NotAvailable("the library has no values for it".to_string())
 }
 
 /// Leave an effect out if it is small enough, and otherwise say that it is
@@ -109,13 +148,15 @@ fn air_forces(facts: &Facts<'_>) -> Treatment {
         Err(error) => return Treatment::NotAvailable(error.to_string()),
     };
     // No shadow of a rounded or box shape exceeds half its surface.
-    let shadow = 0.5 * facts.piece.shape().surface_area();
+    let shapes = || facts.object.pieces().map(|(_, piece)| piece.shape());
+    let shadow: f64 = shapes().map(|shape| 0.5 * shape.surface_area()).sum();
     let drag = 0.5 * density * facts.top_speed.powi(2) * HIGHEST_DRAG * shadow;
-    let weight = facts.piece.mass() * norm(facts.surroundings.gravity);
+    let weight = facts.object.mass() * norm(facts.surroundings.gravity);
     if weight == 0.0 {
         return Treatment::NotAvailable("without gravity there is no weight to compare".into());
     }
-    let lift = density * facts.piece.shape().volume() / facts.piece.mass();
+    let volume: f64 = shapes().map(|shape| shape.volume()).sum();
+    let lift = density * volume / facts.object.mass();
     judge(
         drag / weight + lift,
         facts.tolerances.fraction,
@@ -124,8 +165,8 @@ fn air_forces(facts: &Facts<'_>) -> Treatment {
 }
 
 fn heat_exchange(facts: &Facts<'_>) -> Treatment {
-    match facts.cooling {
-        Some(cooling) => {
+    match facts.heat {
+        HeatFlow::Piece(cooling) => {
             let biot = cooling.setup().biot();
             Treatment::Computed(if biot <= UNIFORM_BIOT {
                 format!("with one temperature (Biot number {biot:.2e})")
@@ -133,21 +174,17 @@ fn heat_exchange(facts: &Facts<'_>) -> Treatment {
                 format!("with the temperature inside resolved (Biot number {biot:.2e})")
             })
         }
-        None => judge(difference(facts), facts.tolerances.temperature, " K"),
+        HeatFlow::Pieces => {
+            Treatment::Computed("with the temperature inside each piece resolved".to_string())
+        }
+        HeatFlow::Off => judge(facts.difference, facts.tolerances.temperature, " K"),
     }
 }
 
-fn difference(facts: &Facts<'_>) -> f64 {
-    facts
-        .surroundings
-        .air
-        .map_or(0.0, |air| (facts.start_k - air.temperature_k).abs())
-}
-
 fn expansion(facts: &Facts<'_>) -> Treatment {
-    match facts.piece.material().require("thermal_expansion") {
-        Ok(property) => judge(
-            property.value.abs() * difference(facts),
+    match highest(facts, "thermal_expansion", f64::abs) {
+        Ok(expansion) => judge(
+            expansion * facts.difference,
             facts.tolerances.fraction,
             " of the length",
         ),
@@ -155,14 +192,25 @@ fn expansion(facts: &Facts<'_>) -> Treatment {
     }
 }
 
-/// Temperature rise if all lost motion ended up in the piece.
+/// Temperature rise if all lost motion ended up in this object.
 fn warming(facts: &Facts<'_>) -> Treatment {
-    match facts.piece.material().require("specific_heat") {
-        Ok(property) => judge(
-            facts.lost / (facts.piece.mass() * property.value),
+    match highest(facts, "specific_heat", |value| 1.0 / value) {
+        Ok(per_heat) => judge(
+            facts.lost / facts.object.mass() * per_heat,
             facts.tolerances.temperature,
             " K",
         ),
         Err(error) => Treatment::NotAvailable(error.to_string()),
     }
+}
+
+/// The largest result over all materials of the object.
+fn highest(facts: &Facts<'_>, name: &str, of: fn(f64) -> f64) -> Result<f64, MaterialError> {
+    facts
+        .object
+        .materials()
+        .map(|material| Ok(of(material.require(name)?.value)))
+        .try_fold(0.0_f64, |most, next: Result<f64, MaterialError>| {
+            Ok(most.max(next?))
+        })
 }

@@ -1,19 +1,21 @@
-//! One piece in its surroundings, moving through time.
+//! Objects in their surroundings, moving through time.
 
 use physis_materials::pairs::PairProperty;
 
-use crate::effects::{self, Facts};
+use crate::effects::{self, Facts, HeatFlow};
+use crate::field::{self, Field};
 use crate::heat::{Cooling, Setup};
 use crate::motion::Motion;
+use crate::object::Part;
 use crate::report::{EnergyRecord, Hit, Origin, Report, UsedValue};
 use crate::surfaces::Surfaces;
-use crate::vector::norm;
-use crate::{BlockError, Library, Piece, invalid};
+use crate::vector::{add, norm, rotate, sub};
+use crate::{BlockError, Library, Object, Piece, invalid};
 
 /// Standard gravity in m/s².
 const STANDARD_GRAVITY: f64 = 9.806_65;
 
-/// Position, motion and temperature of a piece.
+/// Position, motion and temperature of a piece or object.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct State {
     /// Balance point in m.
@@ -22,7 +24,7 @@ pub struct State {
     pub velocity: [f64; 3],
     /// Turning rate about the balance point in rad/s, in world axes.
     pub spin: [f64; 3],
-    /// Unit quaternion `[w, x, y, z]` from the shape's axes to world axes. It
+    /// Unit quaternion `[w, x, y, z]` from the object's axes to world axes. It
     /// is not followed for a sphere, which looks the same from all sides.
     pub orientation: [f64; 4],
     /// Temperature in K; an average once it differs inside the piece.
@@ -52,7 +54,7 @@ impl State {
         if !is_unit {
             return Err(invalid("orientation must be a unit quaternion"));
         }
-        check_temperature("piece", self.temperature_k)
+        check_temperature("starting", self.temperature_k)
     }
 }
 
@@ -100,7 +102,7 @@ pub struct Air {
     pub heat_transfer: f64,
 }
 
-/// Everything around the piece.
+/// Everything around the objects.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Surroundings {
     /// Pull of gravity in m/s².
@@ -166,49 +168,139 @@ impl Default for Tolerances {
     }
 }
 
-/// One piece in its surroundings.
+/// Lowest and highest temperature among pieces and air, in K.
+fn range(warmth: &[f64], air: Option<Air>) -> (f64, f64) {
+    let all = || {
+        warmth
+            .iter()
+            .copied()
+            .chain(air.map(|air| air.temperature_k))
+    };
+    (
+        all().fold(f64::INFINITY, f64::min),
+        all().fold(f64::NEG_INFINITY, f64::max),
+    )
+}
+
+/// An object in the scene.
+#[derive(Clone, Debug)]
+struct Thing {
+    object: Object,
+    start: State,
+    /// Starting temperature of each piece in K.
+    warmth: Vec<f64>,
+    heat: Heat,
+}
+
+/// Temperature of an object.
+#[derive(Clone, Debug)]
+enum Heat {
+    /// It stays at the starting temperature.
+    Steady,
+    /// One piece that started with one temperature.
+    Piece(Cooling),
+    /// Several glued pieces.
+    Pieces(Field),
+}
+
+impl Heat {
+    fn advance(&mut self, seconds: f64) {
+        match self {
+            Self::Steady => {}
+            Self::Piece(cooling) => cooling.advance(seconds),
+            Self::Pieces(field) => field.advance(seconds),
+        }
+    }
+
+    fn to_air(&self) -> f64 {
+        match self {
+            Self::Steady => 0.0,
+            Self::Piece(cooling) => cooling.to_air(),
+            Self::Pieces(field) => field.to_air(),
+        }
+    }
+
+    fn stored(&self) -> f64 {
+        match self {
+            Self::Steady => 0.0,
+            Self::Piece(cooling) => cooling.stored(),
+            Self::Pieces(field) => field.stored(),
+        }
+    }
+}
+
+impl Thing {
+    fn mean_k(&self) -> f64 {
+        match &self.heat {
+            Heat::Steady => {
+                let pieces = || self.object.pieces().zip(&self.warmth);
+                let mass: f64 = pieces().map(|((_, piece), _)| piece.mass()).sum();
+                let above = |((_, piece), kelvin): ((_, &Piece), &f64)| {
+                    piece.mass() / mass * (kelvin - self.warmth[0])
+                };
+                self.warmth[0] + pieces().map(above).sum::<f64>()
+            }
+            Heat::Piece(cooling) => cooling.mean(),
+            Heat::Pieces(field) => field.mean(),
+        }
+    }
+}
+
+/// Objects in their surroundings.
 #[derive(Clone, Debug)]
 pub struct Scene {
-    piece: Piece,
+    things: Vec<Thing>,
     library: Library,
     surroundings: Surroundings,
     tolerances: Tolerances,
-    start: State,
     motion: Motion,
-    cooling: Option<Cooling>,
 }
 
 impl Scene {
-    /// Put a piece into its surroundings, with the default tolerances.
+    /// Put one piece or object into its surroundings, with the default
+    /// tolerances.
     ///
     /// # Errors
     ///
-    /// See [`Scene::with_tolerances`].
+    /// See [`Scene::empty`] and [`Scene::add`].
     pub fn new(
-        piece: Piece,
+        object: impl Into<Object>,
         start: State,
         surroundings: Surroundings,
         library: Library,
     ) -> Result<Self, BlockError> {
-        Self::with_tolerances(piece, start, surroundings, library, Tolerances::default())
+        Self::with_tolerances(object, start, surroundings, library, Tolerances::default())
     }
 
-    /// Put a piece into its surroundings.
+    /// Put one piece or object into its surroundings.
     ///
     /// # Errors
     ///
-    /// Returns [`BlockError::Invalid`] for an impossible state, surroundings or
-    /// tolerance, or a piece that starts inside the floor, and
-    /// [`BlockError::Material`] when the floor material is unknown, or cooling
-    /// needs a value that the piece's material does not have.
+    /// See [`Scene::empty`] and [`Scene::add`].
     pub fn with_tolerances(
-        piece: Piece,
+        object: impl Into<Object>,
         start: State,
         surroundings: Surroundings,
         library: Library,
         tolerances: Tolerances,
     ) -> Result<Self, BlockError> {
-        start.validate()?;
+        let mut scene = Self::empty(surroundings, library, tolerances)?;
+        scene.add(object, start)?;
+        Ok(scene)
+    }
+
+    /// Surroundings without any object yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockError::Invalid`] for impossible surroundings or
+    /// tolerances, and [`BlockError::Material`] when the floor material is
+    /// unknown.
+    pub fn empty(
+        surroundings: Surroundings,
+        library: Library,
+        tolerances: Tolerances,
+    ) -> Result<Self, BlockError> {
         surroundings.validate()?;
         for tolerance in [
             tolerances.rebound_height,
@@ -219,70 +311,216 @@ impl Scene {
                 return Err(invalid("tolerances must be finite and positive"));
             }
         }
-        piece
-            .material()
-            .property_at("density", start.temperature_k)?;
-        let surfaces = match &surroundings.floor {
-            Some(floor) => {
-                library.materials.get(&floor.material)?;
-                Some(Surfaces::new(
-                    library.pairs.clone(),
-                    &piece.material().id,
-                    &floor.material,
-                ))
-            }
-            None => None,
-        };
+        if let Some(floor) = &surroundings.floor {
+            library.materials.get(&floor.material)?;
+        }
         let motion = Motion::new(
-            &piece,
-            &start,
-            &surroundings,
-            surfaces,
+            surroundings.gravity,
+            surroundings.floor.clone(),
+            Surfaces::new(library.pairs.clone()),
             tolerances.rebound_height,
-        )?;
-        let cooling = match surroundings.air {
-            Some(air)
-                if (start.temperature_k - air.temperature_k).abs() > tolerances.temperature =>
-            {
-                // The piece ends at the air temperature, so both must be valid.
-                let material = piece.material();
-                material.property_at("density", air.temperature_k)?;
-                let middle = 0.5 * (start.temperature_k + air.temperature_k);
-                Some(Cooling::new(Setup {
-                    shape: piece.shape(),
-                    mass: piece.mass(),
-                    conductivity: material.require_at("thermal_conductivity", middle)?,
-                    specific_heat: material.require_at("specific_heat", middle)?,
-                    heat_transfer: air.heat_transfer,
-                    start_k: start.temperature_k,
-                    air_k: air.temperature_k,
-                }))
-            }
-            _ => None,
-        };
+        );
         Ok(Self {
-            piece,
+            things: Vec::new(),
             library,
             surroundings,
             tolerances,
-            start,
             motion,
-            cooling,
         })
     }
 
-    /// Supply a friction or bounce value for this piece on this floor. It is
+    /// Add a piece or an object before time starts, and return its number:
+    /// zero for the first one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockError::Invalid`] for an impossible state, a name that is
+    /// taken, an object that starts inside the floor or another object, and
+    /// after time has moved. Returns [`BlockError::Material`] when cooling
+    /// needs a value that a material does not have.
+    pub fn add(&mut self, object: impl Into<Object>, start: State) -> Result<usize, BlockError> {
+        let object = object.into();
+        start.validate()?;
+        if self.motion.time > 0.0 {
+            return Err(invalid("objects must be added before time moves"));
+        }
+        if self
+            .things
+            .iter()
+            .any(|thing| thing.object.name() == object.name())
+        {
+            return Err(invalid(format!(
+                "the scene already has an object called {}",
+                object.name()
+            )));
+        }
+        let warmth = vec![start.temperature_k; object.pieces().count()];
+        let heat = self.heat_of(&object, &warmth)?;
+        self.motion.add(&object, &start)?;
+        self.things.push(Thing {
+            object,
+            start,
+            warmth,
+            heat,
+        });
+        Ok(self.things.len() - 1)
+    }
+
+    /// Give one piece of an object its own starting temperature, before time
+    /// starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockError::Invalid`] for an impossible temperature, a piece
+    /// that does not exist, and after time has moved. Returns
+    /// [`BlockError::Material`] when the heat flow needs a value that a material
+    /// does not have.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Scene::add`] did not return this number.
+    pub fn set_temperature(
+        &mut self,
+        index: usize,
+        piece: &str,
+        kelvin: f64,
+    ) -> Result<(), BlockError> {
+        check_temperature("starting", kelvin)?;
+        if self.motion.time > 0.0 {
+            return Err(invalid("temperatures must be set before time moves"));
+        }
+        let thing = &self.things[index];
+        let position = thing.object.pieces().position(|(name, _)| name == piece);
+        let position = position
+            .ok_or_else(|| invalid(format!("{} has no piece {piece}", thing.object.name())))?;
+        let mut warmth = thing.warmth.clone();
+        warmth[position] = kelvin;
+        let heat = self.heat_of(&thing.object, &warmth)?;
+        let thing = &mut self.things[index];
+        thing.warmth = warmth;
+        thing.heat = heat;
+        Ok(())
+    }
+
+    fn heat_of(&self, object: &Object, warmth: &[f64]) -> Result<Heat, BlockError> {
+        for ((_, piece), &kelvin) in object.pieces().zip(warmth) {
+            piece.material().property_at("density", kelvin)?;
+        }
+        let air = self.surroundings.air;
+        let (lowest, highest) = range(warmth, air);
+        let single = object.pieces().count() == 1;
+        if highest - lowest <= self.tolerances.temperature {
+            return Ok(Heat::Steady);
+        }
+        let middle = 0.5 * (lowest + highest);
+        if let (true, Some(air)) = (single, air) {
+            let (_, piece) = object.pieces().next().ok_or_else(|| invalid("no piece"))?;
+            // The piece ends at the air temperature, so both must be valid.
+            let material = piece.material();
+            material.property_at("density", air.temperature_k)?;
+            return Ok(Heat::Piece(Cooling::new(Setup {
+                shape: piece.shape(),
+                mass: piece.mass(),
+                conductivity: material.require_at("thermal_conductivity", middle)?,
+                specific_heat: material.require_at("specific_heat", middle)?,
+                heat_transfer: air.heat_transfer,
+                start_k: warmth[0],
+                air_k: air.temperature_k,
+            })));
+        }
+        for material in object.materials() {
+            material.property_at("density", lowest)?;
+            material.property_at("density", highest)?;
+        }
+        let all = |solids: &mut dyn Iterator<Item = &Piece>| {
+            solids
+                .map(|piece| field::values(piece, middle))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let pieces = all(&mut object.parts().iter().map(|part| &part.piece))?;
+        let layers = all(&mut object.layers().iter().map(|layer| &layer.piece))?;
+        Ok(Heat::Pieces(Field::new(&field::Setup {
+            object,
+            pieces: &pieces,
+            layers: &layers,
+            start_k: warmth,
+            air: air.map(|air| (air.temperature_k, air.heat_transfer)),
+        })))
+    }
+
+    /// Supply a friction or bounce value when only one pair of materials can
+    /// touch, such as one piece on a floor. It is used only where the library
+    /// has none, and the report marks it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockError::Invalid`] when no two materials or several pairs
+    /// of them can touch, for a negative or non-finite value, or for a
+    /// restitution above 1.
+    pub fn assume(&mut self, property: PairProperty, value: f64) -> Result<(), BlockError> {
+        let pairs = self.touching_pairs();
+        match pairs.as_slice() {
+            [] => Err(invalid("friction and bounce need two things that touch")),
+            [(a, b)] => self.motion.surfaces.assume(a, b, property, value),
+            _ => Err(invalid(format!(
+                "several pairs of materials can touch, so use assume_between for one of: {}",
+                pairs
+                    .iter()
+                    .map(|(a, b)| format!("{a} + {b}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    /// Supply a friction or bounce value for two materials, in any order. It is
     /// used only where the library has none, and the report marks it.
     ///
     /// # Errors
     ///
-    /// Returns [`BlockError::Invalid`] without a floor, for a negative or
-    /// non-finite value, or for a restitution above 1.
-    pub fn assume(&mut self, property: PairProperty, value: f64) -> Result<(), BlockError> {
-        self.motion
-            .surfaces_mut()
-            .ok_or_else(|| invalid("friction and bounce need a floor"))?
-            .assume(property, value)
+    /// Returns [`BlockError::Material`] for an unknown material, and
+    /// [`BlockError::Invalid`] for a negative or non-finite value, or a
+    /// restitution above 1.
+    pub fn assume_between(
+        &mut self,
+        a: &str,
+        b: &str,
+        property: PairProperty,
+        value: f64,
+    ) -> Result<(), BlockError> {
+        self.library.materials.get(a)?;
+        self.library.materials.get(b)?;
+        self.motion.surfaces.assume(a, b, property, value)
+    }
+
+    /// Materials that can touch each other, once each. Pieces of one object
+    /// cannot.
+    fn touching_pairs(&self) -> Vec<(String, String)> {
+        let materials = |thing: &Thing| -> Vec<String> {
+            let pieces = thing.object.pieces();
+            pieces
+                .map(|(_, piece)| piece.material().id.clone())
+                .collect()
+        };
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (index, thing) in self.things.iter().enumerate() {
+            let floor = self.surroundings.floor.iter();
+            let others: Vec<String> = floor
+                .map(|floor| floor.material.clone())
+                .chain(self.things[index + 1..].iter().flat_map(materials))
+                .collect();
+            for a in materials(thing) {
+                for b in &others {
+                    let known = pairs
+                        .iter()
+                        .any(|(x, y)| (x, y) == (&a, b) || (y, x) == (&a, b));
+                    if !known {
+                        pairs.push((a.clone(), b.clone()));
+                    }
+                }
+            }
+        }
+        pairs
     }
 
     /// Move time forward by `seconds`.
@@ -291,9 +529,10 @@ impl Scene {
     ///
     /// Returns [`BlockError::Material`] when a value is needed that the library
     /// does not have and nobody assumed. Time then stops just before it was
-    /// needed, and the run can go on after [`Scene::assume`]. Returns
-    /// [`BlockError::Solver`] if the contact solver fails, and
-    /// [`BlockError::Invalid`] for a duration that is not finite and positive.
+    /// needed, and the run can go on after [`Scene::assume`] or
+    /// [`Scene::assume_between`]. Returns [`BlockError::Solver`] if the contact
+    /// solver fails, and [`BlockError::Invalid`] for a duration that is not
+    /// finite and positive.
     pub fn advance(&mut self, seconds: f64) -> Result<(), BlockError> {
         if !(seconds.is_finite() && seconds > 0.0) {
             return Err(invalid(format!(
@@ -303,18 +542,12 @@ impl Scene {
         let before = self.motion.time;
         let result = self.motion.advance(seconds);
         let elapsed = self.motion.time - before;
-        if let Some(cooling) = &mut self.cooling
-            && elapsed > 0.0
-        {
-            cooling.advance(elapsed);
+        if elapsed > 0.0 {
+            for thing in &mut self.things {
+                thing.heat.advance(elapsed);
+            }
         }
         result
-    }
-
-    /// The piece.
-    #[must_use]
-    pub fn piece(&self) -> &Piece {
-        &self.piece
     }
 
     /// Time since the start in s.
@@ -323,41 +556,88 @@ impl Scene {
         self.motion.time
     }
 
-    /// Whether the piece has stopped for good.
+    /// Whether everything has stopped for good.
     #[must_use]
     pub fn is_at_rest(&self) -> bool {
-        self.motion.at_rest
+        (0..self.things.len()).all(|index| self.motion.at_rest(index))
     }
 
-    /// Where the piece is now, how it moves and how warm it is.
+    /// The object with this number.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Scene::add`] did not return this number.
+    #[must_use]
+    pub fn object(&self, index: usize) -> &Object {
+        &self.things[index].object
+    }
+
+    /// State of the first object; see [`Scene::state_of`].
     #[must_use]
     pub fn state(&self) -> State {
-        let body = self.motion.body();
-        let sphere = matches!(self.piece.shape(), crate::Shape::Sphere { .. });
+        self.state_of(0)
+    }
+
+    /// Where an object is now, how it moves and how warm it is. The position is
+    /// that of its balance point.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Scene::add`] did not return this number.
+    #[must_use]
+    pub fn state_of(&self, index: usize) -> State {
+        let thing = &self.things[index];
+        let body = self.motion.body(index);
+        let (_, first) = thing.object.pieces().next().expect("an object has a piece");
+        let sphere = matches!(first.shape(), crate::Shape::Sphere { .. });
         State {
             position: body.position,
             velocity: body.velocity,
             spin: body.angular_velocity,
             orientation: if sphere {
-                self.start.orientation
+                thing.start.orientation
             } else {
                 body.orientation
             },
-            temperature_k: self
-                .cooling
-                .as_ref()
-                .map_or(self.start.temperature_k, Cooling::mean),
+            temperature_k: thing.mean_k(),
         }
     }
 
-    /// Temperature at a point of the piece in its own coordinates, or `None`
-    /// outside it.
+    /// World position of a point given in an object's own coordinates.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Scene::add`] did not return this number.
+    #[must_use]
+    pub fn world_point(&self, index: usize, point: [f64; 3]) -> [f64; 3] {
+        let state = self.state_of(index);
+        let from_balance = sub(point, self.things[index].object.balance_point());
+        add(state.position, rotate(state.orientation, from_balance))
+    }
+
+    /// Temperature at a point of the first object; see
+    /// [`Scene::temperature_in`].
     #[must_use]
     pub fn temperature_at(&self, point: [f64; 3]) -> Option<f64> {
-        self.piece.shape().contains(point).then(|| {
-            self.cooling
-                .as_ref()
-                .map_or(self.start.temperature_k, |cooling| cooling.at(point))
+        self.temperature_in(0, point)
+    }
+
+    /// Temperature at a point in an object's own coordinates, or `None` outside
+    /// its pieces.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Scene::add`] did not return this number.
+    #[must_use]
+    pub fn temperature_in(&self, index: usize, point: [f64; 3]) -> Option<f64> {
+        let thing = &self.things[index];
+        let inside = |part: &Part| part.piece.shape().contains(part.place.inward(point));
+        let piece = thing.object.parts().iter().position(inside)?;
+        let local = thing.object.parts()[piece].place.inward(point);
+        Some(match &thing.heat {
+            Heat::Steady => thing.warmth[piece],
+            Heat::Piece(cooling) => cooling.at(local),
+            Heat::Pieces(field) => field.at(piece, local),
         })
     }
 
@@ -371,14 +651,15 @@ impl Scene {
     #[must_use]
     pub fn energy(&self) -> EnergyRecord {
         let ledger = self.motion.ledger;
+        let sum = |of: fn(&Heat) -> f64| self.things.iter().map(|thing| of(&thing.heat)).sum();
         EnergyRecord {
             start: ledger.start,
             kinetic: self.motion.kinetic(),
             potential: self.motion.potential(),
             lost_in_hits: ledger.lost_in_hits,
             lost_in_contact: ledger.lost_in_contact,
-            heat_to_air: self.cooling.as_ref().map_or(0.0, Cooling::to_air),
-            heat_stored: self.cooling.as_ref().map_or(0.0, Cooling::stored),
+            heat_to_air: sum(Heat::to_air),
+            heat_stored: sum(Heat::stored),
         }
     }
 
@@ -390,45 +671,63 @@ impl Scene {
             energy,
             hits: self.motion.hits.clone(),
             values: self.used_values(),
-            effects: effects::list(&Facts {
-                piece: &self.piece,
-                surroundings: &self.surroundings,
-                tolerances: &self.tolerances,
-                materials: &self.library.materials,
-                cooling: self.cooling.as_ref(),
-                start_k: self.start.temperature_k,
-                top_speed: self.motion.top_speed,
-                touched: self.motion.touched,
-                lost: energy.lost_in_hits + energy.lost_in_contact,
-            }),
+            effects: self
+                .things
+                .iter()
+                .enumerate()
+                .flat_map(|(index, thing)| {
+                    effects::list(&Facts {
+                        object: &thing.object,
+                        surroundings: &self.surroundings,
+                        tolerances: &self.tolerances,
+                        materials: &self.library.materials,
+                        heat: match &thing.heat {
+                            Heat::Steady => HeatFlow::Off,
+                            Heat::Piece(cooling) => HeatFlow::Piece(cooling),
+                            Heat::Pieces(_) => HeatFlow::Pieces,
+                        },
+                        difference: {
+                            let (lowest, highest) = range(&thing.warmth, self.surroundings.air);
+                            highest - lowest
+                        },
+                        top_speed: self.motion.top_speed(index),
+                        touched: self.motion.touched(index),
+                        lost: energy.lost_in_hits + energy.lost_in_contact,
+                    })
+                })
+                .collect(),
         }
     }
 
     fn used_values(&self) -> Vec<UsedValue> {
-        let mut names = vec!["density"];
-        if self.cooling.is_some() {
-            names.extend(["specific_heat", "thermal_conductivity"]);
+        let mut values: Vec<UsedValue> = Vec::new();
+        for thing in &self.things {
+            let mut names = vec!["density"];
+            if !matches!(thing.heat, Heat::Steady) {
+                names.extend(["specific_heat", "thermal_conductivity"]);
+            }
+            for material in thing.object.materials() {
+                for name in &names {
+                    let (Some(property), Some(source)) =
+                        (material.property(name), material.source_of(name))
+                    else {
+                        continue;
+                    };
+                    let value = UsedValue {
+                        of: material.id.clone(),
+                        name: (*name).to_string(),
+                        value: property.value,
+                        spread: Some(property.uncertainty),
+                        unit: property.unit.clone(),
+                        origin: Origin::Library(source.to_string()),
+                    };
+                    if !values.contains(&value) {
+                        values.push(value);
+                    }
+                }
+            }
         }
-        let material = self.piece.material();
-        names
-            .into_iter()
-            .filter_map(|name| {
-                let property = material.property(name)?;
-                Some(UsedValue {
-                    of: material.id.clone(),
-                    name: name.to_string(),
-                    value: property.value,
-                    spread: Some(property.uncertainty),
-                    unit: property.unit.clone(),
-                    origin: Origin::Library(material.source_of(name)?.to_string()),
-                })
-            })
-            .chain(
-                self.motion
-                    .surfaces()
-                    .into_iter()
-                    .flat_map(|surfaces| surfaces.used().iter().cloned()),
-            )
-            .collect()
+        values.extend(self.motion.surfaces.used().iter().cloned());
+        values
     }
 }

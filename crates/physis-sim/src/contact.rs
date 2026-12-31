@@ -47,6 +47,7 @@ use std::sync::Arc;
 
 mod broad;
 mod convex;
+mod event;
 mod fracture;
 mod inertia;
 mod link;
@@ -54,6 +55,7 @@ mod slider;
 mod solver;
 mod surface;
 
+pub use event::{ContactEvent, ContactPoint, SurfaceLaw};
 pub use inertia::InertiaTensor;
 pub use link::DistanceLink;
 pub use slider::Slider;
@@ -315,6 +317,7 @@ pub struct World {
     restitution_mode: RestitutionMode,
     manifolds: bool,
     locate_impacts: bool,
+    mesh_corners: bool,
     time: f64,
 }
 
@@ -333,6 +336,7 @@ impl World {
             restitution_mode: RestitutionMode::default(),
             manifolds: false,
             locate_impacts: true,
+            mesh_corners: false,
             time: 0.,
         }
     }
@@ -377,6 +381,22 @@ impl World {
             self.manifolds = enabled;
             self.cache.clear();
         }
+    }
+
+    /// Whether a turning mesh is held at several corners that touch a plane. Off
+    /// by default.
+    pub fn mesh_plane_corners(&self) -> bool {
+        self.mesh_corners
+    }
+
+    /// Hold a turning mesh at up to four corners that touch a plane, spread as
+    /// far apart as possible, instead of only at the middle of its lowest
+    /// feature. A body that stands on several corners then stays still instead of
+    /// rocking between them, which matters when others lie on it. A flat landing
+    /// reports one contact per corner. Corners also count when gravity alone
+    /// would bring them to the plane within one more internal step.
+    pub fn set_mesh_plane_corners(&mut self, enabled: bool) {
+        self.mesh_corners = enabled;
     }
 
     /// Whether a step stops at the moment of each new impact. On by default.
@@ -466,6 +486,46 @@ impl World {
     /// [Step::position_cap_hits], [Step::velocity_cap_hits] and
     /// [World::solver_stats] for the reported truncation and residual.
     pub fn step(&mut self, dt: f64) -> Result<Step, String> {
+        self.step_and_record(dt, None).map(|(step, _)| step)
+    }
+
+    /// Advance as [World::step] does, with the surface values of each contact
+    /// chosen by `law` when the contact is found, and report what every contact
+    /// did. This allows values that depend on where bodies touch or how fast
+    /// they meet, and it accounts for the energy lost at each contact.
+    ///
+    /// `law` replaces the pair materials. A value it leaves out comes from the
+    /// two bodies. It must depend only on its argument, because the search for
+    /// the moment of an impact also calls it for positions that are not kept.
+    ///
+    /// ```
+    /// use physis_sim::contact::{Body, PairMaterial, World};
+    /// let mut world = World::new([0., 0., -9.81]);
+    /// world.add(Body::plane([0., 0., 1.], 0.));
+    /// world.add(Body::sphere([0., 0., 1.], 0.2, 2.));
+    /// // Slow impacts bounce better than fast ones.
+    /// let (_, events) = world.step_with(0.5, &|contact| PairMaterial {
+    ///     restitution: Some(if contact.closing_speed() > 1. { 0.5 } else { 0.8 }),
+    ///     ..PairMaterial::default()
+    /// })?;
+    /// let speed = events[0].point.closing_speed();
+    /// assert!((speed - (2. * 9.81 * 0.8_f64).sqrt()).abs() < 1e-9);
+    /// assert!((events[0].energy_lost - 0.5 * 2. * speed * speed * 0.75).abs() < 1e-9);
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn step_with(
+        &mut self,
+        dt: f64,
+        law: &SurfaceLaw<'_>,
+    ) -> Result<(Step, Vec<ContactEvent>), String> {
+        self.step_and_record(dt, Some(law))
+    }
+
+    fn step_and_record(
+        &mut self,
+        dt: f64,
+        law: Option<&SurfaceLaw<'_>>,
+    ) -> Result<(Step, Vec<ContactEvent>), String> {
         let time = self.time + dt;
         if !time.is_finite() || time <= self.time || !norm(self.gravity).is_finite() {
             return Err(
@@ -524,12 +584,13 @@ impl World {
             self.stats = SolverStats::default();
             self.cache.clear();
             self.time = time;
-            return Ok(Step {
+            let report = Step {
                 substeps: 1,
                 contacts: 0,
                 position_cap_hits: 0,
                 velocity_cap_hits: 0,
-            });
+            };
+            return Ok((report, Vec::new()));
         }
 
         let mut bodies = self.bodies.clone();
@@ -544,6 +605,9 @@ impl World {
             self.manifolds,
         );
         state.locate_impacts = self.locate_impacts;
+        state.mesh_corners = self.mesh_corners;
+        state.law = law;
+        state.time = self.time;
         let mut report = Step {
             contacts: solver::initial_contacts(&mut bodies, &pairs, &mut state)?,
             substeps: 0,
@@ -605,9 +669,11 @@ impl World {
             report.contacts += contacts;
             report.substeps += 1;
             remaining -= elapsed;
+            state.time += elapsed;
         }
         let stats = state.stats;
         let cache = std::mem::take(&mut state.cache);
+        let events = std::mem::take(&mut state.events);
         drop(state);
         self.pair_data = Some((pairs, pair_feature));
         self.stats = stats;
@@ -617,7 +683,7 @@ impl World {
         self.time = time;
         report.position_cap_hits = stats.position_cap_hits;
         report.velocity_cap_hits = stats.velocity_cap_hits;
-        Ok(report)
+        Ok((report, events))
     }
 }
 

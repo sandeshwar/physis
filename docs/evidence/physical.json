@@ -261,18 +261,21 @@
       "area": "Physical building blocks",
       "evidence_level": "E2",
       "review_status": "provisional",
-      "level_scope": "one piece (sphere, box or cylinder of a library material) on one flat floor against closed forms and series solutions: free fall, speed and energy loss of each bounce, sliding distance, sliding and resting on a slope, rolling at 5/7 g sin(theta), exponential cooling, and the temperature inside a ball, box and long cylinder; heat through the surface equals heat lost inside within 0.1 %; 40 random throws of boxes and cylinders leave under 0.1 % of the energy unexplained; missing friction and bounce values stop the run by name and assumed ones are marked in the report",
+      "level_scope": "pieces (sphere, box or cylinder of a library material), objects glued from them, and several objects on one flat floor, against closed forms and series solutions: free fall, speed and energy loss of each bounce, sliding distance, sliding and resting on a slope, rolling at 5/7 g sin(theta), exponential cooling, and the temperature inside a ball, box and long cylinder; heat through the surface equals heat lost inside within 0.1 %; 40 random throws of boxes and cylinders leave under 0.1 % of the energy unexplained; a bar cut in two and glued matches the whole bar in mass, balance point and inertia to rounding, in motion up to the first impact, and in heat given off within 1 %; heat through a glue layer matches the series for two halves of a bar and the exponential exchange of two well-conducting blocks; momentum of two colliding balls is kept; a box overhanging another falls past half its length; missing friction and bounce values stop the run by name and assumed ones are marked in the report",
       "formulation_doc": "docs/blocks.md",
       "tests": [
         "crates/physis-blocks/tests/one_piece.rs",
+        "crates/physis-blocks/tests/objects.rs",
+        "crates/physis-sim/tests/contact_events.rs",
+        "crates/physis-blocks/src/field.rs",
         "crates/physis-blocks/src/heat.rs",
         "crates/physis-blocks/src/shape.rs",
         "crates/physis-blocks/src/motion.rs"
       ],
-      "reproduce": "cargo test --locked -p physis-blocks && cargo run --locked --release -p physis-blocks --example one_piece",
-      "limitations": "One piece and one endless flat floor; no drag, heat into the floor, denting or breaking (listed in each report). Mechanical losses are measured from the change in motion, so the energy record exposes gains but not excessive losses. Cylinders touch the floor with 64 flat faces and slow down too soon when rolling. Restitution measured with small balls is also used for corners and edges. No comparison with experiments.",
+      "reproduce": "cargo test --locked -p physis-blocks && cargo test --locked -p physis-sim --test contact_events && cargo run --locked --release -p physis-blocks --example hammer",
+      "limitations": "Glue cannot break and joins flat sides only, one of which must cover the other; one endless flat floor; no drag, heat between touching objects, denting or breaking (listed in each report). The energy record exposes gains but not excessive losses. Objects wedged between others are slow to compute and can leave about 1 % of the energy unexplained. Cylinders touch the floor with 64 flat faces and slow down too soon when rolling. Restitution measured with small balls is also used for corners and edges. No comparison with experiments.",
       "owner": "C - Geometry, mesh generation and materials",
-      "next_work": "Connections and objects (ADR 0017 stage 3), which need the contact solver to report each contact; a round cylinder in the contact solver."
+      "next_work": "Breaking (ADR 0017 stage 4), which needs the peak force of a hit; a sourced record for a glue; a round cylinder in the contact solver."
     },
     {
       "id": "PM-16",

@@ -109,7 +109,7 @@ fn bounces_follow_the_restitution_and_stop() {
     ball.assume(PairProperty::Restitution, 0.7).unwrap();
     ball.advance(5.0).unwrap();
 
-    let mass = ball.piece().mass();
+    let mass = ball.object(0).mass();
     let mut speed = (2.0 * G).sqrt();
     let mut time = speed / G;
     for (index, hit) in ball.hits().iter().enumerate() {
@@ -149,7 +149,7 @@ fn a_sliding_block_stops_where_kinetic_friction_says() {
     let distance = 2.0 * 2.0 / (2.0 * 0.52 * G);
     assert_close(block.state().position[0], distance, 0.01 * distance);
     let energy = block.energy();
-    let motion = 0.5 * block.piece().mass() * 4.0;
+    let motion = 0.5 * block.object(0).mass() * 4.0;
     assert_close(energy.lost_in_contact, motion, 0.01 * motion);
     assert_close(energy.unexplained_motion(), 0.0, 0.01 * motion);
 }
@@ -327,7 +327,7 @@ fn a_steel_ball_cools_as_the_formula_says() {
     );
     assert_eq!(ball.temperature_at([0.0, 0.0, 0.06]), None);
     let energy = ball.energy();
-    let heat = ball.piece().mass() * 490.0 * (373.15 - expected);
+    let heat = ball.object(0).mass() * 490.0 * (373.15 - expected);
     assert_close(energy.heat_to_air, heat, 1e-6 * heat);
 }
 

@@ -381,7 +381,13 @@ impl Manifold {
     }
 }
 
-pub(super) fn contacts(solids: &[Arc<Solid>; 2], a: &Body, b: &Body) -> Result<Vec<Point>, String> {
+// Features that are up to `reach` apart also count once the solids touch.
+pub(super) fn contacts(
+    solids: &[Arc<Solid>; 2],
+    a: &Body,
+    b: &Body,
+    reach: f64,
+) -> Result<Vec<Point>, String> {
     let a = Pose::new(&solids[0], a)?;
     let b = Pose::new(&solids[1], b)?;
     let tol = 128. * f64::EPSILON * a.solid.span.max(b.solid.span);
@@ -389,7 +395,7 @@ pub(super) fn contacts(solids: &[Arc<Solid>; 2], a: &Body, b: &Body) -> Result<V
     // after establishing a true boundary intersection. Otherwise a tiny
     // residual tilt from a previous impact can select just one end of a
     // line of simultaneous contacts on the next bounce.
-    let near = tol * 1024.;
+    let near = (tol * 1024.).max(reach);
     let mut set = Manifold {
         tol: near,
         minimum: f64::INFINITY,
