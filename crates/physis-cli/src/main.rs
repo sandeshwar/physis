@@ -356,6 +356,13 @@ enum MaterialsCommand {
         #[arg(long, value_name = "K")]
         temperature: Option<f64>,
     },
+    /// Show friction and bounce for two builtin materials in contact
+    Pair {
+        /// Material id, for example `structural_steel`
+        first: String,
+        /// Material id of the other side; the order does not matter
+        second: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -742,6 +749,7 @@ fn materials_command(command: &MaterialsCommand) -> u8 {
     match command {
         MaterialsCommand::List => materials_list(),
         MaterialsCommand::Show { id, temperature } => materials_show(id, *temperature),
+        MaterialsCommand::Pair { first, second } => materials_pair(first, second),
     }
 }
 
@@ -780,8 +788,10 @@ fn materials_list() -> u8 {
 }
 
 /// Shows one builtin material, optionally evaluating every property at
-/// a temperature with `property_at`. An out-of-range temperature (or an
-/// unknown id) exits with status 2 before anything is printed.
+/// a temperature with `property_at`. A temperature outside the record's
+/// range (or an unknown id) exits with status 2 before anything is
+/// printed. A property that is only known in a narrower range is reported
+/// as not known at that temperature.
 fn materials_show(id: &str, temperature: Option<f64>) -> u8 {
     let library = match builtin_materials() {
         Ok(library) => library,
@@ -794,22 +804,12 @@ fn materials_show(id: &str, temperature: Option<f64>) -> u8 {
             return 2;
         }
     };
-    let evaluated = match temperature {
-        Some(temp_k) => {
-            let mut values = Vec::with_capacity(record.properties.len());
-            for property in &record.properties {
-                match record.property_at(&property.name, temp_k) {
-                    Ok(value) => values.push(value),
-                    Err(error) => {
-                        eprintln!("error: {error}");
-                        return 2;
-                    }
-                }
-            }
-            Some(values)
-        }
-        None => None,
-    };
+    if let Some(temp_k) = temperature
+        && let Err(error) = record.validate_at(temp_k, record.min_pressure_pa)
+    {
+        eprintln!("error: {error}");
+        return 2;
+    }
     println!("id: {}", record.id);
     println!("name: {}", record.name);
     println!("class: {}", record.class.as_str());
@@ -825,14 +825,64 @@ fn materials_show(id: &str, temperature: Option<f64>) -> u8 {
         println!("temperature_k: {temp_k}");
     }
     println!("properties:");
-    for (index, property) in record.properties.iter().enumerate() {
-        let value = evaluated
-            .as_ref()
-            .map_or(property.value, |values| values[index]);
-        if property.unit.is_empty() {
-            println!("{}: {value}", property.name);
-        } else {
-            println!("{}: {value} {}", property.name, property.unit);
+    for property in &record.properties {
+        let value = match temperature {
+            None => property.value,
+            Some(temp_k) => match record.property_at(&property.name, temp_k) {
+                Ok(value) => value,
+                Err(error) => {
+                    println!("{}: not known ({error})", property.name);
+                    continue;
+                }
+            },
+        };
+        println!("{}: {value} {}", property.name, property.unit);
+        if !property.source.is_empty() {
+            println!("  spread: {} {}", property.uncertainty, property.unit);
+            if let Some((min, max)) = property.temp_range_k {
+                println!("  valid: {min} to {max} K");
+            }
+            println!("  source: {}", property.source);
+        }
+    }
+    0
+}
+
+/// Shows the friction and bounce values of two builtin materials, naming
+/// each value the library does not have. Unknown ids exit with status 2.
+fn materials_pair(first: &str, second: &str) -> u8 {
+    use physis_materials::pairs::{PairLibrary, PairProperty};
+    let library = match builtin_materials() {
+        Ok(library) => library,
+        Err(status) => return status,
+    };
+    for id in [first, second] {
+        if let Err(error) = library.get(id) {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    }
+    let pairs = match PairLibrary::builtin() {
+        Ok(pairs) => pairs,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
+        }
+    };
+    println!("pair: {first} + {second}");
+    for property in PairProperty::ALL {
+        let name = property.as_str();
+        match pairs.require(first, second, property) {
+            Ok(entry) => {
+                println!("{name}: {}", entry.value);
+                println!("  spread: {}", entry.uncertainty);
+                if let Some((min, max)) = entry.speed_range_m_s {
+                    println!("  valid: {min} to {max} m/s");
+                }
+                println!("  conditions: {}", entry.conditions);
+                println!("  source: {}", entry.source);
+            }
+            Err(_) => println!("{name}: missing"),
         }
     }
     0

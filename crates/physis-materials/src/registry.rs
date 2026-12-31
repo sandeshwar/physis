@@ -13,8 +13,11 @@
 //! temp_coeff2_per_k2, which the writer always emits. For backward
 //! compatibility the parser accepts a missing temp_coeff2_per_k2 key
 //! and defaults it to 0.0, so registries written before the quadratic
-//! coefficient was added (which have no such key) still parse; every
-//! other property key remains required.
+//! coefficient was added (which have no such key) still parse. The keys
+//! source and temp_range_k ([min, max] in kelvin) of a property are
+//! optional too, and are written only when the property has them, so
+//! libraries that do not use them serialise as before. Every other
+//! property key remains required.
 //!
 //! Units are canonicalised through `physis-core` when a library is built:
 //! [`MaterialLibrary::new`] converts convertible non-SI property units
@@ -154,6 +157,13 @@ impl MaterialLibrary {
                 out.push_str(&property.uncertainty.to_string());
                 out.push_str(",\"temp_coeff_per_k\":");
                 out.push_str(&property.temp_coeff_per_k.to_string());
+                if !property.source.is_empty() {
+                    out.push_str(",\"source\":");
+                    escape_into(&mut out, &property.source);
+                }
+                if let Some((min, max)) = property.temp_range_k {
+                    out.push_str(&format!(",\"temp_range_k\":[{min},{max}]"));
+                }
                 out.push_str(",\"temp_coeff2_per_k2\":");
                 out.push_str(&property.temp_coeff2_per_k2.to_string());
                 out.push('}');
@@ -179,10 +189,10 @@ impl MaterialLibrary {
     /// Parse a library from JSON in the shape written by to_json.
     ///
     /// JSON whitespace between tokens and object keys in any order are
-    /// tolerated. With one backward-compatibility exception: a
-    /// property may omit temp_coeff2_per_k2 (as in registries written
-    /// before the quadratic coefficient existed), in which case it
-    /// defaults to 0.0. Unknown, missing (other than that key), or
+    /// tolerated. A property may omit temp_coeff2_per_k2 (as in
+    /// registries written before the quadratic coefficient existed), in
+    /// which case it defaults to 0.0, and source and temp_range_k, which
+    /// then stay unset. Unknown, missing (other than those keys), or
     /// duplicate keys, malformed or
     /// non-finite numbers, trailing characters, and unknown material
     /// classes are rejected with MaterialError::InvalidRecord; a
@@ -725,6 +735,8 @@ impl<'a> Scanner<'a> {
         let mut uncertainty: Option<f64> = None;
         let mut temp_coeff_per_k: Option<f64> = None;
         let mut temp_coeff2_per_k2: Option<f64> = None;
+        let mut source: Option<String> = None;
+        let mut temp_range_k: Option<(f64, f64)> = None;
         if !self.eat(b'}') {
             loop {
                 let key = self.parse_string()?;
@@ -774,6 +786,24 @@ impl<'a> Scanner<'a> {
                         let context = format!("{ctx}.temp_coeff2_per_k2");
                         temp_coeff2_per_k2 = Some(self.parse_f64(&context)?);
                     }
+                    "source" => {
+                        if source.is_some() {
+                            return Err(invalid(format!("duplicate key 'source' in {ctx}")));
+                        }
+                        source = Some(self.parse_string()?);
+                    }
+                    "temp_range_k" => {
+                        if temp_range_k.is_some() {
+                            return Err(invalid(format!("duplicate key 'temp_range_k' in {ctx}")));
+                        }
+                        let context = format!("{ctx}.temp_range_k");
+                        self.expect(b'[', &context)?;
+                        let min = self.parse_f64(&context)?;
+                        self.expect(b',', &context)?;
+                        let max = self.parse_f64(&context)?;
+                        self.expect(b']', &context)?;
+                        temp_range_k = Some((min, max));
+                    }
                     other => {
                         return Err(invalid(format!("unknown key '{other}' in {ctx}")));
                     }
@@ -798,6 +828,8 @@ impl<'a> Scanner<'a> {
             // quadratic coefficient existed have no temp_coeff2_per_k2
             // key; default it to the linear-only model.
             temp_coeff2_per_k2: temp_coeff2_per_k2.unwrap_or(0.0),
+            source: source.unwrap_or_default(),
+            temp_range_k,
         })
     }
 }
@@ -994,6 +1026,47 @@ mod tests {
             MaterialLibrary::new(expected_records).expect("zeroed-coefficient library builds");
         assert_eq!(parsed, expected);
         assert_ne!(parsed, original);
+    }
+
+    #[test]
+    fn property_source_and_range_are_optional_and_round_trip() {
+        let steel = steel_record();
+        let library = MaterialLibrary::new(vec![steel.clone()]).expect("steel library builds");
+        let json = library.to_json();
+        assert!(json.contains("\"temp_range_k\":[283.15,303.15]"), "{json}");
+        assert_eq!(MaterialLibrary::from_json(&json).unwrap(), library);
+
+        // Without them the keys are not written at all.
+        let mut plain = steel;
+        for property in &mut plain.properties {
+            property.source = String::new();
+            property.temp_range_k = None;
+        }
+        let plain = MaterialLibrary::new(vec![plain]).expect("plain library builds");
+        let plain_json = plain.to_json();
+        assert!(!plain_json.contains("temp_range_k"), "{plain_json}");
+        assert_eq!(plain_json.matches("\"source\"").count(), 1);
+        assert_eq!(MaterialLibrary::from_json(&plain_json).unwrap(), plain);
+
+        for (from, to) in [
+            ("[283.15,303.15]", "[303.15,283.15]"),
+            ("[283.15,303.15]", "[283.15]"),
+            (
+                "[283.15,303.15]",
+                "[283.15,303.15],\"temp_range_k\":[283.15,303.15]",
+            ),
+            ("[283.15,303.15]", "[283.15,303.15],\"source\":\"twice\""),
+        ] {
+            let broken = json.replacen(from, to, 1);
+            assert_ne!(broken, json);
+            assert!(
+                matches!(
+                    MaterialLibrary::from_json(&broken),
+                    Err(MaterialError::InvalidRecord(_))
+                ),
+                "accepted {to}"
+            );
+        }
     }
 
     #[test]

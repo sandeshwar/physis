@@ -105,6 +105,45 @@ fn materials_show_temperature_out_of_range_errors() {
 }
 
 #[test]
+fn materials_show_names_values_not_known_at_a_temperature() {
+    let out = invoke(&[
+        "materials",
+        "show",
+        "structural_steel",
+        "--temperature",
+        "600",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(report.contains("density: 7850 kg/m^3"), "{report}");
+    assert!(report.contains("yield_strength: not known"), "{report}");
+
+    let out = invoke(&["materials", "show", "structural_steel"]);
+    let report = stdout(&out);
+    assert!(
+        report.contains("yield_strength: 355000000 Pa\n  spread: 60000000 Pa"),
+        "{report}"
+    );
+    assert!(report.contains("EN 10025-2"), "{report}");
+}
+
+#[test]
+fn materials_pair_reports_values_and_names_missing_ones() {
+    let out = invoke(&["materials", "pair", "structural_steel", "oak_along_grain"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert!(
+        report.contains("static_friction: 0.4\n  spread: 0.2"),
+        "{report}"
+    );
+    assert!(report.contains("restitution: missing"), "{report}");
+
+    let out = invoke(&["materials", "pair", "structural_steel", "no_such_material"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("no_such_material"));
+}
+
+#[test]
 fn materials_show_unknown_id_errors() {
     let out = invoke(&["materials", "show", "no_such_material"]);
     assert!(!out.status.success(), "unknown id unexpectedly accepted");

@@ -23,12 +23,14 @@
 //! applies that conversion before validation. [`MaterialRecord::validate`]
 //! also enforces physical admissibility: positive density and specific
 //! heat, non-negative conductivity and viscosity, positive elastic
-//! moduli, a Poisson ratio in `(-1, 0.5)`, positive absolute temperature
+//! moduli, strengths and fracture toughness, a Poisson ratio in `(-1, 0.5)`, positive absolute temperature
 //! bounds and non-negative absolute pressure bounds. The
 //! [`builtin_library`] function returns the shipped dataset: at least
-//! one material per class, each at revision 1, with typical published
-//! handbook values and a source string naming the kind of reference the
-//! values were taken from. Uncertainties in the builtin data are typical
+//! one material per class, with typical published handbook values and a
+//! source string naming the kind of reference the values were taken from.
+//! Strength and toughness values carry their own [`Property::source`] and
+//! [`Property::temp_range_k`]; where no published value with a spread was
+//! found, the property is absent and [`MaterialRecord::require`] names it. Uncertainties in the builtin data are typical
 //! spreads across grades and sources, not standard uncertainties of a
 //! single measurement.
 
@@ -39,6 +41,13 @@ use physis_core::{Unit, parse_unit};
 
 /// Reference temperature at which all property values are nominal, in kelvin.
 pub const REFERENCE_TEMP_K: f64 = 293.15;
+
+/// Temperature range, in kelvin, given to builtin values that were measured
+/// at room temperature only: 10 to 30 degrees Celsius.
+///
+/// The width is a choice of this library, not a published limit. It keeps a
+/// strength measured at 20 degrees Celsius from being used at, say, 600 K.
+pub const ROOM_TEMP_RANGE_K: (f64, f64) = (283.15, 303.15);
 
 /// Broad physical class of a material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +158,13 @@ pub struct Property {
     /// (both linear and quadratic), fitted over their complete applicable
     /// temperature ranges.
     pub temp_coeff2_per_k2: f64,
+    /// Where this value comes from. Empty when
+    /// [`MaterialRecord::source`] covers it; see
+    /// [`MaterialRecord::source_of`].
+    pub source: String,
+    /// Inclusive temperature range in kelvin in which this value may be
+    /// used, when that is narrower than the range of the whole record.
+    pub temp_range_k: Option<(f64, f64)>,
 }
 
 /// Errors produced by material record lookup, validation, and registries.
@@ -159,6 +175,14 @@ pub enum MaterialError {
     /// For property lookup the payload is the requested property name.
     /// For registry lookup the payload is the requested material id.
     NotFound(String),
+    /// A calculation needs a property that the material, or the pair of
+    /// materials, does not have.
+    MissingProperty {
+        /// Material id, or both ids as `first + second` for a pair.
+        material: String,
+        /// Name of the property that is needed.
+        property: String,
+    },
     /// A value lies outside the applicable range of a material record.
     OutOfApplicableRange {
         /// Id of the material record whose range was violated.
@@ -192,6 +216,10 @@ impl fmt::Display for MaterialError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(name) => write!(f, "material property not found: {name}"),
+            Self::MissingProperty { material, property } => write!(
+                f,
+                "material {material} has no {property}, which this calculation needs"
+            ),
             Self::OutOfApplicableRange {
                 material,
                 what,
@@ -255,6 +283,47 @@ impl MaterialRecord {
             .find(|property| property.name == name)
     }
 
+    /// Look up a property that a calculation cannot do without.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MaterialError::MissingProperty`] naming this material and
+    /// the property when the record does not have it.
+    pub fn require(&self, name: &str) -> Result<&Property, MaterialError> {
+        self.property(name)
+            .ok_or_else(|| MaterialError::MissingProperty {
+                material: self.id.clone(),
+                property: name.to_string(),
+            })
+    }
+
+    /// Value at `temp_k` of a property that a calculation cannot do
+    /// without: [`MaterialRecord::require`] followed by
+    /// [`MaterialRecord::property_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MaterialError::MissingProperty`] when the record does not
+    /// have the property, and otherwise the errors of
+    /// [`MaterialRecord::property_at`].
+    pub fn require_at(&self, name: &str, temp_k: f64) -> Result<f64, MaterialError> {
+        self.require(name)?;
+        self.property_at(name, temp_k)
+    }
+
+    /// Source of a property value: its own source if it has one, otherwise
+    /// the source of the record. `None` when the property is absent.
+    #[must_use]
+    pub fn source_of(&self, name: &str) -> Option<&str> {
+        self.property(name).map(|property| {
+            if property.source.trim().is_empty() {
+                self.source.as_str()
+            } else {
+                property.source.as_str()
+            }
+        })
+    }
+
     /// Value of a property at `temp_k` under the quadratic temperature
     /// model `value * (1 + c1 * dT + c2 * dT^2)` with `dT = temp_k -
     /// REFERENCE_TEMP_K`, `c1 = temp_coeff_per_k`, and
@@ -264,7 +333,9 @@ impl MaterialRecord {
     /// `temperature` when `temp_k` is outside the inclusive applicable
     /// temperature range (including non-finite temperatures), and
     /// [`MaterialError::NotFound`] when the record has no property with
-    /// the requested name. The temperature range is checked first.
+    /// the requested name. The temperature range is checked first. A
+    /// property with its own [`Property::temp_range_k`] is then checked
+    /// against that range, with `what` set to `temperature for <name>`.
     ///
     /// # Errors
     ///
@@ -274,6 +345,9 @@ impl MaterialRecord {
         let property = self
             .property(name)
             .ok_or_else(|| MaterialError::NotFound(name.to_string()))?;
+        if let Some((min, max)) = property.temp_range_k {
+            self.check_range(&format!("temperature for {name}"), temp_k, min, max)?;
+        }
         let dt = temp_k - REFERENCE_TEMP_K;
         Ok(property.value
             * (1.0 + property.temp_coeff_per_k * dt + property.temp_coeff2_per_k2 * dt * dt))
@@ -301,7 +375,8 @@ impl MaterialRecord {
     /// Known property names are converted to fixed canonical units:
     /// `density` to `kg/m^3`, `specific_heat` to `J/(kg*K)`,
     /// `thermal_conductivity` to `W/(m*K)`, `viscosity` to `Pa*s`,
-    /// `youngs_modulus`, `bulk_modulus` and `shear_modulus` to `Pa`,
+    /// `youngs_modulus`, `bulk_modulus`, `shear_modulus` and the four
+    /// strengths to `Pa`, `fracture_toughness` to `Pa*m^(1/2)`,
     /// `thermal_expansion` to `1/K`, and `poisson_ratio` to `-`
     /// (dimensionless). `value` and `uncertainty` are scaled by the
     /// conversion factor computed by `physis-core`; relative temperature
@@ -343,8 +418,10 @@ impl MaterialRecord {
     ///   ends of the applicable temperature range and at any interior
     ///   turning point of a quadratic temperature model: density > 0,
     ///   specific heat > 0, thermal conductivity >= 0, viscosity >= 0,
-    ///   Young's/bulk/shear modulus > 0, and Poisson ratio strictly between
-    ///   -1 and 0.5.
+    ///   Young's/bulk/shear modulus > 0, yield/tensile/compressive/flexural
+    ///   strength > 0, fracture toughness > 0, and Poisson ratio strictly
+    ///   between -1 and 0.5. A property with its own temperature range is
+    ///   checked over that range, which must lie inside the record's range.
     ///
     /// # Errors
     ///
@@ -436,6 +513,10 @@ fn canonical_unit_for(property: &str) -> Option<&'static str> {
         "thermal_conductivity" => Some("W/(m*K)"),
         "viscosity" => Some("Pa*s"),
         "youngs_modulus" | "bulk_modulus" | "shear_modulus" => Some("Pa"),
+        "yield_strength" | "tensile_strength" | "compressive_strength" | "flexural_strength" => {
+            Some("Pa")
+        }
+        "fracture_toughness" => Some("Pa*m^(1/2)"),
         "thermal_expansion" => Some("1/K"),
         "poisson_ratio" => Some("-"),
         _ => None,
@@ -510,6 +591,10 @@ fn check_property_value(name: &str, value: f64, location: &str) -> Result<(), St
         "density" | "specific_heat" => value > 0.0,
         "thermal_conductivity" | "viscosity" => value >= 0.0,
         "youngs_modulus" | "bulk_modulus" | "shear_modulus" => value > 0.0,
+        "yield_strength" | "tensile_strength" | "compressive_strength" | "flexural_strength" => {
+            value > 0.0
+        }
+        "fracture_toughness" => value > 0.0,
         "poisson_ratio" => value > -1.0 && value < 0.5,
         _ => return Ok(()),
     };
@@ -584,6 +669,18 @@ fn validate_property(
             property.name
         )));
     }
+    let (min_temp_k, max_temp_k) = match property.temp_range_k {
+        None => (min_temp_k, max_temp_k),
+        Some((min, max)) => {
+            // Written so that a NaN bound is rejected as well.
+            if !(min_temp_k <= min && min <= max && max <= max_temp_k) {
+                return Err(bad(format!(
+                    "temperature range [{min}, {max}] must be ordered and lie inside the range [{min_temp_k}, {max_temp_k}] of the material"
+                )));
+            }
+            (min, max)
+        }
+    };
     check_property_value(
         &property.name,
         property.value,
@@ -641,13 +738,37 @@ fn prop_quadratic(
         uncertainty,
         temp_coeff_per_k,
         temp_coeff2_per_k2,
+        source: String::new(),
+        temp_range_k: None,
+    }
+}
+
+/// A value measured at room temperature, with its own source.
+fn measured(name: &str, value: f64, unit: &str, uncertainty: f64, source: &str) -> Property {
+    measured_over(name, value, unit, uncertainty, source, ROOM_TEMP_RANGE_K)
+}
+
+/// A value measured over `temp_range_k`, with its own source.
+fn measured_over(
+    name: &str,
+    value: f64,
+    unit: &str,
+    uncertainty: f64,
+    source: &str,
+    temp_range_k: (f64, f64),
+) -> Property {
+    Property {
+        source: source.to_string(),
+        temp_range_k: Some(temp_range_k),
+        ..prop(name, value, unit, uncertainty, 0.0)
     }
 }
 
 /// The builtin material library shipped with this crate.
 ///
 /// The library contains at least one material per [`MaterialClass`] (20
-/// records in total), each at revision 1. Values are typical published
+/// records in total). A record starts at revision 1; those that gained
+/// strength or toughness values are at revision 2. Values are typical published
 /// handbook values nominal at [`REFERENCE_TEMP_K`]; the `source` field of
 /// each record names the kind of reference the values come from.
 /// `uncertainty` fields are typical spreads across grades, compositions,
@@ -677,6 +798,13 @@ fn prop_quadratic(
 /// inside its applicable range, which is a deliberate simplification of
 /// this dataset rather than a physical claim.
 ///
+/// Strength and toughness values are the exception to the single source and
+/// range per record: each names its own source, and each is valid only in the
+/// temperature range where it was measured. Their spread is the range found
+/// across the named sources, products or specimens. A property is left out
+/// when no published value with a spread was found; `docs/materials.md` lists
+/// what is missing and why.
+///
 /// Applicable ranges are deliberately conservative statements of where
 /// the typical values remain representative. Pressure ranges for solids
 /// are wide hydrostatic bounds, not strength limits.
@@ -687,7 +815,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "structural_steel".to_string(),
             name: "Structural steel".to_string(),
             class: MaterialClass::Metal,
-            revision: 1,
+            revision: 2,
             source: "Callister and Rethwisch, Materials Science and Engineering: An Introduction, typical mild steel values; see also Ashby and Jones, Engineering Materials".to_string(),
             properties: vec![
                 prop("density", 7850.0, "kg/m^3", 50.0, 0.0),
@@ -696,6 +824,8 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 50.0, "W/(m*K)", 5.0, 0.0),
                 prop("specific_heat", 490.0, "J/(kg*K)", 20.0, 0.0),
                 prop("thermal_expansion", 12.0e-6, "1/K", 1.0e-6, 0.0),
+                measured("yield_strength", 355.0e6, "Pa", 60.0e6, "Guaranteed minimum for grade S355 in EN 10025-2 as listed by ArcelorMittal Constructalia: 355 MPa up to 16 mm thick, falling to 295 MPa at 120 mm; the spread is that fall, and real steel is usually stronger"),
+                measured("tensile_strength", 550.0e6, "Pa", 80.0e6, "Permitted range 470 to 630 MPa for grade S355 in EN 10025-2, up to 100 mm thick, as listed by ArcelorMittal Constructalia"),
             ],
             min_temp_k: 200.0,
             max_temp_k: 800.0,
@@ -708,7 +838,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "aluminium_alloy".to_string(),
             name: "Aluminium alloy".to_string(),
             class: MaterialClass::Metal,
-            revision: 1,
+            revision: 2,
             source: "Callister and Rethwisch, Materials Science and Engineering: An Introduction, typical aluminium alloy (2024/6061 class) values".to_string(),
             properties: vec![
                 prop("density", 2700.0, "kg/m^3", 30.0, 0.0),
@@ -717,19 +847,21 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 167.0, "W/(m*K)", 10.0, 0.0),
                 prop("specific_heat", 900.0, "J/(kg*K)", 30.0, 0.0),
                 prop("thermal_expansion", 23.0e-6, "1/K", 1.0e-6, 0.0),
+                measured("yield_strength", 276.0e6, "Pa", 21.0e6, "6061-T6: 276 MPa typical (Aerospace Specification Metals data sheet, Aluminum Association value); the spread reaches the 255 MPa in Hibbeler, Mechanics of Materials"),
+                measured("tensile_strength", 310.0e6, "Pa", 20.0e6, "6061-T6: 310 MPa typical (Aerospace Specification Metals data sheet, Aluminum Association value); the spread reaches the 290 MPa in Hibbeler, Mechanics of Materials"),
             ],
             min_temp_k: 200.0,
             max_temp_k: 600.0,
             min_pressure_pa: 0.0,
             max_pressure_pa: 5.0e8,
             constitutive: "linear_elastic_isotropic".to_string(),
-            notes: "Typical precipitation-hardened aluminium alloy. Upper temperature bound reflects loss of temper in common alloys, well below melting.".to_string(),
+            notes: "Typical precipitation-hardened aluminium alloy. Strengths are for 6061-T6; other alloys and tempers differ widely. Upper temperature bound reflects loss of temper in common alloys, well below melting.".to_string(),
         },
         MaterialRecord {
             id: "concrete_c30".to_string(),
             name: "Concrete C30".to_string(),
             class: MaterialClass::Concrete,
-            revision: 1,
+            revision: 2,
             source: "EN 1992-1-1 typical properties for class C30 concrete and standard textbook values".to_string(),
             properties: vec![
                 prop("density", 2400.0, "kg/m^3", 100.0, 0.0),
@@ -738,19 +870,21 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 1.4, "W/(m*K)", 0.3, 0.0),
                 prop("specific_heat", 880.0, "J/(kg*K)", 80.0, 0.0),
                 prop("thermal_expansion", 10.0e-6, "1/K", 2.0e-6, 0.0),
+                measured("compressive_strength", 38.0e6, "Pa", 8.0e6, "EN 1992-1-1 Table 3.1, mean cylinder strength of C30/37 at 28 days; the spread reaches the 30 MPa that 95 % of the concrete exceeds"),
+                measured("tensile_strength", 2.9e6, "Pa", 0.9e6, "EN 1992-1-1 Table 3.1, mean axial tensile strength of C30/37; the spread covers the 5 % and 95 % limits, 2.0 and 3.8 MPa"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 600.0,
             min_pressure_pa: 0.0,
             max_pressure_pa: 1.0e8,
             constitutive: "linear_elastic_isotropic".to_string(),
-            notes: "Uncracked, pre-cracking elastic response only. Moisture state and aggregate type shift density and conductivity noticeably.".to_string(),
+            notes: "The elastic values describe uncracked concrete. Tension failure starts at about a thirteenth of the compressive strength. Moisture state and aggregate type shift density and conductivity noticeably.".to_string(),
         },
         MaterialRecord {
             id: "clay_brick".to_string(),
             name: "Fired clay brick".to_string(),
             class: MaterialClass::Masonry,
-            revision: 1,
+            revision: 2,
             source: "Typical fired clay brick values from materials handbooks such as Ashby and Jones, Engineering Materials; wide variation between brick types is normal".to_string(),
             properties: vec![
                 prop("density", 1800.0, "kg/m^3", 200.0, 0.0),
@@ -758,6 +892,8 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("poisson_ratio", 0.15, "-", 0.05, 0.0),
                 prop("thermal_conductivity", 0.7, "W/(m*K)", 0.2, 0.0),
                 prop("specific_heat", 840.0, "J/(kg*K)", 80.0, 0.0),
+                measured("compressive_strength", 26.5e6, "Pa", 17.6e6, "Middle of two tests on solid fired clay bricks: 9.0 MPa (Materials and Structures 2020, doi 10.1617/s11527-020-01493-w) and 44.1 MPa (Materials 2021, PMC8585325); the spread covers both"),
+                measured("flexural_strength", 2.4e6, "Pa", 0.85e6, "Middle of the same two tests: 1.55 MPa (doi 10.1617/s11527-020-01493-w) and 3.2 MPa (PMC8585325); the spread covers both"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 1000.0,
@@ -770,7 +906,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "oak_along_grain".to_string(),
             name: "Oak along grain".to_string(),
             class: MaterialClass::Wood,
-            revision: 1,
+            revision: 2,
             source: "USDA Wood Handbook typical oak properties along the grain".to_string(),
             properties: vec![
                 prop("density", 720.0, "kg/m^3", 80.0, 0.0),
@@ -778,6 +914,9 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("poisson_ratio", 0.40, "-", 0.10, 0.0),
                 prop("thermal_conductivity", 0.17, "W/(m*K)", 0.03, 0.0),
                 prop("specific_heat", 1600.0, "J/(kg*K)", 200.0, 0.0),
+                measured("flexural_strength", 99.0e6, "Pa", 15.8e6, "USDA Wood Handbook FPL-GTR-190, Table 5-3a, northern red oak at 12 % moisture, modulus of rupture; spread is the 16 % variation of Table 5-6"),
+                measured("compressive_strength", 46.6e6, "Pa", 8.4e6, "USDA Wood Handbook FPL-GTR-190, Table 5-3a, northern red oak at 12 % moisture, parallel to the grain; spread is the 18 % variation of Table 5-6"),
+                measured("tensile_strength", 95.0e6, "Pa", 24.0e6, "USDA Wood Handbook FPL-GTR-190, Table 5-7, parallel to the grain, middle of overcup oak (77.9 MPa) and pin oak (112.4 MPa); spread is the 25 % variation of Table 5-6"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 450.0,
@@ -808,7 +947,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "granite".to_string(),
             name: "Granite".to_string(),
             class: MaterialClass::Rock,
-            revision: 1,
+            revision: 2,
             source: "Typical granite values from rock mechanics and engineering geology handbooks".to_string(),
             properties: vec![
                 prop("density", 2700.0, "kg/m^3", 100.0, 0.0),
@@ -817,6 +956,9 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 2.8, "W/(m*K)", 0.5, 0.0),
                 prop("specific_heat", 790.0, "J/(kg*K)", 80.0, 0.0),
                 prop("thermal_expansion", 8.0e-6, "1/K", 2.0e-6, 0.0),
+                measured("compressive_strength", 145.5e6, "Pa", 32.0e6, "Middle of 113.6 MPa for fresh Malaysian granite (Sains Malaysiana 41, 193, 2012) and 177.4 MPa for G603 granite at the fastest loading (Advances in Geosciences 62, 11, 2023); the spread covers both"),
+                measured("tensile_strength", 10.2e6, "Pa", 1.6e6, "Brazilian tests on G603 granite, 8.6 to 11.8 MPa from slow to fast loading (Advances in Geosciences 62, 11, 2023); 8.8 MPa for fresh Malaysian granite lies inside (Sains Malaysiana 41, 193, 2012)"),
+                measured("fracture_toughness", 1.5e6, "Pa*m^(1/2)", 0.4e6, "Barre granite, 1.14 to 1.89 MPa m^(1/2) depending on crack direction (Nasseri, Mohanty and Young 2006, doi 10.1007/s00024-006-0064-8)"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 800.0,
@@ -881,7 +1023,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "soda_lime_glass".to_string(),
             name: "Soda-lime glass".to_string(),
             class: MaterialClass::Glass,
-            revision: 1,
+            revision: 2,
             source: "Typical soda-lime glass values from materials handbooks (Callister and Rethwisch typical glasses)".to_string(),
             properties: vec![
                 prop("density", 2500.0, "kg/m^3", 50.0, 0.0),
@@ -890,19 +1032,20 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 1.0, "W/(m*K)", 0.1, 0.0),
                 prop("specific_heat", 840.0, "J/(kg*K)", 60.0, 0.0),
                 prop("thermal_expansion", 9.0e-6, "1/K", 1.0e-6, 0.0),
+                measured("fracture_toughness", 0.75e6, "Pa*m^(1/2)", 0.05e6, "Quinn and Swab, Fracture toughness of glasses as measured by the SCF and SEPB methods (2017): 0.75 MPa m^(1/2) in room air; the spread covers the standard deviations of the methods compared there"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 750.0,
             min_pressure_pa: 0.0,
             max_pressure_pa: 1.0e8,
             constitutive: "linear_elastic_isotropic".to_string(),
-            notes: "Upper bound stays below the glass transition region where elastic behaviour gives way to viscous flow.".to_string(),
+            notes: "Upper bound stays below the glass transition region where elastic behaviour gives way to viscous flow. No strength is given because it depends on surface scratches and on the area under load; use the fracture toughness with a scratch depth.".to_string(),
         },
         MaterialRecord {
             id: "alumina_ceramic".to_string(),
             name: "Alumina ceramic".to_string(),
             class: MaterialClass::Ceramic,
-            revision: 1,
+            revision: 2,
             source: "Callister and Rethwisch and ceramic handbooks, typical high-purity polycrystalline alumina values".to_string(),
             properties: vec![
                 prop("density", 3900.0, "kg/m^3", 100.0, 0.0),
@@ -911,6 +1054,10 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 30.0, "W/(m*K)", 5.0, 0.0),
                 prop("specific_heat", 880.0, "J/(kg*K)", 40.0, 0.0),
                 prop("thermal_expansion", 8.0e-6, "1/K", 1.0e-6, 0.0),
+                measured_over("flexural_strength", 380.0e6, "Pa", 50.0e6, "NIST property data summary for sintered alumina of at least 99.5 % purity (Munro, J. Am. Ceram. Soc. 80, 1919, 1997), with its stated uncertainty; 375 MPa at 773 K", (283.15, 773.15)),
+                measured_over("tensile_strength", 267.0e6, "Pa", 30.0e6, "NIST property data summary for sintered alumina of at least 99.5 % purity (Munro, J. Am. Ceram. Soc. 80, 1919, 1997), with its stated uncertainty; 267 MPa at 773 K", (283.15, 773.15)),
+                measured("compressive_strength", 3.0e9, "Pa", 0.5e9, "NIST property data summary for sintered alumina of at least 99.5 % purity (Munro, J. Am. Ceram. Soc. 80, 1919, 1997), with its stated uncertainty"),
+                measured_over("fracture_toughness", 3.5e6, "Pa*m^(1/2)", 0.5e6, "NIST property data summary for sintered alumina of at least 99.5 % purity (Munro, J. Am. Ceram. Soc. 80, 1919, 1997), with its stated uncertainty; 3.0 MPa m^(1/2) at 773 K", (283.15, 773.15)),
             ],
             min_temp_k: 200.0,
             max_temp_k: 1200.0,
@@ -923,7 +1070,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "pmma".to_string(),
             name: "PMMA acrylic".to_string(),
             class: MaterialClass::Polymer,
-            revision: 1,
+            revision: 2,
             source: "Callister and Rethwisch typical PMMA values and polymer handbook data".to_string(),
             properties: vec![
                 prop("density", 1180.0, "kg/m^3", 20.0, 0.0),
@@ -932,6 +1079,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 0.19, "W/(m*K)", 0.03, 0.0),
                 prop("specific_heat", 1460.0, "J/(kg*K)", 100.0, 0.0),
                 prop("thermal_expansion", 70.0e-6, "1/K", 10.0e-6, 0.0),
+                measured("tensile_strength", 75.0e6, "Pa", 5.0e6, "71 MPa (MakeItFrom, PMMA) to 80 MPa (Professional Plastics, Mechanical Properties of Plastic Materials)"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 380.0,
@@ -964,7 +1112,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "silicon".to_string(),
             name: "Silicon".to_string(),
             class: MaterialClass::Semiconductor,
-            revision: 1,
+            revision: 2,
             source: "Typical single-crystal silicon room-temperature values from semiconductor handbooks".to_string(),
             properties: vec![
                 prop("density", 2329.0, "kg/m^3", 5.0, 0.0),
@@ -973,6 +1121,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 148.0, "W/(m*K)", 10.0, 0.0),
                 prop("specific_heat", 700.0, "J/(kg*K)", 20.0, 0.0),
                 prop("thermal_expansion", 2.6e-6, "1/K", 0.3e-6, 0.0),
+                measured("fracture_toughness", 1.0e6, "Pa*m^(1/2)", 0.2e6, "Single crystal, 0.82 (NASA, ntrs 19800047921) to 1.18 MPa m^(1/2) (IEEJ Trans. SM 125, 307, 2005), depending on crystal plane and method"),
             ],
             min_temp_k: 200.0,
             max_temp_k: 600.0,
@@ -985,7 +1134,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "stainless_steel_304".to_string(),
             name: "Stainless steel 304".to_string(),
             class: MaterialClass::Metal,
-            revision: 1,
+            revision: 2,
             source: "Callister and Rethwisch, Materials Science and Engineering: An Introduction, typical austenitic stainless steel (304) values; see also Ashby and Jones, Engineering Materials".to_string(),
             properties: vec![
                 prop("density", 7900.0, "kg/m^3", 50.0, 0.0),
@@ -993,6 +1142,8 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("poisson_ratio", 0.30, "-", 0.03, 0.0),
                 prop("thermal_conductivity", 16.0, "W/(m*K)", 1.0, 0.0),
                 prop("specific_heat", 500.0, "J/(kg*K)", 20.0, 0.0),
+                measured("yield_strength", 230.0e6, "Pa", 23.0e6, "Annealed 304: 230 MPa (MakeItFrom); the spread reaches the 207 MPa in Hibbeler, Mechanics of Materials"),
+                measured("tensile_strength", 580.0e6, "Pa", 63.0e6, "Annealed 304: 580 MPa (MakeItFrom); the spread reaches the 517 MPa in Hibbeler, Mechanics of Materials"),
             ],
             min_temp_k: 200.0,
             max_temp_k: 800.0,
@@ -1005,7 +1156,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "titanium_ti6al4v".to_string(),
             name: "Titanium Ti-6Al-4V".to_string(),
             class: MaterialClass::Metal,
-            revision: 1,
+            revision: 2,
             source: "Typical Ti-6Al-4V alloy values from metal handbooks such as Callister and Rethwisch, Materials Science and Engineering, and ASM handbook data for the alloy".to_string(),
             properties: vec![
                 prop("density", 4430.0, "kg/m^3", 30.0, 0.0),
@@ -1013,6 +1164,8 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("poisson_ratio", 0.34, "-", 0.03, 0.0),
                 prop("thermal_conductivity", 6.7, "W/(m*K)", 0.5, 0.0),
                 prop("specific_heat", 526.0, "J/(kg*K)", 20.0, 0.0),
+                measured("yield_strength", 910.0e6, "Pa", 55.0e6, "Annealed: 910 MPa (MakeItFrom); the spread reaches the 965 MPa measured by Lewis (ASTM STP28655S, 1976) and includes the 924 MPa in Hibbeler, Mechanics of Materials"),
+                measured("fracture_toughness", 49.0e6, "Pa*m^(1/2)", 7.0e6, "Annealed 25 mm plate, 42 to 56 MPa m^(1/2) depending on cooling rate (Lewis, Effect of Cooling Rate on Fracture Behavior of Mill-Annealed Ti-6Al-4V, ASTM STP28655S, 1976)"),
             ],
             min_temp_k: 200.0,
             max_temp_k: 750.0,
@@ -1025,7 +1178,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "copper_c110".to_string(),
             name: "Copper C110".to_string(),
             class: MaterialClass::Metal,
-            revision: 1,
+            revision: 2,
             source: "Typical electrolytic tough pitch copper (UNS C11000) values from metal handbooks such as Callister and Rethwisch and the Copper Development Association".to_string(),
             properties: vec![
                 prop("density", 8960.0, "kg/m^3", 50.0, 0.0),
@@ -1033,19 +1186,20 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("poisson_ratio", 0.34, "-", 0.03, 0.0),
                 prop("thermal_conductivity", 401.0, "W/(m*K)", 10.0, 0.0),
                 prop("specific_heat", 385.0, "J/(kg*K)", 10.0, 0.0),
+                measured("tensile_strength", 220.0e6, "Pa", 42.0e6, "Soft temper, 179 to 262 MPa (Aurubis C11000 data sheet); cold-worked copper is stronger, up to 400 MPa"),
             ],
             min_temp_k: 200.0,
             max_temp_k: 600.0,
             min_pressure_pa: 0.0,
             max_pressure_pa: 5.0e8,
             constitutive: "linear_elastic_isotropic".to_string(),
-            notes: "Typical oxygen-bearing high-conductivity copper (C11000). Annealed copper is soft and creeps readily, hence the conservative upper temperature bound; stiffness and conductivity vary modestly with cold work and impurities.".to_string(),
+            notes: "Typical oxygen-bearing high-conductivity copper (C11000). The tensile strength is for soft copper. Annealed copper is soft and creeps readily, hence the conservative upper temperature bound; stiffness and conductivity vary modestly with cold work and impurities.".to_string(),
         },
         MaterialRecord {
             id: "hdpe".to_string(),
             name: "HDPE".to_string(),
             class: MaterialClass::Polymer,
-            revision: 1,
+            revision: 2,
             source: "Typical high-density polyethylene values from polymer handbooks such as Callister and Rethwisch typical polymer data and Ashby and Jones, Engineering Materials".to_string(),
             properties: vec![
                 prop("density", 950.0, "kg/m^3", 20.0, 0.0),
@@ -1053,6 +1207,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("poisson_ratio", 0.42, "-", 0.04, 0.0),
                 prop("thermal_conductivity", 0.45, "W/(m*K)", 0.05, 0.0),
                 prop("specific_heat", 1900.0, "J/(kg*K)", 100.0, 0.0),
+                measured("tensile_strength", 27.5e6, "Pa", 12.5e6, "15 to 40 MPa across grades (Professional Plastics, Mechanical Properties of Plastic Materials); 24 MPa for unfilled HDPE (MakeItFrom) lies inside"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 350.0,
@@ -1065,7 +1220,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "polycarbonate".to_string(),
             name: "Polycarbonate".to_string(),
             class: MaterialClass::Polymer,
-            revision: 1,
+            revision: 2,
             source: "Typical polycarbonate values from polymer handbooks such as Callister and Rethwisch typical polymer data and Ashby and Jones, Engineering Materials".to_string(),
             properties: vec![
                 prop("density", 1200.0, "kg/m^3", 20.0, 0.0),
@@ -1073,6 +1228,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("poisson_ratio", 0.37, "-", 0.03, 0.0),
                 prop("thermal_conductivity", 0.20, "W/(m*K)", 0.03, 0.0),
                 prop("specific_heat", 1200.0, "J/(kg*K)", 100.0, 0.0),
+                measured("tensile_strength", 65.0e6, "Pa", 10.0e6, "55 to 75 MPa across grades (Professional Plastics, Mechanical Properties of Plastic Materials); 66 MPa for unfilled polycarbonate (MakeItFrom) lies inside"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 390.0,
@@ -1085,7 +1241,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "basalt".to_string(),
             name: "Basalt".to_string(),
             class: MaterialClass::Rock,
-            revision: 1,
+            revision: 2,
             source: "Typical basalt values from rock mechanics and engineering geology handbooks; intact-specimen properties".to_string(),
             properties: vec![
                 prop("density", 2900.0, "kg/m^3", 100.0, 0.0),
@@ -1093,6 +1249,9 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("poisson_ratio", 0.25, "-", 0.05, 0.0),
                 prop("thermal_conductivity", 1.8, "W/(m*K)", 0.3, 0.0),
                 prop("specific_heat", 840.0, "J/(kg*K)", 80.0, 0.0),
+                measured("compressive_strength", 280.0e6, "Pa", 199.0e6, "Hanford basalts, 81 to 479 MPa (compilation citing Schultz 1993 and 1995); vesicles and fractures cause most of the range"),
+                measured("tensile_strength", 18.5e6, "Pa", 7.5e6, "Hanford basalts, 11 to 26 MPa (compilation citing Schultz 1993 and 1995)"),
+                measured("fracture_toughness", 2.6e6, "Pa*m^(1/2)", 1.2e6, "Icelandic, Vesuvian and Etnean basalts, 1.4 to 3.8 MPa m^(1/2) (Balme and others, J. Volcanol. Geotherm. Res. 132, 159, 2004)"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 800.0,
@@ -1114,6 +1273,138 @@ mod tests {
             .into_iter()
             .find(|record| record.id == id)
             .unwrap_or_else(|| panic!("missing builtin material {id}"))
+    }
+
+    const MECHANICAL_LIMITS: [&str; 5] = [
+        "yield_strength",
+        "tensile_strength",
+        "compressive_strength",
+        "flexural_strength",
+        "fracture_toughness",
+    ];
+
+    #[test]
+    fn every_builtin_value_has_a_spread_and_a_source() {
+        for record in builtin_library() {
+            for property in &record.properties {
+                let name = &property.name;
+                assert!(property.uncertainty > 0.0, "{} {name}", record.id);
+                assert!(!record.source_of(name).unwrap().trim().is_empty());
+                if MECHANICAL_LIMITS.contains(&name.as_str()) {
+                    assert!(!property.source.is_empty(), "{} {name}", record.id);
+                    assert!(property.temp_range_k.is_some(), "{} {name}", record.id);
+                    assert!(property.uncertainty < property.value);
+                }
+            }
+        }
+        assert_eq!(by_id("granite").source_of("no_such_property"), None);
+    }
+
+    /// The gaps are listed in docs/materials.md with the reason for each.
+    #[test]
+    fn missing_strength_and_toughness_are_exactly_the_documented_gaps_and_are_named() {
+        let no_strength = [
+            "dry_soil",
+            "soda_lime_glass",
+            "cfrp_quasi_isotropic",
+            "silicon",
+        ];
+        let no_toughness = [
+            "structural_steel",
+            "aluminium_alloy",
+            "concrete_c30",
+            "clay_brick",
+            "oak_along_grain",
+            "dry_soil",
+            "pmma",
+            "cfrp_quasi_isotropic",
+            "stainless_steel_304",
+            "copper_c110",
+            "hdpe",
+            "polycarbonate",
+        ];
+        for record in builtin_library() {
+            if matches!(record.class, MaterialClass::Liquid | MaterialClass::Gas) {
+                continue;
+            }
+            let id = record.id.as_str();
+            let strength = MECHANICAL_LIMITS[..4]
+                .iter()
+                .any(|name| record.property(name).is_some());
+            assert_eq!(strength, !no_strength.contains(&id), "{id} strength");
+            let toughness = record.require("fracture_toughness");
+            if no_toughness.contains(&id) {
+                assert_eq!(
+                    toughness,
+                    Err(MaterialError::MissingProperty {
+                        material: id.to_string(),
+                        property: "fracture_toughness".to_string(),
+                    })
+                );
+            } else {
+                assert!(toughness.is_ok(), "{id} toughness");
+            }
+        }
+    }
+
+    #[test]
+    fn values_are_refused_outside_their_own_temperature_range() {
+        let steel = by_id("structural_steel");
+        assert_eq!(
+            steel.require_at("yield_strength", REFERENCE_TEMP_K),
+            Ok(355.0e6)
+        );
+        // 600 K is inside the record's range but not the strength's.
+        assert_eq!(steel.require_at("density", 600.0), Ok(7850.0));
+        assert_eq!(
+            steel.require_at("yield_strength", 600.0),
+            Err(MaterialError::OutOfApplicableRange {
+                material: "structural_steel".to_string(),
+                what: "temperature for yield_strength".to_string(),
+                value: 600.0,
+                min: ROOM_TEMP_RANGE_K.0,
+                max: ROOM_TEMP_RANGE_K.1,
+            })
+        );
+        // Alumina was measured at 773 K as well.
+        let alumina = by_id("alumina_ceramic");
+        assert_eq!(alumina.require_at("flexural_strength", 773.0), Ok(380.0e6));
+        assert!(alumina.require_at("compressive_strength", 773.0).is_err());
+    }
+
+    #[test]
+    fn strength_and_toughness_are_checked_and_converted() {
+        let mut record = by_id("titanium_ti6al4v");
+        let index = |record: &MaterialRecord, name: &str| {
+            record
+                .properties
+                .iter()
+                .position(|property| property.name == name)
+                .unwrap()
+        };
+        let toughness = index(&record, "fracture_toughness");
+        let strength = index(&record, "yield_strength");
+        record.properties[toughness].value = 49.0;
+        record.properties[toughness].uncertainty = 7.0;
+        record.properties[toughness].unit = "MPa*m^(1/2)".to_string();
+        record.canonicalize_units().unwrap();
+        assert!((record.properties[toughness].value / 49.0e6 - 1.0).abs() < 1.0e-12);
+        assert_eq!(record.properties[toughness].unit, "Pa*m^(1/2)");
+        record.validate().unwrap();
+
+        let mut wrong_unit = record.clone();
+        wrong_unit.properties[toughness].unit = "Pa".to_string();
+        assert!(wrong_unit.canonicalize_units().is_err());
+        for name in [toughness, strength] {
+            let mut zero = record.clone();
+            zero.properties[name].value = 0.0;
+            assert_invalid_with(&zero, "must be positive");
+        }
+        for range in [(303.0, 283.0), (100.0, 300.0), (f64::NAN, 300.0)] {
+            let mut bad_range = record.clone();
+            bad_range.properties[strength].temp_range_k = Some(range);
+            assert_invalid_with(&bad_range, "temperature range");
+        }
     }
 
     #[test]
@@ -1150,7 +1441,12 @@ mod tests {
         let mut ids = HashSet::new();
         for record in &library {
             record.validate().unwrap();
-            assert_eq!(record.revision, 1);
+            // Revision 2 added strength and toughness values.
+            let extended = record
+                .properties
+                .iter()
+                .any(|property| MECHANICAL_LIMITS.contains(&property.name.as_str()));
+            assert_eq!(record.revision, if extended { 2 } else { 1 });
             assert!(!record.source.is_empty());
             assert!(ids.insert(record.id.clone()), "duplicate id {}", record.id);
         }
@@ -1171,7 +1467,7 @@ mod tests {
         ] {
             let record = by_id(id);
             record.validate().unwrap();
-            assert_eq!(record.revision, 1);
+            assert_eq!(record.revision, 2);
             record.validate_at(REFERENCE_TEMP_K, 101_325.0).unwrap();
         }
         // Spot-check the headline values of the new records.
@@ -1429,6 +1725,8 @@ mod tests {
             uncertainty: 0.0,
             temp_coeff_per_k: 0.0,
             temp_coeff2_per_k2: 0.0,
+            source: String::new(),
+            temp_range_k: None,
         });
         assert!(matches!(
             unknown_non_si.canonicalize_units(),
@@ -1448,6 +1746,8 @@ mod tests {
             uncertainty: 1.0e-13,
             temp_coeff_per_k: 0.0,
             temp_coeff2_per_k2: 0.0,
+            source: String::new(),
+            temp_range_k: None,
         });
         unknown_si.canonicalize_units().unwrap();
         assert_eq!(unknown_si.property("permeability").unwrap().unit, "m^2");

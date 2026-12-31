@@ -242,10 +242,11 @@
       "area": "Versioned materials library",
       "evidence_level": "E1",
       "review_status": "provisional",
-      "level_scope": "functional checks only: 20 builtin records covering all 13 classes validate, are revision 1, and are applicable at 293.15 K / 101325 Pa; quadratic-T model (temp_coeff2_per_k2 zero for every builtin property) with linear coefficients pinned exactly for water and air density; format-v1 registry JSON round-trip (writer always emits temp_coeff2_per_k2; parser accepts its omission as zero, format stays v1) with UnsupportedFormat(99), duplicate-id and unknown-key rejection; bump_revision makes pinned assignments stale; assignments_cover exact-cover/overlap/uncovered errors (materials, registry, assignment); materials list/show CLI tests including out-of-range temperature rejection",
+      "level_scope": "functional checks only: 20 builtin records covering all 13 classes validate and are applicable at 293.15 K / 101325 Pa (16 at revision 2 with strength or toughness values, 4 at revision 1); every builtin value has a spread and a source, strength, toughness, friction and restitution are refused outside their stated range, and missing ones are named (materials, pairs); quadratic-T model (temp_coeff2_per_k2 zero for every builtin property) with linear coefficients pinned exactly for water and air density; format-v1 registry JSON round-trip (writer always emits temp_coeff2_per_k2; parser accepts its omission as zero, format stays v1) with UnsupportedFormat(99), duplicate-id and unknown-key rejection; bump_revision makes pinned assignments stale; assignments_cover exact-cover/overlap/uncovered errors (materials, registry, assignment); materials list/show/pair CLI tests including out-of-range temperature rejection",
       "formulation_doc": "docs/materials.md",
       "tests": [
         "crates/physis-materials/src/materials.rs",
+        "crates/physis-materials/src/pairs.rs",
         "crates/physis-materials/src/registry.rs",
         "crates/physis-materials/src/assignment.rs",
         "crates/physis-cli/tests/mesh_materials_cli.rs"

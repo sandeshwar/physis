@@ -352,9 +352,9 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace -- --list` lists **2802 tests** at 2026-12-31
-  (2751 library/integration plus 51 doctests; two ignored cylinder
-  refinements), so 2800 non-ignored tests run. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **2815 tests** at 2026-12-31
+  (2763 library/integration plus 52 doctests; two ignored cylinder
+  refinements), so 2813 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records clean-checkout
@@ -699,7 +699,7 @@ Nineteen library crates, the `physis-cli` driver and the `xtask` task runner (20
 | `physis-surrogate` | Conservation-bounded learned coarse step in 2D and 3D: spectral operator, regime check and per-step audit |
 | `physis-runtime` | Shared lowering (`lower`/`constitutive`) and `simulate` driver used by CLI and FFI, simulation session lifecycle and checkpoint/restart (clock, pending events, serializable RNG stream, rollback of rejected steps), Jacobi coupling graph with all-or-nothing rollback, and the in-process domain-extension registry; the `Session` stepper drives eligible CPU equation programs in the CLI run loop, while other run kinds remain direct |
 | `physis-mesh` | Mesh types, quality diagnostics and repair, OBJ/STL import, Gmsh 2.2/4.1 ASCII import plus STEP point extraction and brep walker, SDF/CSG marching-tetrahedra meshing, tet/hex refinement, cut-cell volume fractions and Rivara remeshing (see [mesh](docs/mesh.md)) |
-| `physis-materials` | Versioned material records with sources, uncertainties and applicable ranges, a 20-record builtin library with a quadratic-T model, format-v1 JSON registry (pre-quadratic files still parse) and assignment provenance validation (see [materials](docs/materials.md)) |
+| `physis-materials` | Versioned material records with sources, uncertainties and applicable ranges, a 20-record builtin library with a quadratic-T model, sourced strength, toughness, friction and bounce values, format-v1 JSON registry (pre-quadratic files still parse) and assignment provenance validation (see [materials](docs/materials.md)) |
 | `physis-validation` | Convergence-order fits, finite-difference Jacobians and Morris screening, seeded Monte Carlo/Sobol uncertainty quantification, and experiment comparison — behind the `physis` study commands (see [validation](docs/validation.md)) |
 | `physis-distributed` | Domain decomposition with thread halo exchange (bitwise vs serial), scaling-efficiency formulas, and backend adapters (MPI/multi-GPU explicitly unavailable) — see [distributed](docs/distributed.md) |
 | `physis-cli` | The `physis` driver (`check`, `compile` incl. `--explain`, `fmt`, `run`, `simulate`, `verify`, `converge`, `uncertainty`, `validate`, `benchmark`, `inspect`, `resume`, `mesh`, `materials`) |

@@ -113,6 +113,8 @@ fn property(name: &str, value: f64, unit: &str, uncertainty: f64) -> Property {
         uncertainty,
         temp_coeff_per_k: 0.0,
         temp_coeff2_per_k2: 0.0,
+        source: String::new(),
+        temp_range_k: None,
     }
 }
 

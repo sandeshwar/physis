@@ -25,6 +25,10 @@ range* is a deliberate simplification of this dataset, not a physical
 claim. The exceptions are liquid-water and dry-air density, whose
 linear and quadratic coefficients are fitted over their stated ranges.
 
+Strength, toughness, friction and bounce are stricter: each value names its own
+source, the conditions it holds for and the published range. Where no range was
+found, the value is left out, and [the gaps are listed](#missing-values).
+
 ## Record schema
 
 A `MaterialRecord` carries:
@@ -46,7 +50,10 @@ A `Property` is `name` (e.g. `density`, `youngs_modulus`), nominal
 `value` at the reference temperature, `unit` string (e.g. `kg/m^3`,
 `Pa`, `W/(m*K)`, `-` for dimensionless), typical absolute `uncertainty`
 in the same unit, and the temperature-model coefficients
-`temp_coeff_per_k` (`c1`) and `temp_coeff2_per_k2` (`c2`).
+`temp_coeff_per_k` (`c1`) and `temp_coeff2_per_k2` (`c2`). Two fields are
+optional: `source`, when the value has its own source instead of the record's
+(`source_of(name)` returns whichever applies), and `temp_range_k`, when the
+value is valid in a narrower range than the record.
 
 `validate()` enforces internal consistency and physical admissibility:
 nonempty id, revision at least 1, finite and ordered temperature bounds
@@ -57,9 +64,10 @@ coefficients, units that parse through `physis-core` and are canonical
 SI (call `canonicalize_units()` to convert convertible spellings), and
 admissible values at the reference temperature, both range endpoints
 and any quadratic turning point: density > 0, specific heat > 0,
-thermal conductivity >= 0, viscosity >= 0, elastic moduli > 0 and
-Poisson ratio strictly between -1 and 0.5. Violations are
-`MaterialError::InvalidRecord`.
+thermal conductivity >= 0, viscosity >= 0, elastic moduli > 0, strengths
+and fracture toughness > 0 and Poisson ratio strictly between -1 and 0.5. A
+property's own temperature range must lie inside the record's. Violations
+are `MaterialError::InvalidRecord`.
 
 The 13 classes are `metal`, `concrete`, `masonry`, `wood`, `soil`,
 `rock`, `liquid`, `gas`, `glass`, `ceramic`, `polymer`, `composite` and
@@ -88,7 +96,14 @@ and rejects `T` outside the inclusive `[min_temp_k, max_temp_k]` range
 with `MaterialError::OutOfApplicableRange` (`what = "temperature"`,
 carrying material, value and bounds); non-finite temperatures are
 rejected the same way, and the range is checked before the property
-lookup. An unknown property name is `MaterialError::NotFound(name)`.
+lookup. An unknown property name is `MaterialError::NotFound(name)`. A
+property with its own `temp_range_k` is then checked against that range
+(`what = "temperature for yield_strength"`, for example).
+
+A calculation that cannot do without a property should call `require(name)` or
+`require_at(name, T)`. Their error, `MaterialError::MissingProperty`, names both
+the material and the property.
+
 `validate_at(T, P)` applies the same inclusive checks to both
 temperature and pressure (`what = "pressure"` for the latter).
 
@@ -120,7 +135,9 @@ checking.
 
 ## Builtin catalog (20 materials, all 13 classes)
 
-All records are revision 1, validate, and are applicable at reference
+The 16 records with strength or toughness values are revision 2; `dry_soil`,
+`water_liquid`, `dry_air` and `cfrp_quasi_isotropic` are revision 1. All
+validate and are applicable at reference
 conditions (293.15 K, 101325 Pa) — tests assert each of these facts.
 The original 14 records (through `silicon`) were joined by six more:
 `stainless_steel_304`, `titanium_ti6al4v` and `copper_c110` (metal),
@@ -168,6 +185,119 @@ quadratic fit.
 Read the `notes` of the specific record (`physis materials show`
 prints them) before using any number.
 
+## Strength and toughness
+
+Values are in MPa, and MPa·m^½ for toughness, at 10 to 30 °C unless noted. That
+range is a choice of this library for values measured at room temperature. "±" is
+half the published range or the stated uncertainty, not a safety margin. `physis
+materials show <id>` prints the source of each value.
+
+| Material | Yield | Tensile | Compressive | Bending | Toughness |
+| --- | --- | --- | --- | --- | --- |
+| `structural_steel` (S355) | 355 ± 60 | 550 ± 80 | | | |
+| `aluminium_alloy` (6061-T6) | 276 ± 21 | 310 ± 20 | | | |
+| `stainless_steel_304` (annealed) | 230 ± 23 | 580 ± 63 | | | |
+| `titanium_ti6al4v` (annealed) | 910 ± 55 | | | | 49 ± 7 |
+| `copper_c110` (soft) | | 220 ± 42 | | | |
+| `concrete_c30` | | 2.9 ± 0.9 | 38 ± 8 | | |
+| `clay_brick` | | | 26.5 ± 17.6 | 2.4 ± 0.85 | |
+| `granite` | | 10.2 ± 1.6 | 145.5 ± 32 | | 1.5 ± 0.4 |
+| `basalt` | | 18.5 ± 7.5 | 280 ± 199 | | 2.6 ± 1.2 |
+| `oak_along_grain` | | 95 ± 24 | 46.6 ± 8.4 | 99 ± 15.8 | |
+| `alumina_ceramic` | | 267 ± 30 ¹ | 3000 ± 500 | 380 ± 50 ¹ | 3.5 ± 0.5 ¹ |
+| `soda_lime_glass` | | | | | 0.75 ± 0.05 |
+| `silicon` | | | | | 1.0 ± 0.2 |
+| `pmma` | | 75 ± 5 | | | |
+| `polycarbonate` | | 65 ± 10 | | | |
+| `hdpe` | | 27.5 ± 12.5 | | | |
+
+¹ Valid up to 773 K, where the source also gives values.
+
+The property names are `yield_strength`, `tensile_strength`,
+`compressive_strength`, `flexural_strength` and `fracture_toughness`.
+
+Two cautions. The steel yield strength is the minimum the standard guarantees, so
+real steel is usually stronger. Brittle materials have no single tensile
+strength: larger pieces, and pieces with deeper scratches, break at lower stress.
+
+### Missing values
+
+| Missing | Why |
+| --- | --- |
+| Toughness of structural steel, 304 and copper | They yield before they crack, so a valid plane-strain value needs very thick specimens; none was found |
+| Toughness of aluminium | Published as a single 29 MPa·m^½ for 6061-T6, without a range |
+| Toughness of concrete and brick | No confirmed value; concrete is better described by a fracture energy, which the library does not have yet |
+| Toughness of oak | The published 0.41 MPa·m^½ is for splitting between fibres, not for the along-grain loading of this record |
+| Toughness of the plastics | No value found with a range and a stated test |
+| Strength of glass and silicon | Set by surface flaws. Two faces of the same float glass can differ by a factor of two; use the toughness with a flaw size |
+| Yield strength of copper | 69 MPa when soft and 255 MPa when half hard, and the record does not fix which |
+| Tensile strength of titanium | Two sources both give 1000 MPa, without a range |
+| Tensile strength of brick | Only bending strength was found |
+| Everything for the carbon-fibre laminate | Depends on fibre, resin and layup, which the record does not fix |
+| Everything for dry soil | The record holds thermal properties only |
+
+## Friction and bounce
+
+These belong to two materials, so they are in `pairs::PairLibrary` and not in a
+material record. `require(a, b, property)` accepts the materials in either order
+and returns `MissingProperty` naming both when the value is not there.
+Restitution is the rebound speed divided by the impact speed. It falls with
+speed, so each value states the speeds tested, and `restitution_at` refuses
+others.
+
+| Pair | At rest | Sliding | Restitution |
+| --- | --- | --- | --- |
+| steel, steel | 0.65 ± 0.15 | 0.52 ± 0.10 | 0.62 ± 0.06 at 1.4 to 4.8 m/s |
+| oak, steel | 0.4 ± 0.2 | | |
+| oak, oak | 0.58 ± 0.04 | 0.40 ± 0.08 | |
+| oak, granite | 0.3 ± 0.1 | | |
+| steel, concrete | 0.635 ± 0.065 | | |
+| aluminium, aluminium | 1.2 ± 0.15 | | |
+| glass, glass | 0.95 ± 0.05 | | |
+| glass, steel | 0.6 ± 0.1 | | 0.70 ± 0.02 at 3.2 to 4.4 m/s |
+| glass, granite | | | 0.945 ± 0.03 at 1.74 to 2.43 m/s |
+| PMMA, steel | 0.45 ± 0.05 | | |
+| alumina, alumina | | 0.40 ± 0.05 | |
+
+Friction values are for clean, dry surfaces. Oil, dust, paint or rust changes them
+by more than the spread. Bounce was measured with small balls; other shapes and
+sizes will differ. Values published as one number without a range, such as
+aluminium on steel (0.61), are left out.
+
+No solver reads these values yet; the contact solver still takes its coefficients
+from the caller. Pairs have no JSON format.
+
+### Sources
+
+- Steel: [ArcelorMittal, S355](https://constructalia.arcelormittal.com/en/steel-grades/s355)
+- Aluminium: [6061-T6 data sheet](https://www.aerospacemetals.com/wp-content/uploads/2023/06/Aluminum-6061-T6-6061-T651.pdf)
+  and [Hibbeler's table](https://sokocalo.engr.ucdavis.edu/~jeremic/Classes/ENG104/MofM_material_properties.pdf)
+- 304, titanium and plastics: MakeItFrom ([304](https://www.makeitfrom.com/material-properties/Annealed-304-Stainless-Steel),
+  [Ti-6Al-4V](https://www.makeitfrom.com/material-properties/Annealed-Grade-5-Titanium),
+  [PMMA](https://www.makeitfrom.com/material-properties/Polymethylmethacrylate-PMMA-Acrylic)),
+  [Lewis 1976](https://store.astm.org/stp28655s.html) and
+  [Professional Plastics](https://www.professionalplastics.com/professionalplastics/content/downloads/MechanicalPropertiesofPlastics.pdf)
+- Copper: [Aurubis C11000](https://aurubis.com/dam/jcr:ec116d17-1541-419a-a897-ad31b4fa6c93/c11000-cu-etp-us.pdf)
+- Concrete: [EN 1992-1-1 values](https://cdn.eurocodeapplied.com/design/en1992/concrete-design-properties)
+- Brick: [weak brick](https://link.springer.com/article/10.1617/s11527-020-01493-w),
+  [strong brick](https://pmc.ncbi.nlm.nih.gov/articles/PMC8585325/)
+- Oak: USDA Wood Handbook, FPL-GTR-190, chapter 5
+- Granite: [strength, G603](https://adgeo.copernicus.org/articles/62/11/2023/),
+  [strength, Malaysia](https://www.ukm.my/jsm/english_journals/vol41num2_2012/vol41num2_2012pg193-198.html),
+  [toughness](https://doi.org/10.1007/s00024-006-0064-8)
+- Basalt: [toughness](https://oro.open.ac.uk/5495); strengths from a compilation of
+  Hanford basalt tests citing Schultz (1993, 1995)
+- Alumina: [NIST data summary](https://srdata.nist.gov/CeramicDataPortal/Pds/Scdaos)
+- Glass toughness: [Quinn and Swab](https://www.researchgate.net/publication/317141188_Fracture_toughness_of_glasses_as_measured_by_the_SCF_and_SEPB_methods),
+  read from a search extract, not the full paper
+- Silicon toughness: [NASA](https://ntrs.nasa.gov/citations/19800047921),
+  [IEEJ](https://www.jstage.jst.go.jp/article/ieejsmas/125/7/125_7_307/_article)
+- Friction: [Engineering ToolBox](https://www.engineeringtoolbox.com/friction-coefficients-d_778.html),
+  [Wikipedia](https://en.wikipedia.org/wiki/Friction),
+  [steel on concrete](https://ascelibrary.com/doi/10.1061/%28ASCE%290733-9445%281985%29111%3A3%28505%29)
+- Bounce: [on mild steel](https://iopscience.iop.org/article/10.1088/1742-6596/2730/1/012008),
+  [glass on granite](https://pmc.ncbi.nlm.nih.gov/articles/PMC7079616/)
+
 ## Registry: format v1 JSON and revision semantics
 
 `MaterialLibrary` is a validated, id-sorted, duplicate-free collection
@@ -186,10 +316,13 @@ any other control character as `\uXXXX`. The writer always emits
 stays 1 — `from_json` accepts a property object that omits
 `temp_coeff2_per_k2` (as registries written before the quadratic
 coefficient existed do) and treats the missing coefficient as zero, so
-pre-quadratic v1 files still parse with identical values. `from_json`
+pre-quadratic v1 files still parse with identical values. A property's
+`source` and `temp_range_k` (`[min, max]`) are optional as well and are
+written, before `temp_coeff2_per_k2`, only when set. Versions of Physis
+before these keys existed reject files that contain them. `from_json`
 tolerates whitespace between tokens and object keys in any order, but
-rejects unknown, missing or duplicate keys (the omitted
-`temp_coeff2_per_k2` above is the one exception), malformed or
+rejects unknown, missing or duplicate keys (the three optional keys above
+may be missing), malformed or
 non-finite numbers, trailing characters and unknown classes
 (`InvalidRecord`), and any `format_version` other than 1
 (`MaterialError::UnsupportedFormat(v)`, tested with 99). Parsed records
@@ -234,19 +367,24 @@ at the new revision validates again. That is the provenance contract:
 an assignment is only valid against the exact library revision it was
 made with.
 
-## CLI: `physis materials list|show`
+## CLI: `physis materials list|show|pair`
 
 ```sh
 cargo run --locked -p physis-cli -- materials list
 cargo run --locked -p physis-cli -- materials show structural_steel
 cargo run --locked -p physis-cli -- materials show water_liquid --temperature 373
+cargo run --locked -p physis-cli -- materials pair structural_steel oak_along_grain
 ```
 
 `list` prints one line per builtin material — id, name, class,
 revision — sorted by id. `show` prints the full record (id, name,
 class, revision, source, temperature/pressure ranges, constitutive
 label, notes) and its properties with units; with `--temperature K`,
-each property is evaluated through `property_at`. Unknown ids and
+each property is evaluated through `property_at`; one that is valid only in a
+narrower range is printed as `not known`, with that range. Values with their own
+source also print spread, valid range and source. `pair` prints friction and
+bounce for two materials and writes `missing` for each value the library does not
+have. Unknown ids and
 out-of-range temperatures exit with status 2 and an error naming the
 material, before anything is printed (tested in
 `crates/physis-cli/tests/mesh_materials_cli.rs`, including that
@@ -260,8 +398,9 @@ pressure appears only as an applicable-range check (`validate_at`).
 ## Errors
 
 `MaterialError` cases: `NotFound(name)` (unknown property or material
-id), `OutOfApplicableRange { material, what, value, min, max }`
-(temperature/pressure outside the inclusive range), `InvalidRecord(s)`
+id), `MissingProperty { material, property }` (a needed value that a
+material or pair does not have), `OutOfApplicableRange { material, what, value, min, max }`
+(temperature, pressure or impact speed outside the inclusive range), `InvalidRecord(s)`
 (internally inconsistent record, malformed registry JSON, stale or
 non-covering assignment), `DuplicateId(id)` (registry construction),
 and `UnsupportedFormat(version)` (registry JSON with
@@ -276,8 +415,9 @@ cargo run --locked -p physis-cli -- materials list
 cargo run --locked -p physis-cli -- materials show structural_steel
 ```
 
-Unit tests plus doctests live in `materials.rs`, `registry.rs` and
-`assignment.rs`: class coverage over all 20 builtin records,
+Unit tests plus doctests live in `materials.rs`, `pairs.rs`, `registry.rs` and
+`assignment.rs`: a spread and source for every value, the exact list of missing
+strengths and toughnesses, class coverage over all 20 builtin records,
 validation, the quadratic temperature model (with the linear special
 case at its two modelled properties), range inclusivity, JSON
 round-trip/rejection including pre-quadratic files, revision bumping
