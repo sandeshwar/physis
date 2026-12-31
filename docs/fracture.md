@@ -82,6 +82,31 @@ momentum and kinetic energy at the cut, up to roundoff. No energy is
 added to push the pieces apart or deducted to form new surfaces. The
 ordinary contact solver handles later collisions.
 
+## Shattering a vase
+
+The [`vase_shatter` example](../crates/physis-sim/examples/vase_shatter.rs)
+drops a hollow 1.2 kg ceramic vase 1.1 m onto a hard floor, breaks it into 98
+shards and follows them for about two seconds. The
+[render script](../examples/simulation/vase_shatter_render.py) turns the motion
+into a slow-motion film with Blender, which is not part of Physis.
+
+```sh
+cargo run --release -p physis-sim --example vase_shatter -- motion.json
+blender -b --factory-startup -P examples/simulation/vase_shatter_render.py -- motion.json frames
+```
+
+Computed: the fall, the impact, and every later collision between shards and
+with the floor. At the break the shards keep the vase's mass, momentum and
+angular momentum to better than 1 part in 10,000. Chosen, not predicted: the
+breaking impulse, where the cracks run, the bounce and friction values, and the
+number and speed of the fine chips, which hit the floor but not the shards.
+
+`World::fracture` cannot cut a hollow vase, because the section has a hole. The
+example divides the wall into cells before the collision starts instead. Shards
+collide as convex slabs with straight sides, so a drawn wavy edge can enter a
+neighbour by up to half the wall thickness, 2.3 mm, and typically less than
+1 mm.
+
 ## Geometry requirements and limits
 
 - Supply a uniform solid with a single closed, consistently wound shell.

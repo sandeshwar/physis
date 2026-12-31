@@ -503,6 +503,39 @@ fn opt_in_box_pair_manifold_preserves_elastic_momentum() {
 }
 
 #[test]
+fn impact_location_can_be_traded_for_whole_steps() {
+    // The gap of 0.2 m closes at 0.1 s, in the middle of an internal step.
+    let collide = |locate: bool, steps: usize| {
+        let mut w = World::new([0.; 3]);
+        for (x, v, mass) in [(-0.6, 1., 1.), (0.6, -1., 3.)] {
+            let mut b = Body::sphere([x, 0., 0.], 0.5, mass);
+            b.velocity[0] = v;
+            b.restitution = 1.;
+            w.add(b);
+        }
+        assert!(w.impact_location());
+        w.set_impact_location(locate);
+        assert_eq!(w.impact_location(), locate);
+        for _ in 0..steps {
+            w.step(0.15 / steps as f64).unwrap();
+        }
+        let (a, b) = (&w.bodies()[0], &w.bodies()[1]);
+        // Neither choice may change momentum or energy, or leave an overlap.
+        near(a.velocity[0], -2.);
+        near(b.velocity[0], 0.);
+        assert!(b.position[0] - a.position[0] >= 1. - 1e-9);
+        a.position[0]
+    };
+    // Exact: 0.1 s forwards at 1 m/s, then 0.05 s back at 2 m/s.
+    near(collide(true, 1), -0.6);
+    // Late by less than one step, so the error shrinks with the step.
+    let error = |steps| (collide(false, steps) + 0.6).abs();
+    let (coarse, fine) = (error(7), error(700));
+    assert!(coarse > 1e-4 && coarse < 0.15 / 7. * 3., "{coarse}");
+    assert!(fine < 0.15 / 700. * 3., "{fine}");
+}
+
+#[test]
 fn impulse_restitution_is_opt_in_and_preserves_elastic_momentum() {
     for mode in [RestitutionMode::VelocityTarget, RestitutionMode::Impulse] {
         let mut w = World::new([0.; 3]);

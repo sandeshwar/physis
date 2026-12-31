@@ -152,6 +152,7 @@ pub(super) struct State<'a> {
     bounds: Vec<super::broad::Bounds>,
     pub cache: Cache,
     pub stats: SolverStats,
+    pub locate_impacts: bool,
     settings: SolverSettings,
     restitution_mode: RestitutionMode,
     manifolds: bool,
@@ -175,6 +176,7 @@ impl<'a> State<'a> {
             bounds: Vec::new(),
             cache,
             stats: SolverStats::default(),
+            locate_impacts: true,
             settings,
             restitution_mode,
             manifolds,
@@ -989,7 +991,8 @@ pub(super) fn advance(
     let dv = scale(gravity, h);
     let mut contacts = candidates(predicted, dv, pairs, state)?;
     let mut elapsed = h;
-    for pair in contacts.iter().filter(|p| p.leader) {
+    let locate = state.locate_impacts;
+    for pair in contacts.iter().filter(|p| p.leader && locate) {
         let (a, b) = (&current[pair.i], &current[pair.j]);
         let mut upper = h;
         let mut lower = 0.;

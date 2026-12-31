@@ -314,6 +314,7 @@ pub struct World {
     settings: SolverSettings,
     restitution_mode: RestitutionMode,
     manifolds: bool,
+    locate_impacts: bool,
     time: f64,
 }
 
@@ -331,6 +332,7 @@ impl World {
             settings: SolverSettings::default(),
             restitution_mode: RestitutionMode::default(),
             manifolds: false,
+            locate_impacts: true,
             time: 0.,
         }
     }
@@ -375,6 +377,21 @@ impl World {
             self.manifolds = enabled;
             self.cache.clear();
         }
+    }
+
+    /// Whether a step stops at the moment of each new impact. On by default.
+    pub fn impact_location(&self) -> bool {
+        self.locate_impacts
+    }
+
+    /// Turn off the search for the moment of each impact. Bodies then move for
+    /// the whole internal step and every contact found at its end is resolved
+    /// together, so an impact can be late, and bodies overlap before projection,
+    /// by up to one step of travel. Use it with short steps for dense debris,
+    /// where locating thousands of small impacts one by one takes most of the
+    /// time.
+    pub fn set_impact_location(&mut self, enabled: bool) {
+        self.locate_impacts = enabled;
     }
 
     /// Restitution scheme used by subsequent steps. Defaults to
@@ -526,6 +543,7 @@ impl World {
             self.restitution_mode,
             self.manifolds,
         );
+        state.locate_impacts = self.locate_impacts;
         let mut report = Step {
             contacts: solver::initial_contacts(&mut bodies, &pairs, &mut state)?,
             substeps: 0,

@@ -42,7 +42,8 @@ cargo run --release -p physis-cli -- solid examples/equations/mesh_heat.phys exa
 
 Run the [simulation experiments](docs/simulations.md) with
 `physis simulate` or save the settings in a standalone `.phys` file.
-Collide rotating concave OBJ or STL solids, [fracture a bar](docs/fracture.md),
+Collide rotating concave OBJ or STL solids, [fracture a bar](docs/fracture.md) or
+[shatter a vase](docs/fracture.md#shattering-a-vase),
 splash water into a pool,
 follow reacting gas, rain or snow, calculate electric heating,
 propagate sound or trace light through glass. Try the
@@ -351,9 +352,9 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace -- --list` lists **2801 tests** at 2026-12-31
-  (2750 library/integration plus 51 doctests; two ignored cylinder
-  refinements), so 2799 non-ignored tests run. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **2802 tests** at 2026-12-31
+  (2751 library/integration plus 51 doctests; two ignored cylinder
+  refinements), so 2800 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records clean-checkout

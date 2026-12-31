@@ -109,6 +109,15 @@ position_sweeps }`; zero budgets are rejected).
   multi-contact impacts can differ from the default scheme; neither mode is
   a full complementarity/LCP impact solver.
 
+- **Impact location:** a step normally stops at the moment of each new
+  impact. `World::set_impact_location(false)` skips that search: bodies move
+  for the whole internal step and all contacts at its end are resolved
+  together. An impact can then be late, and bodies can overlap before
+  projection, by up to one step of travel. Use it with short steps for dense
+  debris such as the [shattering vase](fracture.md#shattering-a-vase), where
+  locating each of thousands of small impacts dominates the cost. It is on by
+  default, so existing trajectories stay unchanged.
+
 ## Reproduce the sparse-scene benchmark
 
 ```sh
