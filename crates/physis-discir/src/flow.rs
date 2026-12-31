@@ -161,6 +161,55 @@ pub(crate) fn contact_velocities<const D: usize>(
     faces
 }
 
+/// Reaction of the kinematic pressure under a body that touches a closed wall,
+/// as `(axis, wall face, force)` in the sign of [`FlowStep::body_pressure_impulse`].
+///
+/// The projection pins the cells of the body to zero and the fluid to a zero
+/// mean, so the pressure on the exposed surface has no counterpart on the
+/// contact patch and the net force would depend on the gauge. The thin gap that
+/// the grid does not resolve is taken to be at the mean pressure of the body's
+/// exposed surface instead, which cancels any constant added to the fluid.
+pub(crate) fn contact_pressure<const D: usize>(
+    cells: impl Iterator<Item = [usize; D]>,
+    size: [usize; D],
+    spacing: [f64; D],
+    closed: impl Fn(usize, bool) -> bool,
+    inside: impl Fn([usize; D]) -> bool,
+    pressure: impl Fn([usize; D]) -> f64,
+) -> Vec<(usize, [usize; D], f64)> {
+    let volume: f64 = spacing.iter().product();
+    let mut patches = Vec::new();
+    let (mut total, mut exposed) = (0., 0.);
+    for cell in cells {
+        for axis in 0..D {
+            let area = volume / spacing[axis];
+            for high in [false, true] {
+                let mut face = cell;
+                face[axis] += usize::from(high);
+                if face[axis] == 0 || face[axis] == size[axis] {
+                    if closed(axis, high) {
+                        patches.push((axis, face, if high { area } else { -area }));
+                    }
+                    continue;
+                }
+                let mut neighbour = face;
+                neighbour[axis] -= usize::from(!high);
+                if !inside(neighbour) {
+                    total += area * pressure(neighbour);
+                    exposed += area;
+                }
+            }
+        }
+    }
+    if exposed == 0. {
+        return Vec::new();
+    }
+    for (_, _, force) in &mut patches {
+        *force *= total / exposed;
+    }
+    patches
+}
+
 /// Boundary conditions for all four sides of the flow domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlowBounds {
@@ -816,8 +865,7 @@ impl IncompressibleFlow {
         let volume = grid.volume();
         let [x0, y0] = grid.origin();
         let pivot = self.body_pivot;
-        let mut impulse = [0.0; 2];
-        let mut moment = 0.0;
+        let (mut impulse, mut moment) = self.contact_response(&kinematic, body, dt);
         for j in 0..ny {
             for i in u0..=u1 {
                 if !mask.u_at(grid, i, j) {
@@ -843,6 +891,40 @@ impl IncompressibleFlow {
             }
         }
         Ok((impulse, moment))
+    }
+
+    /// Impulse and moment of the pressure under a body that touches a closed
+    /// wall; zero for any other body. See [`contact_pressure`].
+    fn contact_response(&self, kinematic: &Scalar2D, body: &Region, dt: f64) -> ([f64; 2], f64) {
+        let grid = &self.grid;
+        let bounds = self.config.bounds;
+        let sides = [[bounds.left, bounds.right], [bounds.bottom, bounds.top]];
+        let [x0, y0] = grid.origin();
+        let mut impulse = [0.0; 2];
+        let mut moment = 0.0;
+        for (axis, [i, j], force) in contact_pressure(
+            body.cells().map(|(i, j)| [i, j]),
+            [grid.nx(), grid.ny()],
+            [grid.dx(), grid.dy()],
+            |axis, high| {
+                matches!(
+                    sides[axis][usize::from(high)],
+                    FlowBc::NoSlip | FlowBc::Inflow
+                )
+            },
+            |[i, j]| body.contains(i, j),
+            |[i, j]| kinematic.value(i as isize, j as isize),
+        ) {
+            let force = self.config.density * dt * force;
+            impulse[axis] += force;
+            moment += force
+                * if axis == 0 {
+                    self.body_pivot[1] - (y0 + (j as f64 + 0.5) * grid.dy())
+                } else {
+                    x0 + (i as f64 + 0.5) * grid.dx() - self.body_pivot[0]
+                };
+        }
+        (impulse, moment)
     }
 
     /// Simulated time in seconds.
@@ -1372,8 +1454,10 @@ impl IncompressibleFlow {
         let mut buoyancy = [0.0; 2];
         let mut weight_u = 0.0;
         let mut weight_v = 0.0;
-        let mut body_pressure_impulse = [0.0; 2];
-        let mut body_pressure_moment = 0.0;
+        let (mut body_pressure_impulse, mut body_pressure_moment) = match (body, &mask) {
+            (Some(body), Some(_)) => self.contact_response(&poisson.pressure, body, dt),
+            _ => ([0.0; 2], 0.0),
+        };
         let mut angular_advective = 0.0;
         let mut angular_viscous = 0.0;
         let mut angular_body = 0.0;

@@ -66,6 +66,12 @@ impl CflControl {
     }
 
     /// Per-cell CFL number for a step of `dt`.
+    ///
+    /// The diffusive part uses the cell's own diffusivity, although a face next
+    /// to a better conductor carries up to twice the cell's conductivity. It is
+    /// still a bound: `k_f (a - b)^2 <= 2 (k_a a^2 + k_b b^2)` for the harmonic
+    /// mean `k_f`, so the capacity-weighted norm cannot grow while this number
+    /// is at most one. Above one half it can overshoot next to such a face.
     pub fn local_cfl(&self, model: &AdvectionDiffusion, dt: f64) -> Scalar2D {
         let grid = model.diffusivity.grid().clone();
         let dx = grid.dx();
@@ -126,7 +132,9 @@ impl CflControl {
         velocity.apply_boundary();
         let speed = velocity.max_speed();
         let budget = 2.0 * acceleration * self.max_courant * cell;
-        let accelerated = (-speed + (speed * speed + budget).sqrt()) / (2.0 * acceleration);
+        // The root in the form that does not subtract: `-speed + sqrt(..)` cancels
+        // to zero when the acceleration is tiny beside the speed.
+        let accelerated = self.max_courant * cell / (speed + (speed * speed + budget).sqrt());
         Some(match base {
             Some(limit) => limit.min(accelerated),
             None => accelerated,
@@ -333,6 +341,69 @@ mod tests {
         let dx = grid.dx();
         let expected = 0.5 / (2.0 * 1.0e-3 * 2.0 / (dx * dx));
         assert!((limit - expected).abs() < 1e-12 * expected);
+    }
+
+    #[test]
+    fn a_tiny_acceleration_leaves_the_velocity_limit() {
+        let grid = Grid2D::square(1.0, 32).unwrap();
+        let model = AdvectionDiffusion::uniform(&grid, [0.7, 0.0], 0.0);
+        let control = CflControl::new(0.5);
+        let still = control.stable_dt(&model).unwrap();
+        for acceleration in [1.0e-300, 1.0e-20, 1.0e-16, 1.0e-12] {
+            let limit = control
+                .stable_dt_with_acceleration(&model, acceleration)
+                .unwrap();
+            assert!(
+                (limit - still).abs() < 1e-9 * still,
+                "acceleration {acceleration:e} gave {limit:e}, not {still:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn diffusion_at_the_limit_never_grows_across_material_contrast() {
+        let grid = Grid2D::square(1.0, 16).unwrap();
+        let mut seed = 7_u64;
+        let mut random = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1_u64 << 31) as f64
+        };
+        for spread in [0.0, 2.0, 5.0] {
+            let mut alpha = Scalar2D::cell(grid.clone());
+            let mut capacity = Scalar2D::cell(grid.clone());
+            let mut state = Scalar2D::cell(grid.clone());
+            for (i, j) in grid.iter_cells() {
+                alpha.set_value(i, j, 10_f64.powf(spread * (random() - 1.0)));
+                capacity.set_value(i, j, 10_f64.powf(spread * random()));
+                let sign = if (i + j) % 2 == 0 { 1.0 } else { -1.0 };
+                state.set_value(i, j, sign * random());
+            }
+            state.set_bounds(Bounds::dirichlet(0.0));
+            let mut model = AdvectionDiffusion::uniform(&grid, [0.0, 0.0], 1.0)
+                .with_time(TimeScheme::Euler)
+                .with_bounds(Bounds::dirichlet(0.0));
+            model.diffusivity = alpha;
+            model.capacity = capacity.clone();
+            let dt = CflControl::new(1.0).stable_dt(&model).unwrap();
+            let norm = |field: &Scalar2D| -> f64 {
+                grid.iter_cells()
+                    .map(|(i, j)| (i as isize, j as isize))
+                    .map(|(i, j)| capacity.value(i, j) * field.value(i, j).powi(2))
+                    .sum()
+            };
+            let mut before = norm(&state);
+            for step in 0..200 {
+                state = state.advance(&model, dt).unwrap().state;
+                let after = norm(&state);
+                assert!(
+                    after <= before * (1.0 + 1e-12),
+                    "spread {spread}: step {step} grew from {before:e} to {after:e}"
+                );
+                before = after;
+            }
+        }
     }
 
     #[test]

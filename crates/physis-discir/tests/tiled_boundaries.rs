@@ -103,3 +103,45 @@ fn every_scheduled_level_advances_and_counts_its_period() {
         assert!(result.value(i, 0) < state.value(i, 0));
     }
 }
+
+/// A shallow checkerboard is quiet by gradient, so the activity alone would let
+/// it take eight times the finest step, which diffusion cannot.
+#[test]
+fn a_quiet_brick_near_its_stability_limit_stays_in_a_fine_bucket() {
+    let config = physis_space::schedule::ScheduleConfig {
+        dt: 0.2,
+        fine_activity: 1.,
+        sleep_activity: 0.,
+        ..Default::default()
+    };
+    let sign = |cells: i32| if cells % 2 == 0 { 1e-3 } else { -1e-3 };
+
+    let grid = Grid2D::square(16., 16).unwrap();
+    let mut state = Scalar2D::from_fn(grid.clone(), Location::Cell, |x, y| {
+        sign(x as i32 + y as i32)
+    });
+    state.set_bounds(Bounds::periodic());
+    let model = AdvectionDiffusion::uniform(&grid, [0., 0.], 1.)
+        .with_scheme(AdvectionScheme::Upwind)
+        .with_bounds(Bounds::periodic());
+    let mut domain = TiledDomain::from_field(&state, [2, 2], model)
+        .unwrap()
+        .with_buckets(config, 4);
+    domain.run(4);
+    assert!(domain.to_field().max_abs() < 1e-3);
+
+    let config = physis_space::schedule::ScheduleConfig { dt: 0.15, ..config };
+    let grid = Grid3D::cube(16., 16).unwrap();
+    let mut state = Scalar3D::from_fn(grid.clone(), Location3D::Cell, |x, y, z| {
+        sign(x as i32 + y as i32 + z as i32)
+    });
+    state.set_bounds(Bounds3D::periodic());
+    let model = AdvectionDiffusion3D::uniform(&grid, [0., 0., 0.], 1.)
+        .with_scheme(AdvectionScheme::Upwind)
+        .with_bounds(Bounds3D::periodic());
+    let mut domain = TiledDomain3D::from_field(&state, [2, 2, 2], model)
+        .unwrap()
+        .with_buckets(config, 4);
+    domain.run(4);
+    assert!(domain.to_field().max_abs() < 1e-3);
+}

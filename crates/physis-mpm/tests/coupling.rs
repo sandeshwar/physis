@@ -226,3 +226,43 @@ fn momentum_ledger_closes_every_step() {
         "worst divergence {worst_divergence:e}"
     );
 }
+
+/// The fluid receives the drag reaction after the body has moved, so a body
+/// about one cell wide, stepped at the viscous limit, is where an overshoot
+/// would grow. The flow's own step limit keeps the exchange decaying.
+#[test]
+fn a_moving_body_never_gains_speed_from_still_fluid() {
+    let (length, cells) = (0.016, 16_usize);
+    let dx = length / cells as f64;
+    let (viscosity, density) = (1.0, 1000.0);
+    for (rho, side) in [(2000.0, 0.6), (2000.0, 1.0), (2.0e4, 0.3), (1.0e6, 1.0)] {
+        let width = side * dx;
+        let low = 0.5 * (length - width);
+        let radius = width * (3.0 / (4.0 * std::f64::consts::PI)).cbrt();
+        let mut coupling = Coupling::new(
+            Grid3D::cube(length, cells).unwrap(),
+            NeoHookean::from_youngs(rho, 0.3, rho).unwrap(),
+            block([low; 3], [low + width; 3], 0.25 * width, rho).unwrap(),
+            CouplingConfig::new(
+                0.99 * dx * dx * density / viscosity / 6.0,
+                density,
+                viscosity,
+                radius,
+            ),
+        )
+        .unwrap();
+        for particle in coupling.body_mut().particles_mut() {
+            particle.velocity = [0.01, 0.0, 0.0];
+        }
+        let mut speed = 0.01;
+        for step in 0..60 {
+            coupling.step().unwrap();
+            let now = coupling.momentum()[0] / coupling.mass();
+            assert!(
+                now > 0.0 && now < speed,
+                "rho {rho} side {side} step {step}: {speed:e} -> {now:e}"
+            );
+            speed = now;
+        }
+    }
+}

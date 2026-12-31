@@ -265,8 +265,8 @@ Without an adapter:
   `cargo test --workspace` passes 407 tests. The first clean run measured
   **530** on `7961e19` (506 library/integration plus 24 doctests). This clean
   run at `64bc4f2` measured **805** (771 library/integration plus 34 doctests,
-  0 failed, 0 ignored). That figure is historical: on 2026-12-29 the workspace
-  lists 2630 tests (2580 library/integration plus 50 doctests, one ignored),
+  0 failed, 0 ignored). That figure is historical: on 2026-12-31 the workspace
+  lists 2800 tests (2749 library/integration plus 51 doctests, one ignored),
   and README, `docs/architecture.md`, the dashboard and `docs/claims-audit.md`
   have been refreshed to that count. A fresh `fresh-build.sh` run is still
   needed to record a current clean-checkout full pass.

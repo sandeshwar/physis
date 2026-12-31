@@ -222,6 +222,8 @@ pub struct PopulationConfig {
 /// How many material points the default lattice puts across the smallest
 /// body extent.
 const MPM_PARTICLES_ACROSS: f64 = 4.0;
+/// Default width of a crack band in material-point spacings.
+const MPM_CRACK_LAYERS: f64 = 5.0;
 
 /// Default Young's modulus when a `SoftBody` material omits `E`.
 const MPM_DEFAULT_YOUNGS: f64 = 1.0e6;
@@ -1525,7 +1527,7 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             .or_else(|| body_property(body, "band_width"));
         let band_width = match band_expr {
             Some(expr) => quantity_in(expr, None, "m", &body.name, "`fracture_band`")?,
-            None => spacing,
+            None => MPM_CRACK_LAYERS * spacing,
         };
         FractureParams::new(tensile_strength, fracture_energy, band_width, youngs).map_err(
             |error| {
@@ -1535,24 +1537,6 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
                 )
             },
         )?;
-        // Damage localises on one or two layers of material points whatever
-        // the band width, and the law assumes that they fill the band.
-        if (band_width - spacing).abs() > 1e-9 * spacing {
-            notes.push(format!(
-                "warning: the crack-band width of {band_width:e} m differs from the spacing of \
-                 {spacing:e} m: a crack forms on one or two layers of material points, so it \
-                 dissipates about {:.2} times G_c per layer",
-                spacing / band_width
-            ));
-        }
-        let opening = 2.0 * fracture_energy / tensile_strength;
-        if opening > spacing {
-            notes.push(format!(
-                "warning: a crack opens by 2 G_c / f_t = {opening:e} m before it carries no \
-                 stress, more than the spacing of {spacing:e} m: material points lose contact \
-                 first, so the dissipated energy is not calibrated to G_c"
-            ));
-        }
         Some((tensile_strength, fracture_energy, band_width))
     } else {
         None
@@ -1797,6 +1781,17 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         )
     })?;
 
+    if let Some((tensile_strength, fracture_energy, band_width)) = fracture {
+        let scale = spacing.max(grid.dx()).max(grid.dy()).max(grid.dz());
+        notes.extend(fracture_warnings(
+            tensile_strength,
+            fracture_energy,
+            band_width,
+            youngs,
+            scale,
+        ));
+    }
+
     let (duration, cfl, solve_notes, surrogate) =
         lower_solve(solve, &domain.name, Some(&body.name))?;
     notes.extend(solve_notes);
@@ -1877,6 +1872,43 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
         fluid,
         notes,
     })))
+}
+
+/// Reasons why a crack of a soft body would not cost its fracture energy, with
+/// `scale` the larger of the material-point spacing and the grid cell.
+fn fracture_warnings(
+    tensile_strength: f64,
+    fracture_energy: f64,
+    band_width: f64,
+    youngs: f64,
+    scale: f64,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if band_width < 3.0 * scale * (1.0 - 1e-9) {
+        warnings.push(format!(
+            "warning: the crack band of {band_width:e} m is less than three times the spacing or \
+             grid cell of {scale:e} m, so a crack may dissipate up to {:.1} times G_c",
+            1.0 + 2.0 * scale / band_width
+        ));
+    }
+    let widest = 2.0 * youngs * fracture_energy / (tensile_strength * tensile_strength);
+    if band_width >= widest {
+        warnings.push(format!(
+            "warning: a crack band of {band_width:e} m stores more energy at the tensile strength \
+             than G_c, so a crack dissipates {:.1} times G_c; `fracture_band` must be below \
+             2 E G_c / f_t² = {widest:e} m, with a `spacing` that resolves it",
+            band_width / widest
+        ));
+    }
+    let opening = 2.0 * fracture_energy / tensile_strength;
+    if opening > 1.6 * scale {
+        warnings.push(format!(
+            "warning: a crack opens by 2 G_c / f_t = {opening:e} m before it carries no stress, \
+             more than 1.6 times the spacing or grid cell of {scale:e} m: material points may \
+             lose contact first, so a crack can dissipate less than G_c"
+        ));
+    }
+    warnings
 }
 
 /// The wall a `boundary` attribute puts on the faces of a soft body's domain.

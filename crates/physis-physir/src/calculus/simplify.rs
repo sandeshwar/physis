@@ -478,8 +478,12 @@ fn simplify_power(base: Term, exponent: Rational, term: &Term, depth: usize) -> 
         TermKind::Power(inner, inner_exponent) => Some((inner.as_ref().clone(), *inner_exponent)),
         _ => None,
     };
+    // `(x²)^(1/2)` is `|x|`, not `x`: an even power loses the sign, and only an
+    // even or an outer integer power may be merged with it.
+    let even = |power: Rational| power.numerator() % 2 == 0;
     if let Some((inner, inner_exponent)) = nested
         && let Some(product) = inner_exponent.mul(exponent)
+        && (exponent.is_integer() || !even(inner_exponent) || even(product))
         && let Ok(powered) = inner.pow(product)
     {
         return simplify_at(&powered, depth + 1);
@@ -664,6 +668,27 @@ mod tests {
             .expect("J/K * K");
         let once = simplify(&expression);
         assert_eq!(once, simplify(&once));
+    }
+
+    #[test]
+    fn nested_powers_merge_only_when_the_sign_survives() {
+        let field = scalar("T", "K", Frame::Eulerian);
+        let nested = |first: Rational, second: Rational| {
+            simplify(&field.clone().pow(first).unwrap().pow(second).unwrap())
+        };
+        let half = Rational::new(1, 2).unwrap();
+        let [two, four] = [2, 4].map(Rational::integer);
+        // The square root of a square is the magnitude of a negative field.
+        assert_ne!(nested(two, half), field);
+        assert_eq!(nested(half, two), field);
+        assert_eq!(
+            nested(four, half),
+            simplify(&field.clone().pow(two).unwrap())
+        );
+        assert_eq!(
+            nested(two, two),
+            simplify(&field.clone().pow(four).unwrap())
+        );
     }
 
     #[test]

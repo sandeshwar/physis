@@ -1,29 +1,29 @@
 {
-  "commit": "15e02cc91cc6ff74d8a27fbe961f174c583862b9",
+  "commit": "3021334088ebc56abb086fe30010be30c3dffaa2",
   "environment": {
     "gpu_adapter": "Apple M4 Max"
   },
-  "measured_at_unix": 1798221548,
+  "measured_at_unix": 1798718424,
   "metrics": {
     "advection_2d_order": 1.9498441694834365,
     "advection_3d_order": 1.8821076711599884,
-    "cavity_2d_ghia_error": 0.03546230986408161,
-    "cavity_3d_midplane_error": 0.05108517874253854,
+    "cavity_2d_ghia_error": 0.03546230986393406,
+    "cavity_3d_midplane_error": 0.05108517874255572,
     "conjugate_3d_temperature_error": 0.0037014626484636196,
-    "coupled3d_gpu_throughput": 34417230.67227718,
-    "gpu_f32_throughput": 7791374811.601345,
+    "coupled3d_gpu_throughput": 50504739.1348844,
+    "gpu_f32_throughput": 8436302127.901966,
     "hot_sphere_energy_drift": 0.0,
     "mms_coupled3d_temperature_order": 1.9107955435905872,
-    "mms_coupled_velocity_order": 1.90740401504467,
-    "mpm_wave_speed_error": -0.001372794524544041,
-    "natural_convection3d_plume_peak": 0.26185876996708446,
+    "mms_coupled_velocity_order": 1.9074040150452305,
+    "mpm_wave_speed_error": -0.0013727945186133184,
+    "natural_convection3d_plume_peak": 0.25849592015419226,
     "pressure_3d_warm_iterations": 7.0,
-    "rayleigh_benard3d_critical_ra": 1677.0437189474594,
+    "rayleigh_benard3d_critical_ra": 1677.0532222173526,
     "ssa_diffusion_length": 3.002935900082134,
     "tau_leap_accuracy": 0.0006674025284551478,
-    "tau_leap_speedup": 6.284223944250926,
+    "tau_leap_speedup": 4.223377426632053,
     "tissue_oxygen_drift": 2.767967795019342e-16
   },
-  "reason": "add the 32^3 3D coupled GPU throughput guard; refresh timing baselines after today's TVD, 3D momentum, tiled GPU and reaction work (tau-leap speedup now median of 3 repeats)",
+  "reason": "coupled3d_gpu_throughput measures 45-60% above the old baseline in three consecutive release runs after the solver fixes; plume peak, critical Rayleigh number and timings refreshed with it",
   "schema": 1
 }

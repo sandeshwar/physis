@@ -5,10 +5,10 @@
 //! viscosity, Boussinesq buoyancy and Brinkman penalization in double-single.
 //! Tests skip cleanly when no GPU adapter is available.
 
-use physis_discir::flow::{Brinkman, Buoyancy, FlowBounds, FlowConfig, IncompressibleFlow};
+use physis_discir::flow::{Brinkman, Buoyancy, FlowBc, FlowBounds, FlowConfig, IncompressibleFlow};
 use physis_discir::{CflControl, FaceVector2D, Grid2D, Region, Scalar2D};
 use physis_gpu::{
-    Device, Grid, MomentumBounds, MomentumBrinkman, MomentumBuoyancy, MomentumConfig,
+    Device, Grid, MomentumBc, MomentumBounds, MomentumBrinkman, MomentumBuoyancy, MomentumConfig,
     MomentumPredictor,
 };
 
@@ -364,4 +364,72 @@ fn gpu_momentum_prediction_matches_inflow_outflow() {
         5.0e-4,
         "inflow-outflow",
     );
+}
+
+/// Every pair of side conditions on both axes, with the fluid already moving,
+/// so that inlets, outlets and wraps meet advection in both directions.
+#[test]
+fn gpu_momentum_prediction_matches_every_pair_of_sides() {
+    let Some((device, _guard)) =
+        device_or_skip("gpu_momentum_prediction_matches_every_pair_of_sides")
+    else {
+        return;
+    };
+    let n = 12;
+    let grid = Grid2D::square(1.0, n).expect("cpu grid");
+    let pairs = [
+        (FlowBc::NoSlip, FlowBc::NoSlip),
+        (FlowBc::Periodic, FlowBc::Periodic),
+        (FlowBc::Inflow, FlowBc::Outflow),
+        (FlowBc::Outflow, FlowBc::Inflow),
+    ];
+    let side = |bc: FlowBc| match bc {
+        FlowBc::NoSlip => MomentumBc::NoSlip,
+        FlowBc::Periodic => MomentumBc::Periodic,
+        FlowBc::Inflow => MomentumBc::Inflow,
+        FlowBc::Outflow => MomentumBc::Outflow,
+    };
+    let temperature = Scalar2D::cell(grid.clone());
+    let temperature_flat = vec![T_REF; n * n];
+    for (left, right) in pairs {
+        for (bottom, top) in pairs {
+            let mut flow = IncompressibleFlow::new(
+                grid.clone(),
+                FlowConfig::new(1.0e-3)
+                    .with_bounds(FlowBounds {
+                        left,
+                        right,
+                        bottom,
+                        top,
+                    })
+                    .with_parabolic_inflow(0.2),
+            )
+            .expect("flow");
+            flow.set_velocity_fn(|x, y| {
+                [
+                    0.2 + 0.1 * (5.0 * x + 3.0 * y).sin(),
+                    -0.1 + 0.2 * (4.0 * x - 7.0 * y).cos(),
+                ]
+            });
+            let config = MomentumConfig::new(grid.dx(), grid.dy())
+                .with_origin(grid.origin())
+                .with_viscosity(1.0e-3)
+                .with_bounds(MomentumBounds {
+                    left: side(left),
+                    right: side(right),
+                    bottom: side(bottom),
+                    top: side(top),
+                })
+                .with_inflow(0.2, physis_gpu::MomentumInflowProfile::Parabolic);
+            check_boundary_case(
+                &device,
+                &flow,
+                &temperature,
+                &temperature_flat,
+                &config,
+                5.0e-3,
+                &format!("{left:?}/{right:?}/{bottom:?}/{top:?}"),
+            );
+        }
+    }
 }

@@ -46,7 +46,7 @@
 use crate::device::{Device, GpuError};
 use crate::float_float::{Ds, shader_source};
 use crate::stencil::Grid;
-use crate::support::{map_buffer, read_back, storage_entry};
+use crate::support::{map_buffer, read_back, storage_entry, unit_gain};
 
 const PROJECTION_WGSL: &str = include_str!("projection.wgsl");
 
@@ -488,6 +488,8 @@ pub struct PressureProjection<'a> {
     fluid_host: Vec<bool>,
     pipelines: Pipelines,
     buffers: ProjectionBuffers,
+    /// Factor on the right-hand side and potential held by the device.
+    gain: f64,
     coarse: Vec<CoarseLevel>,
 }
 
@@ -899,6 +901,7 @@ impl<'a> PressureProjection<'a> {
                 control,
                 bind_group,
             },
+            gain: 1.0,
             coarse,
         })
     }
@@ -951,10 +954,12 @@ impl<'a> PressureProjection<'a> {
                 }],
             });
         }
+        self.gain = unit_gain(rhs.iter().fold(0.0, |a, b| a.max(b.abs())));
+        let rhs: Vec<f64> = rhs.iter().map(|value| value * self.gain).collect();
         self.write_params(1.0);
         self.device
             .queue()
-            .write_buffer(&self.buffers.b, 0, &interleave(rhs));
+            .write_buffer(&self.buffers.b, 0, &interleave(&rhs));
         self.upload_guess(initial)?;
         self.encode_rhs_summary()?;
         let cg = self.run_solver()?;
@@ -1033,6 +1038,7 @@ impl<'a> PressureProjection<'a> {
             });
         }
 
+        self.gain = unit_gain(self.largest_divergence(&vx, &vy) / dt);
         self.write_params(dt);
         self.device
             .queue()
@@ -1056,6 +1062,24 @@ impl<'a> PressureProjection<'a> {
             host_syncs: cg.host_syncs + 3,
             convergence: cg.convergence,
         })
+    }
+
+    /// Largest divergence of a staggered velocity over the fluid cells.
+    fn largest_divergence(&self, vx: &[f64], vy: &[f64]) -> f64 {
+        let nx = self.nx as usize;
+        let mut largest = 0.0_f64;
+        for (cell, _) in self
+            .fluid_host
+            .iter()
+            .enumerate()
+            .filter(|(_, fluid)| **fluid)
+        {
+            let x = cell + cell / nx;
+            let divergence =
+                (vx[x + 1] - vx[x]) / self.config.dx + (vy[cell + nx] - vy[cell]) / self.config.dy;
+            largest = largest.max(divergence.abs());
+        }
+        largest
     }
 
     fn write_params(&self, dt: f64) {
@@ -1097,8 +1121,8 @@ impl<'a> PressureProjection<'a> {
         write_ds(&mut data, 56, Ds::from_f64(1.0 / dy));
         write_ds(&mut data, 64, Ds::from_f64(1.0 / (dx * dx)));
         write_ds(&mut data, 72, Ds::from_f64(1.0 / (dy * dy)));
-        write_ds(&mut data, 80, Ds::from_f64(1.0 / dt));
-        write_ds(&mut data, 88, Ds::from_f64(dt));
+        write_ds(&mut data, 80, Ds::from_f64(self.gain / dt));
+        write_ds(&mut data, 88, Ds::from_f64(dt / self.gain));
         let tolerance = self.config.tolerance;
         write_ds(&mut data, 96, Ds::from_f64(tolerance * tolerance));
         data[104..108].copy_from_slice(&1.0_f32.to_le_bytes());
@@ -1131,7 +1155,7 @@ impl<'a> PressureProjection<'a> {
                 let mean = sum / f64::from(self.fluid_count);
                 for (index, value) in guess.iter_mut().enumerate() {
                     if self.is_fluid(index) {
-                        *value -= mean;
+                        *value = (*value - mean) * self.gain;
                     }
                 }
             }
@@ -1594,7 +1618,7 @@ impl<'a> PressureProjection<'a> {
         Ok(primary
             .iter()
             .zip(&compensation)
-            .map(|(value, correction)| value + correction)
+            .map(|(value, correction)| (value + correction) / self.gain)
             .collect())
     }
 

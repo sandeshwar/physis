@@ -7,13 +7,15 @@ use std::time::Instant;
 use physis_space::Key3;
 use physis_space::advect3d::Face3;
 use physis_space::key3d::Cell3;
-use physis_space::schedule::{MAX_BUCKETS, ScheduleConfig};
+use physis_space::schedule::{MAX_BUCKETS, ScheduleConfig, bucket_for_cfl};
 use physis_space::schedule3d::{Plan3, Schedule3, max_gradient};
 use physis_space::space3d::{MAX_LEVEL_3D, Space3, SpaceError3, TILE_SIDE_3D, Tile3};
 
-use crate::advection3d::{AdvectionDiffusion3D, FaceFluxes3D, coefficient_value3d, face_fluxes3d};
+use crate::advection3d::{
+    AdvectionDiffusion3D, FaceFluxes3D, coefficient_value3d, face_fluxes3d_with_inlets,
+};
 use crate::field3d::{FaceVector3D, Scalar3D};
-use crate::flux::{AdvectionScheme, StepError};
+use crate::flux::{AdvectionScheme, Inlet, StepError};
 use crate::grid::{Bc, GridError};
 use crate::grid3d::{Bounds3D, Grid3D, Location3D};
 use crate::kahan::KahanSum;
@@ -142,6 +144,30 @@ impl Brick3D {
             || (self.origin[1] + self.side == grid.ny() && matches!(bounds.top, Bc::Dirichlet(_)))
             || (self.origin[2] == 0 && matches!(bounds.back, Bc::Dirichlet(_)))
             || (self.origin[2] + self.side == grid.nz() && matches!(bounds.front, Bc::Dirichlet(_)))
+    }
+
+    /// The domain's prescribed-value sides this brick touches, as faces of its
+    /// padded grid.
+    fn inlets(&self, grid: &Grid3D, bounds: Bounds3D) -> [Inlet; 6] {
+        let sides = [
+            [bounds.left, bounds.right],
+            [bounds.bottom, bounds.top],
+            [bounds.back, bounds.front],
+        ];
+        let cells = [grid.nx(), grid.ny(), grid.nz()];
+        std::array::from_fn(|side| {
+            let (axis, high) = (side / 2, side % 2);
+            let touches = if high == 1 {
+                self.origin[axis] + self.side == cells[axis]
+            } else {
+                self.origin[axis] == 0
+            };
+            if touches {
+                Inlet::new(sides[axis][high], HALO + high * self.side)
+            } else {
+                Inlet::NONE
+            }
+        })
     }
 
     /// Global key of the x-face at `local` `[face, y, z]`.
@@ -574,7 +600,11 @@ impl TiledDomain3D {
                 }
                 activity_of(activity, space, bricks, index, *key, tile, dt)
             };
-            self.schedule.plan_interval(space, &mut measure)
+            // A quiet brick may still be near its stability limit, so the
+            // bucket is also held to the brick's own Courant number.
+            let mut cap = |key: &Key3| bucket_for_cfl(bricks[index[key]].max_cfl(dt));
+            self.schedule
+                .plan_interval_capped(space, &mut measure, &mut cap)
         };
 
         let side = self.brick_side;
@@ -685,7 +715,11 @@ impl TiledDomain3D {
         for key in plan.buckets().flatten().chain(woken.iter()) {
             let brick = &self.bricks[self.index[key]];
             let padded = self.gather(brick);
-            let fluxes = face_fluxes3d(&padded, &brick.model);
+            let fluxes = face_fluxes3d_with_inlets(
+                &padded,
+                &brick.model,
+                &brick.inlets(&self.grid, self.state_bounds),
+            );
             for lz in 0..side {
                 for ly in 0..side {
                     for face in [HALO, HALO + side] {

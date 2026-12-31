@@ -126,7 +126,7 @@ migration (`g = 9.81` -> `9.80665`), verified with the release CPU binary;
 the rest of this ADR's measurement tables are the original record. The
 2026-12-29 accuracy review later added acceleration/temperature-aware CFL and
 post-step Courant reporting, so the current CPU run reports `max CFL:
-0.0157907236876587`; the block above remains the dated historical record.
+0.015790723687658725`; the block above remains the dated historical record.
 
 The coupled path has since moved to the device: `physis run
 examples/hot_sphere_2d.phys --backend gpu` now reports `backend: gpu (metal)`,

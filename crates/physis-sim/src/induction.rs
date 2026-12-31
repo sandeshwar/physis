@@ -5,10 +5,8 @@
 
 use crate::radiation::{DomainError, require_finite, require_positive};
 
-/// Vacuum permeability, H/m. CODATA approximate value 1.25663706127e-6
-/// as specified for this module; note em::MU_0 is the exact derived
-/// value 1/(epsilon_0 c^2) = 1.25663706144e-6, differing in the last
-/// two digits shown. Use MU0 here for hand-checkable solenoid values.
+/// Vacuum permeability, H/m: the CODATA 2022 value. `em::MU_0` is the same
+/// constant derived as 1/(epsilon_0 c^2), equal to all digits shown here.
 pub const MU0: f64 = 1.25663706127e-6;
 
 /// Faraday EMF for flux linkage rate: emf = -dPhi/dt (Lenz sign: a

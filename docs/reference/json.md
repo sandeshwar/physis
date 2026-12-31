@@ -430,9 +430,9 @@ species declarations (for example `"O2_tissue"`).
 | --- | --- | --- |
 | `tensile_strength` | Pa | Declared tensile strength `f_t`. |
 | `fracture_energy` | J/m² | Declared fracture energy `G_c`. |
-| `band_width` | m | Crack-band width `ℓ_c`. |
+| `band_width` | m | Width of a crack `ℓ_c`. |
 | `mean_damage` | 1 | Mean damage over the body. |
-| `broken_fraction` | 1 | Fraction of material points with `d ≥ 1 − 1e-9`. |
+| `broken_fraction` | 1 | Fraction of material points with `d ≥ 0.999`. |
 | `dissipated` | J | Accumulated internal damage dissipation `Σ ∫ ψ₀ ḋ V₀` (grip override work is not included). |
 | `released` | J | Elastic energy released from its peak. |
 | `elastic_energy` | J | Stored elastic energy `Σ (1 − d) ψ₀ V₀` at the end of the run. |
@@ -447,13 +447,13 @@ species declarations (for example `"O2_tissue"`).
 | `hardening` | Pa | Declared isotropic hardening modulus `H`. |
 | `tensile_strength` | Pa | Declared tensile strength `f_t`. |
 | `fracture_energy` | J/m² | Declared fracture energy `G_c`. |
-| `band_width` | m | Crack-band width `ℓ_c`. |
+| `band_width` | m | Width of a crack `ℓ_c`. |
 | `mean_equivalent_stress` | Pa | Final mean degraded von Mises stress. |
 | `peak_mean_equivalent_stress` | Pa | Largest mean degraded von Mises stress seen over the run. |
 | `mean_plastic_strain` | 1 | Final mean equivalent plastic strain. |
 | `max_plastic_strain` | 1 | Largest equivalent plastic strain of any material point. |
 | `mean_damage` | 1 | Final mean damage over the body. |
-| `broken_fraction` | 1 | Fraction of material points with `d ≥ 1 − 1e-9`. |
+| `broken_fraction` | 1 | Fraction of material points with `d ≥ 0.999`. |
 | `dissipated` | J | Accumulated internal combined dissipation `D_p + D_d` (grip override work is not included). |
 | `plastic_dissipation` | J | Accumulated degraded plastic work `D_p`. |
 | `damage_dissipation` | J | Accumulated internal damage energy release `D_d`. |

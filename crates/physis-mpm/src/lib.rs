@@ -47,6 +47,7 @@
 //! ```
 
 pub mod coupling;
+mod crack;
 pub mod damage;
 pub mod grid;
 pub mod mat3;

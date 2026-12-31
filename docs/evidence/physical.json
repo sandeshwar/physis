@@ -66,7 +66,7 @@
         "crates/physis-mpm/tests/material_3d.rs"
       ],
       "reproduce": "cargo test --locked --release -p physis-mpm --test material_3d",
-      "limitations": "Material-point tests exercise specific constitutive laws only. The scalar damage law behind the dissipation budget is documented in the material_3d/plastic_damage tests and docs/architecture.md, not in the linked ADR, which still lists fracture/damage as deferred.",
+      "limitations": "Material-point tests exercise specific constitutive laws only. Crack energy is asserted within -10%/+20% of G_c per area over six widths, spacings and openings; openings beyond about 1.6 particle spacings can lose contact early and are only warned about.",
       "owner": "E - Domain-specific physics",
       "next_work": "Compare damage and failure against independent measurements for each material."
     },

@@ -138,11 +138,11 @@ to create a standalone replay of the bridge, dam break and pressure wave.
   advected by the projected velocity. The run reports zero relative energy and
   mass drift and ends at 598.9964179614548 K in the sphere and
   293.15173665174956 K in the water, with the plume reaching
-  0.0007924005598230926 m/s above the body. `--backend gpu` runs the same
+  0.0007924005598230721 m/s above the body. `--backend gpu` runs the same
   coupled solve with the thermal step on the Metal device: `backend: gpu
   (metal)`, energy drift `1.9073486328125e-6 J` (relative
   `3.8889967949484136e-16`), sphere `598.9964179614581 K`, water
-  `293.1517366517497 K`, and a plume peak of `0.0007924005598195971 m/s`. The
+  `293.1517366517497 K`, and a plume peak of `0.000792400559819552 m/s`. The
   80×80 grid is below the 65,536-cell threshold, so momentum prediction and the
   pressure projection stay on the host and the run says so in a note; at that
   size the device momentum path is dispatch-bound and 1.8× slower. From 256×256 the
@@ -161,8 +161,8 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.01579072368769409
-peak upward velocity above sphere: 0.0007924005598195971 m/s (0.75 R off the axis)
+max CFL: 0.015790723687694776
+peak upward velocity above sphere: 0.000792400559819552 m/s (0.75 R off the axis)
 mass drift: 0.0 (relative 0.0)
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
 sphere mean temperature: 598.9964179614581 K
@@ -351,9 +351,9 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace -- --list` lists **2630 tests** at 2026-12-29
-  (2580 library/integration plus 50 doctests; one ignored cylinder
-  refinement), so 2629 non-ignored tests run. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **2800 tests** at 2026-12-31
+  (2749 library/integration plus 51 doctests; one ignored cylinder
+  refinement), so 2799 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records clean-checkout
@@ -435,10 +435,10 @@ boundaries and the pressure outlet became a homogeneous Dirichlet condition in
 2D and 3D, which removes the singular
 open-domain Poisson problem and keeps the outlet divergence at round-off. The
 new channel fixtures match plane Poiseuille to 0.0827% at mid-channel in 2D and
-0.4184% in 3D, with 3D inlet/outlet flux matching to 3.05e-14. The cylinder
-benchmark now uses the parabolic inlet: Re = 100 measures Cd 3.091/St 0.273 on
-the bounded 6-cell/D grid and Cd 3.28/St 0.287 on the 12-cell/D refinement, and
-Re = 200 measures Cd 2.749/St 0.280. Natural convection now includes de Vahl
+0.4366% in 3D, with 3D inlet/outlet flux matching to 1.55e-14. The cylinder
+benchmark now uses the parabolic inlet: Re = 100 measures Cd 3.356/St 0.280 on
+the bounded 6-cell/D grid and Cd 3.44/St 0.290 on the 12-cell/D refinement, and
+Re = 200 measures Cd 3.064/St 0.293. Natural convection now includes de Vahl
 Davis (Nu 1.12012 at Ra = 1e3, 2.26813 at Ra = 1e4), finite-amplitude
 Rayleigh–Bénard (Nu 2.1393 at Ra = 5000 against Clever & Busse 2.112) and
 conjugate convection around a hot disc (Ra_D = 1382). Spatial convergence is

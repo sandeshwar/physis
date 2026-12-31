@@ -476,9 +476,31 @@ pub(crate) fn advective_tendency(
         y: v.clone(),
     };
     speed.set_bounds(centre);
-    let advect_u = advect_limited(&uc, &speed);
-    let advect_v = advect_limited(&vc, &speed);
+    let inlet = |side: FlowBc, value: f64| (side == FlowBc::Inflow).then_some(value);
+    // The normal velocity at an inlet is the prescribed one; the tangential
+    // velocity is zero there.
+    let advect_u = advect_limited(&uc, &speed, &|side, index| match side {
+        Side::Left => inlet(bounds.left, inflow_u(grid, walls, index as isize)),
+        Side::Right => inlet(bounds.right, -inflow_u(grid, walls, index as isize)),
+        Side::Bottom => inlet(bounds.bottom, 0.0),
+        Side::Top => inlet(bounds.top, 0.0),
+    });
+    let advect_v = advect_limited(&vc, &speed, &|side, index| match side {
+        Side::Left => inlet(bounds.left, 0.0),
+        Side::Right => inlet(bounds.right, 0.0),
+        Side::Bottom => inlet(bounds.bottom, inflow_v(grid, walls, index as isize)),
+        Side::Top => inlet(bounds.top, -inflow_v(grid, walls, index as isize)),
+    });
     (advect_u, advect_v)
+}
+
+/// A side of the domain.
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+    Bottom,
+    Top,
 }
 
 /// Conservative cell-centred `-div(u phi)` with the TVD-limited second-order
@@ -491,12 +513,49 @@ pub(crate) fn advective_tendency(
 /// momentum face velocity is only ever a blend of adjacent values, so an
 /// unlimited extrapolation here would feed a new extremum back into the
 /// buoyancy-driven flow.
-fn advect_limited(field: &Scalar2D, velocity: &FaceVector2D) -> Scalar2D {
+///
+/// `inlet` gives the value prescribed on a side at a tangential index, or
+/// `None` where the side is not an inlet. Flow entering there carries that
+/// value, and the ghost behind it puts the value on the face. Using the first
+/// cell's own value instead removes the advection from that cell.
+fn advect_limited(
+    field: &Scalar2D,
+    velocity: &FaceVector2D,
+    inlet: &dyn Fn(Side, usize) -> Option<f64>,
+) -> Scalar2D {
     let grid = field.grid().clone();
     let mut sample = field.clone();
     sample.apply_boundary();
     let mut speed = velocity.clone();
     speed.apply_boundary();
+    let (nx, ny) = (grid.nx() as isize, grid.ny() as isize);
+    let at = |cell: (isize, isize)| {
+        let side = if cell.0 < 0 {
+            Some((Side::Left, cell.1, (0, cell.1)))
+        } else if cell.0 >= nx {
+            Some((Side::Right, cell.1, (nx - 1, cell.1)))
+        } else if cell.1 < 0 {
+            Some((Side::Bottom, cell.0, (cell.0, 0)))
+        } else if cell.1 >= ny {
+            Some((Side::Top, cell.0, (cell.0, ny - 1)))
+        } else {
+            None
+        };
+        match side.and_then(|(side, index, first)| Some((inlet(side, index as usize)?, first))) {
+            Some((value, first)) => 2.0 * value - sample.value(first.0, first.1),
+            None => sample.value(cell.0, cell.1),
+        }
+    };
+    // The prescribed value for flow entering through the low or high side.
+    let entering = |low: Side, high: Side, face: usize, count: usize, index: usize, rate: f64| {
+        if face == 0 && rate >= 0.0 {
+            inlet(low, index)
+        } else if face == count && rate < 0.0 {
+            inlet(high, index)
+        } else {
+            None
+        }
+    };
     let mut flux = FaceVector2D {
         x: Scalar2D::x_face(grid.clone()),
         y: Scalar2D::y_face(grid.clone()),
@@ -517,11 +576,8 @@ fn advect_limited(field: &Scalar2D, velocity: &FaceVector2D) -> Scalar2D {
                     (i as isize - 1, j as isize),
                 )
             };
-            let face = crate::flux::limited_upwind_face(
-                sample.value(near.0, near.1),
-                sample.value(far.0, far.1),
-                sample.value(down.0, down.1),
-            );
+            let face = entering(Side::Left, Side::Right, i, grid.nx(), j, rate)
+                .unwrap_or_else(|| crate::flux::limited_upwind_face(at(near), at(far), at(down)));
             flux.x.set(i, j, [rate * face]);
         }
     }
@@ -541,11 +597,8 @@ fn advect_limited(field: &Scalar2D, velocity: &FaceVector2D) -> Scalar2D {
                     (i as isize, j as isize - 1),
                 )
             };
-            let face = crate::flux::limited_upwind_face(
-                sample.value(near.0, near.1),
-                sample.value(far.0, far.1),
-                sample.value(down.0, down.1),
-            );
+            let face = entering(Side::Bottom, Side::Top, j, grid.ny(), i, rate)
+                .unwrap_or_else(|| crate::flux::limited_upwind_face(at(near), at(far), at(down)));
             flux.y.set(i, j, [rate * face]);
         }
     }

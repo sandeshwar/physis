@@ -4541,14 +4541,14 @@ material Tissue {
 body Bar : SoftBody<Tissue> {
     shape: Box3D(size: (0.06, 0.06, 0.2)<m>),
     pos: (0.03, 0.03, 0.1)<m>,
-    spacing: 0.02<m>,
+    spacing: 0.01<m>,
     fracture_strength: 200<Pa>,
     fracture_energy: 1.6<J/m^2>,
     fracture_band: 0.05<m>,
-    grip_velocity: 0.05<m/s>
+    grip_velocity: 0.02<m/s>
 }
 
-solve Tension for 0.28<s> {
+solve Tension for 0.7<s> {
     timestep : local_cfl(max_courant: 0.1)
 }
 "#;

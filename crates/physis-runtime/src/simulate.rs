@@ -1344,7 +1344,9 @@ pub fn clamp_coupled_dt(
         let cell = grid.dx().min(grid.dy());
         let speed = flow.velocity().max_speed();
         let budget = 2.0 * max_acceleration * cfl.max_courant * cell;
-        let accelerated = (-speed + (speed * speed + budget).sqrt()) / (2.0 * max_acceleration);
+        // The root in the form that does not subtract: `-speed + sqrt(..)` cancels
+        // to zero when the acceleration is tiny beside the speed.
+        let accelerated = cfl.max_courant * cell / (speed + (speed * speed + budget).sqrt());
         limit = limit.min(accelerated);
     }
     Ok(limit)
@@ -1372,7 +1374,9 @@ pub fn clamp_coupled_dt3d(
         let cell = grid.dx().min(grid.dy()).min(grid.dz());
         let speed = flow.velocity().max_speed();
         let budget = 2.0 * max_acceleration * cfl.max_courant * cell;
-        let accelerated = (-speed + (speed * speed + budget).sqrt()) / (2.0 * max_acceleration);
+        // The root in the form that does not subtract: `-speed + sqrt(..)` cancels
+        // to zero when the acceleration is tiny beside the speed.
+        let accelerated = cfl.max_courant * cell / (speed + (speed * speed + budget).sqrt());
         limit = limit.min(accelerated);
     }
     Ok(limit)
@@ -9116,6 +9120,14 @@ mod tests {
         assert!(
             (dt - expected).abs() <= 1e-9 * expected,
             "dt {dt:e} vs {expected:e}"
+        );
+
+        // Rounding in a temperature leaves a buoyancy near 1e-16 m/s². It must
+        // give the velocity limit, not a zero step.
+        let faint = clamp_coupled_dt(&flow, &thermal, &cfl, 1.0e-16, 1.0e9).unwrap();
+        assert!(
+            (faint - flow_limit).abs() <= 1e-9 * flow_limit,
+            "dt {faint:e} vs {flow_limit:e}"
         );
 
         // Without a buoyant acceleration the velocity limit is the binding one.

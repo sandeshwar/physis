@@ -232,6 +232,7 @@ fn face_x(i: i32, j: i32, k: i32, one: f32) -> Ds {
             one,
         );
     }
+    phi = inlet_x(phi, i, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(near_i, j, k));
     let gradient = ds_mul(
         ds_sub(state_at(i, j, k, one), state_at(i - 1, j, k, one), one),
@@ -260,6 +261,7 @@ fn face_y(i: i32, j: i32, k: i32, one: f32) -> Ds {
             one,
         );
     }
+    phi = inlet_y(phi, j, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, near_j, k));
     let gradient = ds_mul(
         ds_sub(state_at(i, j, k, one), state_at(i, j - 1, k, one), one),
@@ -288,6 +290,7 @@ fn face_z(i: i32, j: i32, k: i32, one: f32) -> Ds {
             one,
         );
     }
+    phi = inlet_z(phi, k, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, j, near_k));
     let gradient = ds_mul(
         ds_sub(state_at(i, j, k, one), state_at(i, j, k - 1, one), one),

@@ -74,7 +74,7 @@
       "area": "Continuum flow and heat",
       "evidence_level": "E3",
       "review_status": "independent",
-      "level_scope": "E3 (bounded) only for Ghia Re=100 cavity centreline (asserted max|du|<0.03 on 32x32; measured 0.00410) and de Vahl Davis Nu at Ra=1e3/1e4, Pr=0.71 (asserted <2%; measured +0.19%/+1.12%). Schaefer-Turek cylinder: matched channel geometry at coarse 6 cells/D with wide asserted bands (Re=100 Cd 2.0-3.5, St 0.20-0.31; measured Cd 3.0910/St 0.2730 vs published 3.22/0.30); the tighter 12 cells/D check is ignored by default and is not counted toward E3. Clever & Busse rolls: Pr=1 solver vs Pr=0.71/7 references (asserted <5%, measured +0.9% to +2.1%), i.e. unmatched-Pr trend agreement, not E3. E2 for MMS orders, heat-mode decay (two grids) and the Poiseuille parabola.",
+      "level_scope": "E3 (bounded) only for Ghia Re=100 cavity centreline (asserted max|du|<0.03 on 32x32; measured 0.00410) and de Vahl Davis Nu at Ra=1e3/1e4, Pr=0.71 (asserted <2%; measured +0.19%/+1.12%). Schaefer-Turek cylinder: matched channel geometry at coarse 6 cells/D with wide asserted bands (Re=100 Cd 2.0-3.5, St 0.20-0.31; measured Cd 3.3563/St 0.2797 vs published 3.22/0.30); steady Re=20 drag asserted within 2.5% of the published 5.5795 on one grid; the tighter 12 cells/D check is ignored by default and is not counted toward E3. Clever & Busse rolls: Pr=1 solver vs Pr=0.71/7 references (asserted <5%, measured +0.9% to +2.1%), i.e. unmatched-Pr trend agreement, not E3. E2 for MMS orders, heat-mode decay (two grids) and the Poiseuille parabola.",
       "formulation_doc": "docs/architecture.md",
       "tests": [
         "crates/physis-discir/tests/flow_cavity.rs",

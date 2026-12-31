@@ -5,12 +5,15 @@ use std::fmt;
 use std::time::Instant;
 
 use physis_space::advect::Face;
-use physis_space::schedule::{MAX_BUCKETS, Plan, Schedule, ScheduleConfig, max_gradient};
+use physis_space::schedule::{
+    MAX_BUCKETS, Plan, Schedule, ScheduleConfig, bucket_for_cfl, max_gradient,
+};
 use physis_space::{Cell, Key, MAX_LEVEL, Space, SpaceError, TILE_SIDE, Tile};
 
 use crate::field::{FaceVector2D, Scalar2D};
 use crate::flux::{
-    AdvectionDiffusion, AdvectionScheme, FaceFluxes, StepError, coefficient_value, face_fluxes,
+    AdvectionDiffusion, AdvectionScheme, FaceFluxes, Inlet, StepError, coefficient_value,
+    face_fluxes_with_inlets,
 };
 use crate::grid::{Bc, Bounds, Grid2D, GridError, Location};
 use crate::kahan::KahanSum;
@@ -152,6 +155,25 @@ impl Brick {
             || (self.origin[0] + self.side == grid.nx() && matches!(bounds.right, Bc::Dirichlet(_)))
             || (self.origin[1] == 0 && matches!(bounds.bottom, Bc::Dirichlet(_)))
             || (self.origin[1] + self.side == grid.ny() && matches!(bounds.top, Bc::Dirichlet(_)))
+    }
+
+    /// The domain's prescribed-value sides this brick touches, as faces of its
+    /// padded grid.
+    fn inlets(&self, grid: &Grid2D, bounds: Bounds) -> [Inlet; 4] {
+        let end = HALO + self.side;
+        let side = |touches: bool, bc: Bc, face: usize| {
+            if touches {
+                Inlet::new(bc, face)
+            } else {
+                Inlet::NONE
+            }
+        };
+        [
+            side(self.origin[0] == 0, bounds.left, HALO),
+            side(self.origin[0] + self.side == grid.nx(), bounds.right, end),
+            side(self.origin[1] == 0, bounds.bottom, HALO),
+            side(self.origin[1] + self.side == grid.ny(), bounds.top, end),
+        ]
     }
 
     /// Global key of the x-face at `local` `[face, row]`.
@@ -533,7 +555,11 @@ impl TiledDomain {
                 }
                 activity_of(activity, space, bricks, index, *key, tile, dt)
             };
-            self.schedule.plan_interval(space, &mut measure)
+            // A quiet brick may still be near its stability limit, so the
+            // bucket is also held to the brick's own Courant number.
+            let mut cap = |key: &Key| bucket_for_cfl(bricks[index[key]].max_cfl(dt));
+            self.schedule
+                .plan_interval_capped(space, &mut measure, &mut cap)
         };
 
         let side = self.brick_side;
@@ -644,7 +670,11 @@ impl TiledDomain {
         for key in plan.awake_tiles().chain(woken.iter()) {
             let brick = &self.bricks[self.index[key]];
             let padded = self.gather(brick);
-            let fluxes = face_fluxes(&padded, &brick.model);
+            let fluxes = face_fluxes_with_inlets(
+                &padded,
+                &brick.model,
+                &brick.inlets(&self.grid, self.state_bounds),
+            );
             for row in HALO..HALO + side {
                 for face in [HALO, HALO + side] {
                     exchange.publish(

@@ -197,16 +197,6 @@ fn wrap_index(i: i32, n: i32) -> i32 {
     return ((i % n) + n) % n;
 }
 
-fn clamp_index(i: i32, n: i32) -> i32 {
-    if (i < 0) {
-        return 0;
-    }
-    if (i >= n) {
-        return n - 1;
-    }
-    return i;
-}
-
 fn ds_ge_zero(a: Ds) -> bool {
     return a.hi > 0.0 || (a.hi == 0.0 && a.lo >= 0.0);
 }
@@ -287,47 +277,75 @@ fn advect_cell(i: i32, j: i32, k: i32) -> vec3<i32> {
     return vec3<i32>(ii, jj, kk);
 }
 
+// True when cell `(i, j, k)` lies behind an inlet side.
+fn behind_inlet(i: i32, j: i32, k: i32) -> bool {
+    return (i < 0 && params.bounds_a.x == BC_INFLOW)
+        || (i >= dims_nx() && params.bounds_a.y == BC_INFLOW)
+        || (j < 0 && params.bounds_a.z == BC_INFLOW)
+        || (j >= dims_ny() && params.bounds_a.w == BC_INFLOW)
+        || (k < 0 && params.bounds_b.x == BC_INFLOW)
+        || (k >= dims_nz() && params.bounds_b.y == BC_INFLOW);
+}
+
+// Velocity prescribed on the inlet side in front of a cell, for the component
+// whose axis has index `n` of `count`: the inflow speed for the normal
+// component, zero for the tangential ones.
+fn inlet_velocity(n: i32, count: i32) -> Ds {
+    if (n < 0) {
+        return to_ds(params.inflow_velocity);
+    }
+    if (n >= count) {
+        return ds_neg(to_ds(params.inflow_velocity));
+    }
+    return Ds(0.0, 0.0);
+}
+
+// The ghost behind an inlet puts the prescribed velocity on the face.
 fn uc_cell(i: i32, j: i32, k: i32) -> Ds {
     let p = advect_cell(i, j, k);
-    return to_ds(uc[cell_slot(p.x, p.y, p.z)]);
+    let value = to_ds(uc[cell_slot(p.x, p.y, p.z)]);
+    if (behind_inlet(i, j, k)) {
+        return ds_sub(ds_mul_f32(inlet_velocity(i, dims_nx()), 2.0), value, params.one);
+    }
+    return value;
 }
 
 fn vc_cell(i: i32, j: i32, k: i32) -> Ds {
     let p = advect_cell(i, j, k);
-    return to_ds(vc[cell_slot(p.x, p.y, p.z)]);
+    let value = to_ds(vc[cell_slot(p.x, p.y, p.z)]);
+    if (behind_inlet(i, j, k)) {
+        return ds_sub(ds_mul_f32(inlet_velocity(j, dims_ny()), 2.0), value, params.one);
+    }
+    return value;
 }
 
 fn wc_cell(i: i32, j: i32, k: i32) -> Ds {
     let p = advect_cell(i, j, k);
-    return to_ds(wc[cell_slot(p.x, p.y, p.z)]);
+    let value = to_ds(wc[cell_slot(p.x, p.y, p.z)]);
+    if (behind_inlet(i, j, k)) {
+        return ds_sub(ds_mul_f32(inlet_velocity(k, dims_nz()), 2.0), value, params.one);
+    }
+    return value;
 }
 
 fn adv_u_cell(i: i32, j: i32, k: i32) -> Ds {
-    let ii = clamp_index(i, dims_nx());
-    let jj = clamp_index(j, dims_ny());
-    let kk = clamp_index(k, dims_nz());
-    return to_ds(adv_u[cell_slot(ii, jj, kk)]);
+    let p = advect_cell(i, j, k);
+    return to_ds(adv_u[cell_slot(p.x, p.y, p.z)]);
 }
 
 fn adv_v_cell(i: i32, j: i32, k: i32) -> Ds {
-    let ii = clamp_index(i, dims_nx());
-    let jj = clamp_index(j, dims_ny());
-    let kk = clamp_index(k, dims_nz());
-    return to_ds(adv_v[cell_slot(ii, jj, kk)]);
+    let p = advect_cell(i, j, k);
+    return to_ds(adv_v[cell_slot(p.x, p.y, p.z)]);
 }
 
 fn adv_w_cell(i: i32, j: i32, k: i32) -> Ds {
-    let ii = clamp_index(i, dims_nx());
-    let jj = clamp_index(j, dims_ny());
-    let kk = clamp_index(k, dims_nz());
-    return to_ds(adv_w[cell_slot(ii, jj, kk)]);
+    let p = advect_cell(i, j, k);
+    return to_ds(adv_w[cell_slot(p.x, p.y, p.z)]);
 }
 
 fn temperature_at(i: i32, j: i32, k: i32) -> Ds {
-    let ii = clamp_index(i, dims_nx());
-    let jj = clamp_index(j, dims_ny());
-    let kk = clamp_index(k, dims_nz());
-    return to_ds(temperature[cell_slot(ii, jj, kk)]);
+    let p = advect_cell(i, j, k);
+    return to_ds(temperature[cell_slot(p.x, p.y, p.z)]);
 }
 
 fn is_body(i: i32, j: i32, k: i32) -> bool {
@@ -845,21 +863,27 @@ fn face_flux(@builtin(global_invocation_id) gid: vec3<u32>) {
                 far_i = i + 1;
                 down_i = i - 1;
             }
-            let du = face_value(
+            var du = face_value(
                 uc_cell(near_i, j, k),
                 uc_cell(far_i, j, k),
                 uc_cell(down_i, j, k),
             );
-            let dv = face_value(
+            var dv = face_value(
                 vc_cell(near_i, j, k),
                 vc_cell(far_i, j, k),
                 vc_cell(down_i, j, k),
             );
-            let dw = face_value(
+            var dw = face_value(
                 wc_cell(near_i, j, k),
                 wc_cell(far_i, j, k),
                 wc_cell(down_i, j, k),
             );
+            // Flow entering through an inlet carries the prescribed velocity.
+            if (behind_inlet(near_i, j, k)) {
+                du = inlet_velocity(near_i, dims_nx());
+                dv = inlet_velocity(j, dims_ny());
+                dw = inlet_velocity(k, dims_nz());
+            }
             flux_x[idx] = to_vec(ds_mul(rate, du));
             flux_x[total_u + idx] = to_vec(ds_mul(rate, dv));
             flux_x[2u * total_u + idx] = to_vec(ds_mul(rate, dw));
@@ -882,21 +906,27 @@ fn face_flux(@builtin(global_invocation_id) gid: vec3<u32>) {
                 far_j = j + 1;
                 down_j = j - 1;
             }
-            let du = face_value(
+            var du = face_value(
                 uc_cell(i, near_j, k),
                 uc_cell(i, far_j, k),
                 uc_cell(i, down_j, k),
             );
-            let dv = face_value(
+            var dv = face_value(
                 vc_cell(i, near_j, k),
                 vc_cell(i, far_j, k),
                 vc_cell(i, down_j, k),
             );
-            let dw = face_value(
+            var dw = face_value(
                 wc_cell(i, near_j, k),
                 wc_cell(i, far_j, k),
                 wc_cell(i, down_j, k),
             );
+            // Flow entering through an inlet carries the prescribed velocity.
+            if (behind_inlet(i, near_j, k)) {
+                du = inlet_velocity(i, dims_nx());
+                dv = inlet_velocity(near_j, dims_ny());
+                dw = inlet_velocity(k, dims_nz());
+            }
             flux_y[k0] = to_vec(ds_mul(rate, du));
             flux_y[total_v + k0] = to_vec(ds_mul(rate, dv));
             flux_y[2u * total_v + k0] = to_vec(ds_mul(rate, dw));
@@ -919,21 +949,27 @@ fn face_flux(@builtin(global_invocation_id) gid: vec3<u32>) {
                 far_k = k + 1;
                 down_k = k - 1;
             }
-            let du = face_value(
+            var du = face_value(
                 uc_cell(i, j, near_k),
                 uc_cell(i, j, far_k),
                 uc_cell(i, j, down_k),
             );
-            let dv = face_value(
+            var dv = face_value(
                 vc_cell(i, j, near_k),
                 vc_cell(i, j, far_k),
                 vc_cell(i, j, down_k),
             );
-            let dw = face_value(
+            var dw = face_value(
                 wc_cell(i, j, near_k),
                 wc_cell(i, j, far_k),
                 wc_cell(i, j, down_k),
             );
+            // Flow entering through an inlet carries the prescribed velocity.
+            if (behind_inlet(i, j, near_k)) {
+                du = inlet_velocity(i, dims_nx());
+                dv = inlet_velocity(j, dims_ny());
+                dw = inlet_velocity(near_k, dims_nz());
+            }
             let wl = w_len();
             flux_z[k0] = to_vec(ds_mul(rate, du));
             flux_z[wl + k0] = to_vec(ds_mul(rate, dv));

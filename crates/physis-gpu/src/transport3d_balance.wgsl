@@ -211,6 +211,7 @@ fn face_x(which: u32, i: i32, j: i32, k: i32, one: f32) -> Ds {
         );
     }
     let upstream_i = select(i, i - 1, upstream);
+    phi = inlet_x(phi, i, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(upstream_i, j, k));
     let gradient = ds_sub(state_at(which, i, j, k, one), state_at(which, i - 1, j, k, one), one);
     let face_k = harmonic(conductivity_at(i - 1, j, k), conductivity_at(i, j, k), one);
@@ -237,6 +238,7 @@ fn face_y(which: u32, i: i32, j: i32, k: i32, one: f32) -> Ds {
         );
     }
     let upstream_j = select(j, j - 1, upstream);
+    phi = inlet_y(phi, j, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, upstream_j, k));
     let gradient = ds_sub(state_at(which, i, j, k, one), state_at(which, i, j - 1, k, one), one);
     let face_k = harmonic(conductivity_at(i, j - 1, k), conductivity_at(i, j, k), one);
@@ -263,6 +265,7 @@ fn face_z(which: u32, i: i32, j: i32, k: i32, one: f32) -> Ds {
         );
     }
     let upstream_k = select(k, k - 1, upstream);
+    phi = inlet_z(phi, k, upstream);
     let advective = ds_mul(ds_mul(phi, speed), capacity_at(i, j, upstream_k));
     let gradient = ds_sub(state_at(which, i, j, k, one), state_at(which, i, j, k - 1, one), one);
     let face_k = harmonic(conductivity_at(i, j, k - 1), conductivity_at(i, j, k), one);

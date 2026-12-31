@@ -97,3 +97,36 @@ fn capacity_at(x: i32, y: i32, z: i32) -> Ds {
 fn conductivity_at(x: i32, y: i32, z: i32) -> Ds {
     return to_ds(conductivity[material_slot(x, y, z)]);
 }
+
+// The value carried through a prescribed-value wall by flow entering the
+// domain is the wall value itself, not the mirror ghost. `upstream` is true for
+// a non-negative speed. Elsewhere the reconstructed `phi` stands.
+fn inlet_x(phi: Ds, i: i32, upstream: bool) -> Ds {
+    if (i == 0 && upstream && params.bc_xy.x == BC_DIRICHLET) {
+        return wall_left();
+    }
+    if (i == i32(params.dims.x) && !upstream && params.bc_xy.y == BC_DIRICHLET) {
+        return wall_right();
+    }
+    return phi;
+}
+
+fn inlet_y(phi: Ds, j: i32, upstream: bool) -> Ds {
+    if (j == 0 && upstream && params.bc_xy.z == BC_DIRICHLET) {
+        return wall_bottom();
+    }
+    if (j == i32(params.dims.y) && !upstream && params.bc_xy.w == BC_DIRICHLET) {
+        return wall_top();
+    }
+    return phi;
+}
+
+fn inlet_z(phi: Ds, k: i32, upstream: bool) -> Ds {
+    if (k == 0 && upstream && params.bc_z.x == BC_DIRICHLET) {
+        return wall_back();
+    }
+    if (k == i32(params.dims.z) && !upstream && params.bc_z.y == BC_DIRICHLET) {
+        return wall_front();
+    }
+    return phi;
+}

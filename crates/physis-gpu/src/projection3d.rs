@@ -48,7 +48,7 @@ use crate::device::{Device, GpuError};
 use crate::float_float::{Ds, shader_source};
 use crate::grid3d::Grid3D;
 use crate::projection::{ConvergenceSample, ProjectionBc};
-use crate::support::{map_buffer, read_back, storage_entry};
+use crate::support::{map_buffer, read_back, storage_entry, unit_gain};
 use crate::velocity3d::{StaggeredVelocity3D, face_counts};
 
 const PROJECTION3D_WGSL: &str = include_str!("projection3d.wgsl");
@@ -536,6 +536,8 @@ pub struct PressureProjection3D<'a> {
     fluid_host: Vec<bool>,
     pipelines: Pipelines3D,
     buffers: ProjectionBuffers3D,
+    /// Factor on the right-hand side and potential held by the device.
+    gain: f64,
     coarse: Vec<CoarseLevel3D>,
 }
 
@@ -962,6 +964,7 @@ impl<'a> PressureProjection3D<'a> {
                 control,
                 bind_group,
             },
+            gain: 1.0,
             coarse,
         })
     }
@@ -1026,10 +1029,12 @@ impl<'a> PressureProjection3D<'a> {
                 }],
             });
         }
+        self.gain = unit_gain(rhs.iter().fold(0.0, |a, b| a.max(b.abs())));
+        let rhs: Vec<f64> = rhs.iter().map(|value| value * self.gain).collect();
         self.write_params(1.0);
         self.device
             .queue()
-            .write_buffer(&self.buffers.b, 0, &interleave(rhs));
+            .write_buffer(&self.buffers.b, 0, &interleave(&rhs));
         self.upload_guess(initial)?;
         self.encode_rhs_summary()?;
         let cg = self.run_solver()?;
@@ -1175,6 +1180,7 @@ impl<'a> PressureProjection3D<'a> {
             });
         }
 
+        self.gain = unit_gain(self.largest_divergence(&vx, &vy, &vz) / dt);
         self.write_params(dt);
         self.device
             .queue()
@@ -1190,6 +1196,28 @@ impl<'a> PressureProjection3D<'a> {
         let cg = self.run_solver()?;
         self.encode_velocity_update()?;
         Ok(cg)
+    }
+
+    /// Largest divergence of a staggered velocity over the fluid cells.
+    fn largest_divergence(&self, vx: &[f64], vy: &[f64], vz: &[f64]) -> f64 {
+        let [nx, ny] = [self.nx, self.ny].map(|n| n as usize);
+        let config = &self.config;
+        let mut largest = 0.0_f64;
+        for (cell, _) in self
+            .fluid_host
+            .iter()
+            .enumerate()
+            .filter(|(_, fluid)| **fluid)
+        {
+            let (i, j, k) = (cell % nx, cell / nx % ny, cell / nx / ny);
+            let x = i + (nx + 1) * (j + ny * k);
+            let y = i + nx * (j + (ny + 1) * k);
+            let divergence = (vx[x + 1] - vx[x]) / config.dx
+                + (vy[y + nx] - vy[y]) / config.dy
+                + (vz[cell + nx * ny] - vz[cell]) / config.dz;
+            largest = largest.max(divergence.abs());
+        }
+        largest
     }
 
     fn write_params(&self, dt: f64) {
@@ -1248,8 +1276,8 @@ impl<'a> PressureProjection3D<'a> {
         write_ds(&mut data, 88, Ds::from_f64(1.0 / (dx * dx)));
         write_ds(&mut data, 96, Ds::from_f64(1.0 / (dy * dy)));
         write_ds(&mut data, 104, Ds::from_f64(1.0 / (dz * dz)));
-        write_ds(&mut data, 112, Ds::from_f64(1.0 / dt));
-        write_ds(&mut data, 120, Ds::from_f64(dt));
+        write_ds(&mut data, 112, Ds::from_f64(self.gain / dt));
+        write_ds(&mut data, 120, Ds::from_f64(dt / self.gain));
         let tolerance = self.config.tolerance;
         write_ds(&mut data, 128, Ds::from_f64(tolerance * tolerance));
         data[136..140].copy_from_slice(&1.0_f32.to_le_bytes());
@@ -1281,7 +1309,7 @@ impl<'a> PressureProjection3D<'a> {
                 let mean = sum / f64::from(self.fluid_count);
                 for (index, value) in guess.iter_mut().enumerate() {
                     if self.fluid_host[index] {
-                        *value -= mean;
+                        *value = (*value - mean) * self.gain;
                     }
                 }
             }
@@ -1797,7 +1825,7 @@ impl<'a> PressureProjection3D<'a> {
         Ok(primary
             .iter()
             .zip(&compensation)
-            .map(|(value, correction)| value + correction)
+            .map(|(value, correction)| (value + correction) / self.gain)
             .collect())
     }
 

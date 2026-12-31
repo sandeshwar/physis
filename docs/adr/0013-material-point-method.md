@@ -45,6 +45,7 @@ Modules:
 | `material` | `NeoHookean` in Lamé parameters: Kirchhoff stress, strain energy, wave speeds |
 | `viscoelastic` | `Viscoelastic` objective standard linear solid (reference-frame Maxwell branch, free energy + viscous dissipation), `ViscoelasticBody` |
 | `plasticity` | `J2Plasticity` return mapping with linear isotropic hardening, `PlasticBody`, energy ledger |
+| `crack` | the damage field of a cohesive crack of width `ℓ_c` (phase field), shared by both damaging bodies |
 | `damage` | scalar crack-band damage `d ∈ [0, 1]`, fracture-energy calibration, tensile equivalent invariant, `FractureBody`, grips and grip-work ledger |
 | `plastic_damage` | coupled J2 plasticity on the effective stress, degraded by damage, and one shared dissipation ledger, `PlasticDamageBody` |
 | `resample` | particle splitting for over-resolved material points, `ResampledMpm` |
@@ -271,8 +272,8 @@ Details:
 
 - **Scalar damage** degrades stiffness by `(1 − d)`,
   `ψ(F, d) = (1 − d) ψ₀(F)`, `τ(F, d) = (1 − d) τ₀(F)`, with
-  `d ∈ [0, 1]` and no healing (`d` is a monotone function of the irreversible
-  peak strain).
+  `d ∈ [0, 1]` and no healing (the crack phase that sets `d` never decreases,
+  see [below](#fracture-energy-of-a-crack)).
 - **Multiaxial driving invariant.** The damage variable is driven by the
   energy-equivalent tensile strain
   `κ = σ_eq/E`, where `σ_eq = √(2 E ψ₀(F))` if the largest principal Kirchhoff
@@ -305,15 +306,15 @@ Details:
   pure shear `32.027533 J/m³` (`+0.0860 %`, onset `200.006 Pa`), all at
   `d = 1`; the compression band gives `d = 0` and zero dissipation.
 - **MPM bars.** On the z-bar/x-bar tension fixture `f_t = 200 Pa`,
-  `G_c = 1.6 J/m²`, `ℓ_c = 0.05 m`, `E = 10 kPa`, the peak mean axial stress is
-  `197.717 Pa` (`−1.14 %` from `f_t`), the internal damage dissipation is
-  `5.8888e-3 J` against `G_c A = 5.7600e-3 J` (`+2.24 %`), with broken fraction
-  `0.200`, mean damage `0.475`, released elastic energy `2.3123e-3 J` and
-  stored elastic energy `6.6983e-4 J`. The coarse-mesh dynamically fracturing
-  bar has two-sided closure residual range `[-3.054e-3, -1.089e-4] J`, which is
-  APIC transfer damping of the opening crack (the test bounds it at 0.6 of the
-  fracture budget); tight two-sided closure is measured on the homogeneous band
-  and on the free damaging bar below.
+  `G_c = 1.6 J/m²`, `ℓ_c = 0.05 m`, `E = 10 kPa`, spacing `0.01 m`, pulled at
+  `0.02 m/s`, the peak mean axial stress is `190.909 Pa` (`−4.55 %` from
+  `f_t`; the mean lags the crack, whose stress reaches `f_t` first), the
+  internal damage dissipation is `6.1309e-3 J` against `G_c A = 5.7600e-3 J`
+  (`+6.4 %`), with broken fraction `0.050`, mean damage `0.363`, released
+  elastic energy `2.1736e-3 J` and stored elastic energy `9.8147e-5 J`. The
+  two-sided closure residual range is `[-1.05e-3, -1.56e-5] J`, which is APIC
+  transfer damping of the opening crack; tight two-sided closure is measured on
+  the homogeneous band and on the free damaging bar below.
 - **Grip work and override work.** A velocity grip replaces a node's natural
   velocity `v_nat` by `target`. The constraint's gross work is the impulse at
   the prescribed velocity,
@@ -333,8 +334,8 @@ Details:
   `[-9.447e-4, -1.089e-4] J` (`1.41 %` of gross work); `damage_dissipation`
   and `dissipated` are exactly zero. Free damaging bar (pre-strained
   `diag(1.1, 0.97, 0.97)`, no grips): initial energy `3.4326e-2 J`, final
-  stored `1.4504e-4 J`, dissipation `2.9102e-2 J`, closure range
-  `[-1.958e-3, -2.453e-4] J` (`5.70 %` of initial), mean damage `0.853`.
+  stored `1.3554e-4 J`, dissipation `2.9073e-2 J`, closure range
+  `[-1.962e-3, -2.453e-4] J` (`5.71 %` of initial), mean damage `0.853`.
   Plastic bar: gross work `1.4644e-2 J` (`ΔK = 9.5933e-4` + override
   `1.3685e-2`), closure range `[-1.912e-4, -1.742e-5] J`; the material-point
   plastic ledger closes to `[-8.87e-5, -1.29e-8] J/m³`.
@@ -342,24 +343,44 @@ Details:
 #### Fracture energy of a crack
 
 The law gives each unit of volume `G_c/ℓ_c`, so a crack costs `G_c` per area
-only if the failed volume per area is `ℓ_c`. The damage is local, and nothing
-ties the width of the failed zone to `ℓ_c`: it is one or two layers of material
-points, each costing about `G_c Δ/ℓ_c` for a spacing `Δ`. Measured on slowly
-pulled bars, with `D` the dissipated energy and `2 G_c/f_t` the full opening:
+only if the failed volume per area is `ℓ_c`. Computed point by point, the damage
+localised on one or two layers whatever `ℓ_c` was, and the energy followed the
+spacing: `D/(G_c A)` was 2.42 at the old default `ℓ_c = Δ` and fell in
+proportion as `ℓ_c` grew.
 
-- With `ℓ_c = Δ`, the default, two layers failed in nearly every run and
-  `D/(G_c A)` was 2.2 to 2.6 at openings of 0.25 to 0.8 spacings. Where a
-  single layer failed it was 1.2.
-- A larger `ℓ_c` lowers the energy in proportion: 0.60 at `2Δ` and 0.30 at `4Δ`
-  where it was 1.20 at `Δ`. A fixed `ℓ_c` therefore depends on the mesh.
-- The full opening must stay below the spacing. Beyond it, material points lose
-  contact before any of them has failed. A fixed material gave 1.96, 0.90 and
-  0.44 at openings of 0.8, 1.6 and 3.2 spacings.
+`crack.rs` therefore solves the damage as a field, with the phase-field
+regularised cohesive zone model of Wu (J. Mech. Phys. Solids 103, 2017) for
+linear softening. With the crack phase `s ∈ [0, 1]` and `x = (1 − s)²`, it
+minimises
 
-So `G_c` sets the energy of a crack to within a factor of about 2.5 at best. The
-language prints a warning when `ℓ_c` is not the spacing or the opening exceeds
-it. An energy that does not depend on the mesh or on the number of failed layers
-needs a non-local or phase-field model.
+```text
+E(s) = ∫ g(x) ψ₀ + (G_c/ℓ_c) (1 − x) + (G_c ℓ_c/π²) |∇s|² dV
+g(x) = 1 − d = x / (b + (1 − b) x),      b = ε_f/ε₀
+```
+
+subject to `s` never decreasing. Where the strain is uniform the gradient
+vanishes and the minimum is the crack-band law above, so the calibration, the
+onset at `f_t` and the homogeneous-band figures are unchanged. Where the damage
+localises, the last two terms integrate to `G_c` per area over a profile of
+width `ℓ_c`. The field lives on the reference positions of the points, linked
+to their nearest neighbours, and is solved by projected Gauss–Seidel sweeps.
+Points inside a grip are held intact: a crack at a free end has half a profile
+and would cost half of `G_c`.
+
+The default width is five spacings. Measured on slowly pulled bars, with `D`
+the damage dissipation:
+
+- one failed layer gives `D/(G_c A)` of 0.99 to 1.02, two layers 1.07 to 1.15,
+  over widths of 3 to 8 spacings and openings `2 G_c/f_t` up to 1.6 spacings;
+- the test bar above gives 1.27 with 2.5 points across the width and 1.06 with
+  five, so refinement at a fixed `ℓ_c` converges;
+- at an opening of 2.4 spacings the points can lose contact before the crack
+  has failed, and `D/(G_c A)` can fall to 0.74.
+
+A run prints a warning when `ℓ_c` is below three spacings or cells, when it is
+so wide that no softening is left (`ℓ_c ≥ 2 E G_c/f_t²`), or when the opening
+exceeds 1.6 spacings. A pull that is fast against the wave speed damages the
+whole bar before it localises and costs more than one crack.
 
 ## Alternatives rejected
 
@@ -396,13 +417,10 @@ needs a non-local or phase-field model.
   25 cells, 0.095 % at 50), not by `dt` (0.165 pp over a factor of two). That is
   the knob a caller should turn, and it is why the ADR quotes both.
 - Deferred:
-  - **Explicit crack geometry and mesh-objective fracture** — a scalar
-    crack-band damage model is implemented (§7), including total-`G_c`
-    calibration and multiaxial driving, but crack re-seeding/particle splitting
-    along a crack path and an explicit discontinuity are not; the coarse-mesh
-    tension fixture still shows APIC transfer damping and mesh sensitivity in
-    the fracture energy (dx=0.02 ratio 1.022, dx=0.01 ratio 0.591 at the same
-    final time).
+  - **Explicit crack geometry** — the damage field gives a crack its energy
+    and a finite width (§7). Re-seeding or splitting particles along the crack
+    path, and an explicit discontinuity between its faces, are not implemented,
+    so an opening beyond about 1.6 spacings can lose contact early.
   - **Anisotropic tissue mechanics** — the J2 and standard-linear-solid models
     here are isotropic. Fibre-reinforced viscoelasticity and anisotropic yield
     (e.g. Holzapfel–Ogden tissue laws) need a directional material frame per

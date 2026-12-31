@@ -598,11 +598,16 @@ solve Tension for 0.001<s> {{ timestep : local_cfl(max_courant: 0.1) }}"
     };
     let within = bar("fracture_strength: 200<Pa>, fracture_energy: 1.6<J/m^2>");
     assert!(!within.contains("warning"), "{within}");
-    let wide =
-        bar("fracture_strength: 200<Pa>, fracture_energy: 1.6<J/m^2>, fracture_band: 0.05<m>");
-    assert!(wide.contains("about 0.40 times G_c per layer"), "{wide}");
+    let resolved =
+        bar("fracture_strength: 200<Pa>, fracture_energy: 1.6<J/m^2>, fracture_band: 0.06<m>");
+    assert!(!resolved.contains("warning"), "{resolved}");
+    let narrow =
+        bar("fracture_strength: 200<Pa>, fracture_energy: 1.6<J/m^2>, fracture_band: 0.02<m>");
+    assert!(narrow.contains("up to 3.0 times G_c"), "{narrow}");
     let tough = bar("fracture_strength: 200<Pa>, fracture_energy: 4.0<J/m^2>");
-    assert!(tough.contains("material points lose contact"), "{tough}");
+    assert!(tough.contains("may lose contact first"), "{tough}");
+    let brittle = bar("fracture_strength: 2000<Pa>, fracture_energy: 1.6<J/m^2>");
+    assert!(brittle.contains("dissipates 12.5 times G_c"), "{brittle}");
 }
 
 #[test]

@@ -165,7 +165,24 @@ impl Schedule3 {
         space: &Space3,
         activity: &mut dyn FnMut(&Key3, &Tile3) -> f64,
     ) -> Plan3 {
-        self.plan_interval_inner(space, activity, StepLimit::UNRESTRICTED)
+        self.plan_interval_inner(
+            space,
+            activity,
+            &mut |_| usize::MAX,
+            StepLimit::UNRESTRICTED,
+        )
+    }
+
+    /// Like [`Self::plan_interval`], with a per-brick bucket limit: `cap` returns
+    /// the coarsest bucket a brick may use. A brick with a small gradient can
+    /// still be near its stability limit, which the activity does not show.
+    pub fn plan_interval_capped(
+        &mut self,
+        space: &Space3,
+        activity: &mut dyn FnMut(&Key3, &Tile3) -> f64,
+        cap: &mut dyn FnMut(&Key3) -> usize,
+    ) -> Plan3 {
+        self.plan_interval_inner(space, activity, cap, StepLimit::UNRESTRICTED)
     }
 
     pub(crate) fn plan_advection(
@@ -178,6 +195,7 @@ impl Schedule3 {
         self.plan_interval_inner(
             space,
             &mut |_, tile| transport_gradient(space, tile, velocity, awake),
+            &mut |_| usize::MAX,
             limit,
         )
     }
@@ -186,6 +204,7 @@ impl Schedule3 {
         &mut self,
         space: &Space3,
         activity: &mut dyn FnMut(&Key3, &Tile3) -> f64,
+        cap: &mut dyn FnMut(&Key3) -> usize,
         limit: StepLimit,
     ) -> Plan3 {
         let mut plan = Plan3 {
@@ -217,7 +236,8 @@ impl Schedule3 {
                 asleep += 1;
                 continue;
             }
-            match self.bucket_for_activity(activity).min(limit.max_bucket) {
+            let limit = limit.max_bucket.min(cap(&key));
+            match self.bucket_for_activity(activity).min(limit) {
                 0 => plan.fine.push(key),
                 1 => plan.coarse.push(key),
                 b => plan.deeper[b - 2].push(key),

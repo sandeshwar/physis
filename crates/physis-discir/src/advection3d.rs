@@ -30,7 +30,8 @@ use std::fmt;
 use crate::case::{SPHERE_RADIUS, SPHERE_TEMPERATURE, TANK_EXTENT, WATER_TEMPERATURE};
 use crate::field3d::{FaceVector3D, Scalar3D};
 use crate::flux::{
-    AdvectionScheme, FluxBalance, StepError, TimeScheme, coefficient_index, harmonic,
+    AdvectionScheme, FluxBalance, Inlet, StepError, TimeScheme, coefficient_index, harmonic,
+    inlet_value,
 };
 use crate::grid::GridError;
 use crate::grid3d::{Bounds3D, Grid3D, Location3D, Region3D};
@@ -306,7 +307,33 @@ pub struct Step3D {
 ///
 /// This is the single place where the 3D discrete flux is defined; the GPU
 /// backend must reproduce these numbers face by face.
+///
+/// Flow entering through a prescribed-value side carries the prescribed value.
 pub fn face_fluxes3d(state: &Scalar3D, model: &AdvectionDiffusion3D) -> FaceFluxes3D {
+    let grid = state.grid();
+    let bounds = state.bounds();
+    face_fluxes3d_with_inlets(
+        state,
+        model,
+        &[
+            Inlet::new(bounds.left, 0),
+            Inlet::new(bounds.right, grid.nx()),
+            Inlet::new(bounds.bottom, 0),
+            Inlet::new(bounds.top, grid.ny()),
+            Inlet::new(bounds.back, 0),
+            Inlet::new(bounds.front, grid.nz()),
+        ],
+    )
+}
+
+/// [`face_fluxes3d`] with the prescribed-value sides given as
+/// `[left, right, bottom, top, back, front]`, for a padded brick whose own
+/// sides are not the domain's.
+pub(crate) fn face_fluxes3d_with_inlets(
+    state: &Scalar3D,
+    model: &AdvectionDiffusion3D,
+    inlets: &[Inlet; 6],
+) -> FaceFluxes3D {
     let grid = state.grid();
     let mut sample = state.clone();
     sample.apply_boundary();
@@ -320,7 +347,9 @@ pub fn face_fluxes3d(state: &Scalar3D, model: &AdvectionDiffusion3D) -> FaceFlux
             for i in 0..=grid.nx() {
                 let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                 let speed = velocity.x_at(ii, jj, kk);
-                let phi = face_value(&sample, Axis3D::X, ii, jj, kk, speed, model.scheme);
+                let phi = inlet_value(&inlets[..2], i, speed).unwrap_or_else(|| {
+                    face_value(&sample, Axis3D::X, ii, jj, kk, speed, model.scheme)
+                });
                 let advective =
                     speed * phi * capacity_at(&model.capacity, ii, jj, kk, speed, Axis3D::X);
                 let conductivity = harmonic(
@@ -338,7 +367,9 @@ pub fn face_fluxes3d(state: &Scalar3D, model: &AdvectionDiffusion3D) -> FaceFlux
             for i in 0..grid.nx() {
                 let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                 let speed = velocity.y_at(ii, jj, kk);
-                let phi = face_value(&sample, Axis3D::Y, ii, jj, kk, speed, model.scheme);
+                let phi = inlet_value(&inlets[2..4], j, speed).unwrap_or_else(|| {
+                    face_value(&sample, Axis3D::Y, ii, jj, kk, speed, model.scheme)
+                });
                 let advective =
                     speed * phi * capacity_at(&model.capacity, ii, jj, kk, speed, Axis3D::Y);
                 let conductivity = harmonic(
@@ -356,7 +387,9 @@ pub fn face_fluxes3d(state: &Scalar3D, model: &AdvectionDiffusion3D) -> FaceFlux
             for i in 0..grid.nx() {
                 let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                 let speed = velocity.z_at(ii, jj, kk);
-                let phi = face_value(&sample, Axis3D::Z, ii, jj, kk, speed, model.scheme);
+                let phi = inlet_value(&inlets[4..], k, speed).unwrap_or_else(|| {
+                    face_value(&sample, Axis3D::Z, ii, jj, kk, speed, model.scheme)
+                });
                 let advective =
                     speed * phi * capacity_at(&model.capacity, ii, jj, kk, speed, Axis3D::Z);
                 let conductivity = harmonic(
@@ -589,6 +622,12 @@ impl CflControl3D {
     }
 
     /// Per-cell CFL number for a step of `dt`.
+    ///
+    /// The diffusive part uses the cell's own diffusivity, although a face next
+    /// to a better conductor carries up to twice the cell's conductivity. It is
+    /// still a bound: `k_f (a - b)^2 <= 2 (k_a a^2 + k_b b^2)` for the harmonic
+    /// mean `k_f`, so the capacity-weighted norm cannot grow while this number
+    /// is at most one. Above one half it can overshoot next to such a face.
     pub fn local_cfl(&self, model: &AdvectionDiffusion3D, dt: f64) -> Scalar3D {
         let grid = model.diffusivity.grid().clone();
         let (dx, dy, dz) = (grid.dx(), grid.dy(), grid.dz());
@@ -648,7 +687,9 @@ impl CflControl3D {
         velocity.apply_boundary();
         let speed = velocity.max_speed();
         let budget = 2.0 * acceleration * self.max_courant * cell;
-        let accelerated = (-speed + (speed * speed + budget).sqrt()) / (2.0 * acceleration);
+        // The root in the form that does not subtract: `-speed + sqrt(..)` cancels
+        // to zero when the acceleration is tiny beside the speed.
+        let accelerated = self.max_courant * cell / (speed + (speed * speed + budget).sqrt());
         Some(match base {
             Some(limit) => limit.min(accelerated),
             None => accelerated,
@@ -1184,6 +1225,23 @@ mod tests {
     use super::{AdvectionDiffusion3D, CflControl3D, Sphere3D, TimeScheme};
     use crate::field3d::Scalar3D;
     use crate::grid3d::{Bounds3D, Grid3D, Location3D};
+
+    #[test]
+    fn a_tiny_acceleration_leaves_the_velocity_limit() {
+        let grid = Grid3D::cube(1.0, 12).unwrap();
+        let model = AdvectionDiffusion3D::uniform(&grid, [0.7, 0.0, 0.0], 0.0);
+        let control = CflControl3D::new(0.5);
+        let still = control.stable_dt(&model).unwrap();
+        for acceleration in [1.0e-300, 1.0e-20, 1.0e-16, 1.0e-12] {
+            let limit = control
+                .stable_dt_with_acceleration(&model, acceleration)
+                .unwrap();
+            assert!(
+                (limit - still).abs() < 1e-9 * still,
+                "acceleration {acceleration:e} gave {limit:e}, not {still:e}"
+            );
+        }
+    }
 
     #[test]
     fn diffusion_never_increases_the_average() {

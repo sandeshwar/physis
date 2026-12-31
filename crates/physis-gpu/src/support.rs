@@ -225,6 +225,20 @@ pub(crate) fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLay
     }
 }
 
+/// Power of two that brings `largest` close to one, or one for zero.
+///
+/// The device multiplies residuals below `1e-11` of the right-hand side with
+/// each other. In `f32` those products underflow for a right-hand side below
+/// about `1e-8`, and the solve would take its first iterate as converged.
+/// Scaling a linear equation by a power of two changes no digit of its result.
+pub(crate) fn unit_gain(largest: f64) -> f64 {
+    if largest > 0.0 && largest.is_finite() {
+        (-largest.log2().round()).clamp(-100.0, 100.0).exp2()
+    } else {
+        1.0
+    }
+}
+
 /// Copies a storage buffer into host memory and decodes it as `f32`s.
 pub(crate) fn read_back(
     device: &Device,

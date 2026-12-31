@@ -62,7 +62,7 @@ fixture's grid or seed changes, update `xtask/src/main.rs` in the same change.
 
 ## Current baseline
 
-Taken on 2026-12-25 (Apple M4 Max GPU).
+Taken on 2026-12-31 (Apple M4 Max GPU).
 
 | Metric | Baseline | Band |
 | --- | --- | --- |
@@ -72,24 +72,24 @@ Taken on 2026-12-25 (Apple M4 Max GPU).
 | `tissue_oxygen_drift` | 2.768e-16 | ≤ max(10× baseline, 1e-12) |
 | `mpm_wave_speed_error` | −1.373e-3 | ±0.01 absolute |
 | `ssa_diffusion_length` | 3.0029 cells | ±10% of baseline |
-| `gpu_f32_throughput` | 7.791e9 cells/s | ±30% of baseline |
-| `coupled3d_gpu_throughput` | 3.442e7 cells/s | ±30% of baseline |
+| `gpu_f32_throughput` | 8.436e9 cells/s | ±30% of baseline |
+| `coupled3d_gpu_throughput` | 5.050e7 cells/s | ±30% of baseline |
 | `pressure_3d_warm_iterations` | 7.0 | ±3.0 iterations absolute |
 | `cavity_2d_ghia_error` | 0.0355 | ±0.01 absolute |
 | `cavity_3d_midplane_error` | 0.0511 | ±0.01 absolute |
 | `conjugate_3d_temperature_error` | 3.701e-3 | ±20% of baseline |
 | `mms_coupled_velocity_order` | 1.9074 | ±0.2 absolute |
 | `mms_coupled3d_temperature_order` | 1.9108 | ±0.2 absolute |
-| `rayleigh_benard3d_critical_ra` | 1677.0 | ±5% of baseline |
-| `natural_convection3d_plume_peak` | 0.2619 m/s | ±20% of baseline |
+| `rayleigh_benard3d_critical_ra` | 1677.1 | ±5% of baseline |
+| `natural_convection3d_plume_peak` | 0.2585 m/s | ±20% of baseline |
 | `tau_leap_accuracy` | 6.674e-4 | ±0.01 absolute |
-| `tau_leap_speedup` | 6.28× | ±50% of baseline |
+| `tau_leap_speedup` | 4.22× | ±50% of baseline |
 
-This refresh re-measured the timing metrics after the TVD, 3D momentum, tiled
-GPU and reaction work: `tau_leap_speedup` now uses the median of 3 repeats,
-`coupled3d_gpu_throughput` was added for the 32³ 3D coupled device step, and
-`gpu_f32_throughput` was re-measured (within its band). The deterministic
-metrics did not move.
+This refresh followed the solver fixes of 2026-12-31. `coupled3d_gpu_throughput`
+measured 45–60% above the previous baseline in three consecutive runs and was
+the only metric outside its band. The plume peak (0.2619 to 0.2585 m/s) and the
+critical Rayleigh number moved with the fixes; `tau_leap_speedup` (6.28× to
+4.22×) was already inside its wide band.
 
 Bands in detail:
 

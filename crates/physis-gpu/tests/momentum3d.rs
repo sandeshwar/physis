@@ -7,12 +7,12 @@
 //! adapter is available.
 
 use physis_discir::flow3d::{
-    Brinkman3D, Buoyancy3D, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D,
+    Brinkman3D, Buoyancy3D, FlowBc3D, FlowBounds3D, FlowConfig3D, IncompressibleFlow3D,
 };
 use physis_discir::{AdvectionScheme, CflControl3D, FaceVector3D, Grid3D, Region3D, Scalar3D};
 use physis_gpu::{
-    Device, Grid3D as GpuGrid3D, MomentumBounds3D, MomentumBrinkman3D, MomentumBuoyancy3D,
-    MomentumConfig3D, MomentumPredictor3D,
+    Device, Grid3D as GpuGrid3D, MomentumAdvection3D, MomentumBc, MomentumBounds3D,
+    MomentumBrinkman3D, MomentumBuoyancy3D, MomentumConfig3D, MomentumPredictor3D,
 };
 
 /// One GPU test at a time, mirroring the projection tests.
@@ -280,4 +280,116 @@ fn gpu_momentum3d_prediction_matches_the_host_predictor() {
         gpu.penalty_torque,
         host.penalty_torque
     );
+}
+
+/// Pairs of side conditions on the three axes with the fluid already moving,
+/// under each advection scheme. The device rejects outflow sides in 3D.
+#[test]
+fn gpu_momentum3d_prediction_matches_every_pair_of_sides() {
+    let Some((device, _guard)) =
+        device_or_skip("gpu_momentum3d_prediction_matches_every_pair_of_sides")
+    else {
+        return;
+    };
+    let n = 8;
+    let grid = Grid3D::cube(1.0, n).expect("cpu grid");
+    let pairs = [
+        (FlowBc3D::NoSlip, FlowBc3D::NoSlip),
+        (FlowBc3D::Periodic, FlowBc3D::Periodic),
+        (FlowBc3D::Inflow, FlowBc3D::NoSlip),
+        (FlowBc3D::NoSlip, FlowBc3D::Inflow),
+    ];
+    let side = |bc: FlowBc3D| match bc {
+        FlowBc3D::NoSlip => MomentumBc::NoSlip,
+        FlowBc3D::Periodic => MomentumBc::Periodic,
+        FlowBc3D::Inflow => MomentumBc::Inflow,
+        FlowBc3D::Outflow => MomentumBc::Outflow,
+    };
+    let schemes = [
+        (AdvectionScheme::Upwind, MomentumAdvection3D::Upwind),
+        (
+            AdvectionScheme::SecondOrderUpwind,
+            MomentumAdvection3D::SecondOrderUpwind,
+        ),
+        (
+            AdvectionScheme::LimitedSecondOrderUpwind,
+            MomentumAdvection3D::LimitedSecondOrderUpwind,
+        ),
+    ];
+    let mut worst = 0.0_f64;
+    for case in 0..64 {
+        let (left, right) = pairs[case % 4];
+        let (bottom, top) = pairs[case / 4 % 4];
+        let (back, front) = pairs[case / 16];
+        let (host_scheme, device_scheme) = schemes[case % 3];
+        let mut flow = IncompressibleFlow3D::new(
+            grid.clone(),
+            FlowConfig3D::new(VISCOSITY)
+                .with_bounds(FlowBounds3D {
+                    left,
+                    right,
+                    bottom,
+                    top,
+                    back,
+                    front,
+                })
+                .with_inflow_velocity(0.2)
+                .with_lid_velocity([0.1, -0.05, 0.0])
+                .with_advection(host_scheme),
+        )
+        .expect("flow");
+        flow.set_velocity_fn(|x, y, z| {
+            [
+                0.2 + 0.1 * (5.0 * x + 3.0 * y - z).sin(),
+                -0.1 + 0.2 * (4.0 * x - 7.0 * y + 2.0 * z).cos(),
+                0.1 * (3.0 * x + y - 6.0 * z).sin(),
+            ]
+        });
+        let host = flow
+            .predict_velocity(&CflControl3D::default(), 5.0e-3, None, None)
+            .expect("host prediction");
+        let config = MomentumConfig3D::new(grid.dx(), grid.dy(), grid.dz())
+            .with_viscosity(VISCOSITY)
+            .with_bounds(MomentumBounds3D {
+                left: side(left),
+                right: side(right),
+                bottom: side(bottom),
+                top: side(top),
+                back: side(back),
+                front: side(front),
+            })
+            .with_inflow(0.2)
+            .with_lid_velocity([0.1, -0.05, 0.0])
+            .with_advection(device_scheme);
+        let gpu = MomentumPredictor3D::new(
+            &device,
+            GpuGrid3D::cube(n as u32).expect("gpu grid"),
+            &config,
+        )
+        .expect("gpu predictor")
+        .predict(
+            &config,
+            host.dt,
+            &flatten_x(flow.velocity(), n, n, n),
+            &flatten_y(flow.velocity(), n, n, n),
+            &flatten_z(flow.velocity(), n, n, n),
+            None,
+            None,
+        )
+        .expect("gpu prediction");
+        let error = max_relative(&gpu.velocity_x, &flatten_x(&host.velocity, n, n, n))
+            .max(max_relative(
+                &gpu.velocity_y,
+                &flatten_y(&host.velocity, n, n, n),
+            ))
+            .max(max_relative(
+                &gpu.velocity_z,
+                &flatten_z(&host.velocity, n, n, n),
+            ));
+        eprintln!(
+            "{left:?}/{right:?}/{bottom:?}/{top:?}/{back:?}/{front:?} {host_scheme:?}: {error:e}"
+        );
+        worst = worst.max(error);
+    }
+    assert!(worst < 1.0e-8, "worst disagreement {worst:e}");
 }

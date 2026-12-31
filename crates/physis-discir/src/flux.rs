@@ -327,7 +327,61 @@ pub struct Step {
 ///
 /// This is the single place where the discrete flux is defined; the GPU
 /// backend must reproduce these numbers face by face.
+///
+/// Flow entering through a prescribed-value side carries the prescribed value.
 pub fn face_fluxes(state: &Scalar2D, model: &AdvectionDiffusion) -> FaceFluxes {
+    let (nx, ny) = (state.grid().nx(), state.grid().ny());
+    let bounds = state.bounds();
+    face_fluxes_with_inlets(
+        state,
+        model,
+        &[
+            Inlet::new(bounds.left, 0),
+            Inlet::new(bounds.right, nx),
+            Inlet::new(bounds.bottom, 0),
+            Inlet::new(bounds.top, ny),
+        ],
+    )
+}
+
+/// The face index and value of a prescribed-value side; no value on any other
+/// kind of side.
+#[derive(Clone, Copy)]
+pub(crate) struct Inlet {
+    face: usize,
+    value: Option<f64>,
+}
+
+impl Inlet {
+    pub(crate) const NONE: Self = Self {
+        face: 0,
+        value: None,
+    };
+
+    pub(crate) fn new(side: Bc, face: usize) -> Self {
+        let value = match side {
+            Bc::Dirichlet(value) => Some(value),
+            _ => None,
+        };
+        Self { face, value }
+    }
+}
+
+/// Value the flow carries in through a `[low, high]` pair of sides at `face`,
+/// or `None` away from an inlet.
+pub(crate) fn inlet_value(sides: &[Inlet], face: usize, speed: f64) -> Option<f64> {
+    let side = sides[usize::from(speed < 0.0)];
+    side.value.filter(|_| side.face == face)
+}
+
+/// [`face_fluxes`] with the prescribed-value sides given as
+/// `[left, right, bottom, top]`, for a padded brick whose own sides are not the
+/// domain's.
+pub(crate) fn face_fluxes_with_inlets(
+    state: &Scalar2D,
+    model: &AdvectionDiffusion,
+    inlets: &[Inlet; 4],
+) -> FaceFluxes {
     let grid = state.grid();
     let mut sample = state.clone();
     sample.apply_boundary();
@@ -340,14 +394,16 @@ pub fn face_fluxes(state: &Scalar2D, model: &AdvectionDiffusion) -> FaceFluxes {
     for j in 0..grid.ny() {
         for i in 0..=grid.nx() {
             let speed = velocity.x_at(i as isize, j as isize);
-            let phi = face_value(
-                &sample,
-                Axis::X,
-                i as isize,
-                j as isize,
-                speed,
-                model.scheme,
-            );
+            let phi = inlet_value(&inlets[..2], i, speed).unwrap_or_else(|| {
+                face_value(
+                    &sample,
+                    Axis::X,
+                    i as isize,
+                    j as isize,
+                    speed,
+                    model.scheme,
+                )
+            });
             let advective =
                 speed * phi * capacity_at(&model.capacity, i as isize, j as isize, speed, Axis::X);
             let conductivity = harmonic(
@@ -363,14 +419,16 @@ pub fn face_fluxes(state: &Scalar2D, model: &AdvectionDiffusion) -> FaceFluxes {
     for j in 0..=grid.ny() {
         for i in 0..grid.nx() {
             let speed = velocity.y_at(i as isize, j as isize);
-            let phi = face_value(
-                &sample,
-                Axis::Y,
-                i as isize,
-                j as isize,
-                speed,
-                model.scheme,
-            );
+            let phi = inlet_value(&inlets[2..], j, speed).unwrap_or_else(|| {
+                face_value(
+                    &sample,
+                    Axis::Y,
+                    i as isize,
+                    j as isize,
+                    speed,
+                    model.scheme,
+                )
+            });
             let advective =
                 speed * phi * capacity_at(&model.capacity, i as isize, j as isize, speed, Axis::Y);
             let conductivity = harmonic(

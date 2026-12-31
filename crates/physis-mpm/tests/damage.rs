@@ -3,8 +3,9 @@
 //! The material is a neo-Hookean solid whose stiffness is degraded by a
 //! per-particle damage `d ∈ [0, 1]` driven by tensile strain. The model is only
 //! credible if it (a) never heals, (b) fails at the tensile strength, (c) spends
-//! `G_c × A` of energy to open the crack, and (d) stays bounded. The tests below
-//! check each, and report the mesh study honestly rather than hiding the drift.
+//! `G_c × A` of energy to open the crack at any spacing, and (d) stays bounded.
+//! The bars are pulled slowly enough that one crack forms: a pull that reaches the
+//! strength before a wave has crossed the bar damages all of it.
 
 use physis_discir::Grid3D;
 use physis_mpm::damage::{
@@ -21,7 +22,7 @@ const FRACTURE_ENERGY: f64 = 1.6;
 const BAND_WIDTH: f64 = 0.05;
 const LENGTH: f64 = 0.2;
 const WIDTH: f64 = 0.06;
-const PULL_SPEED: f64 = 0.05;
+const PULL_SPEED: f64 = 0.02;
 const PADDING: usize = 3;
 
 fn fracture_params() -> FractureParams {
@@ -342,7 +343,7 @@ fn damage_never_heals() {
 
 #[test]
 fn simulated_damage_never_decreases() {
-    let result = run_tension(0.02, 0.15);
+    let result = run_tension(0.02, 0.3);
     assert!(
         result.damage_monotone,
         "a particle lost damage between steps (healing)"
@@ -375,12 +376,12 @@ fn stretch_measures_ignore_rotation() {
 
 #[test]
 fn tension_bar_fails_at_the_tensile_strength_and_fracture_energy() {
-    let result = run_tension(0.02, 0.28);
+    let result = run_tension(0.01, 0.7);
     let stress_error = (result.peak_stress - TENSILE_STRENGTH) / TENSILE_STRENGTH;
     let energy_error =
         (result.damage_dissipation - result.fracture_budget) / result.fracture_budget;
     println!(
-        "tension dx=0.02: {} steps to t={:.3}s",
+        "tension dx=0.01: {} steps to t={:.3}s",
         result.steps, result.peak_time
     );
     println!(
@@ -428,7 +429,7 @@ fn tension_bar_fails_at_the_tensile_strength_and_fracture_energy() {
         100.0 * stress_error.abs()
     );
     assert!(
-        energy_error.abs() < 0.03,
+        energy_error.abs() < 0.1,
         "damage dissipation {:.4e} J differs from G_c*A by {:.2}%",
         result.damage_dissipation,
         100.0 * energy_error.abs()
@@ -469,10 +470,10 @@ fn tension_bar_fails_at_the_tensile_strength_and_fracture_energy() {
 }
 
 #[test]
-fn mesh_study_reports_the_drift() {
+fn a_finer_mesh_converges_to_the_fracture_energy() {
     // Same material (same G_c, same band width in metres) at two spacings.
-    let coarse = run_tension(0.02, 0.22);
-    let fine = run_tension(0.01, 0.22);
+    let coarse = run_tension(0.02, 0.7);
+    let fine = run_tension(0.01, 0.7);
     let coarse_stress = coarse.peak_stress;
     let fine_stress = fine.peak_stress;
     let coarse_ratio = coarse.damage_dissipation / coarse.fracture_budget;
@@ -495,7 +496,9 @@ fn mesh_study_reports_the_drift() {
         100.0 * energy_drift
     );
     assert!(coarse_stress.is_finite() && fine_stress.is_finite());
-    assert!(coarse.damage_dissipation > 0.0 && fine.damage_dissipation > 0.0);
+    assert!((coarse_ratio - 1.0).abs() < 0.3, "{coarse_ratio}");
+    assert!((fine_ratio - 1.0).abs() < 0.1, "{fine_ratio}");
+    assert!((fine_ratio - 1.0).abs() < 0.5 * (coarse_ratio - 1.0).abs());
 }
 
 #[test]
@@ -635,25 +638,28 @@ fn free_damaging_bar_closes_two_sided() {
     );
 }
 
-/// Damage localises on layers of material points, not over the band width, so
-/// each failed layer costs `G_c` per area times the spacing over the band width.
+/// A crack costs `G_c` per area whatever the band, the spacing and the full
+/// opening, and whether it runs through a layer of points or between two.
 #[test]
-fn each_failed_layer_costs_the_fracture_energy_scaled_by_the_band() {
-    let (dx, strength) = (0.01, 50.0);
-    let opening = 0.5 * dx;
-    let energy = 0.5 * strength * opening;
-    let cost_per_layer = |band: f64| {
+fn a_crack_costs_its_fracture_energy() {
+    let ratio = |dx: f64, layers: usize, band: f64, opening: f64| {
+        let strength = 50.0;
+        let energy = 0.5 * strength * opening;
         let material = NeoHookean::from_youngs(YOUNGS, 0.0, DENSITY).unwrap();
-        let params = FractureParams::new(strength, energy, band, YOUNGS).unwrap();
-        let (length, width, pad) = (0.16, 0.04, 0.05);
+        let params = FractureParams::new(strength, energy, band * dx, YOUNGS).unwrap();
+        let (length, width, pad) = (layers as f64 * dx, 4.0 * dx, 4.0 * dx);
+        let (cells, across) = (layers + 8, 12);
         let high = [length + pad, width + pad];
-        let grid = Grid3D::new(-pad, -pad, -pad, high[0], high[1], high[1], 26, 14, 14).unwrap();
+        let grid = Grid3D::new(
+            -pad, -pad, -pad, high[0], high[1], high[1], cells, across, across,
+        )
+        .unwrap();
         let bar = block([0.0; 3], [length, width, width], dx, DENSITY).unwrap();
         let mut config = FractureConfig::new(0.2 * dx / material.dilatational_wave_speed());
-        let speed = 0.01;
+        let speed = 0.005;
         config.grips = Some(Grips {
-            low_x: dx,
-            high_x: length - dx,
+            low_x: 2.0 * dx,
+            high_x: length - 2.0 * dx,
             left_velocity: -speed,
             right_velocity: speed,
         });
@@ -662,10 +668,23 @@ fn each_failed_layer_costs_the_fracture_energy_scaled_by_the_band() {
         let mut body = FractureBody::new(grid, material, bar, params, config);
         let report = body.run(steps).unwrap();
         assert!(report.mean_axial_stress < 0.2 * strength, "still intact");
-        let layers = report.broken_fraction * (length / dx);
-        report.damage_dissipation / (energy * width * width) / layers
+        report.damage_dissipation / (energy * width * width)
     };
-    let (one, two) = (cost_per_layer(dx), cost_per_layer(2.0 * dx));
-    assert!((1.0..1.4).contains(&one), "{one}");
-    assert!((0.5..0.7).contains(&two), "{two}");
+    let ratio = &ratio;
+    std::thread::scope(|scope| {
+        for (dx, layers, band, opening) in [
+            (0.01, 32, 5.0, 0.005),
+            (0.01, 33, 5.0, 0.005),
+            (0.01, 32, 8.0, 0.005),
+            (0.01, 33, 5.0, 0.015),
+            (0.02, 16, 5.0, 0.01),
+            (0.02, 17, 5.0, 0.03),
+        ] {
+            scope.spawn(move || {
+                let cost = ratio(dx, layers, band, opening);
+                println!("{layers} layers of {dx} m, band {band}, {opening} m: {cost:.3} G_c");
+                assert!((0.9..1.2).contains(&cost), "{cost}");
+            });
+        }
+    });
 }

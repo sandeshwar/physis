@@ -2823,7 +2823,7 @@ impl CoupledFlow for DeviceFlow<'_> {
                 self.warm_start.as_deref(),
             )
             .map_err(|error| format!("GPU pressure projection failed: {error}"))?;
-        if outcome.residual > tolerance && outcome.iterations >= max_iterations {
+        if !outcome.residual.is_finite() || outcome.residual > tolerance {
             return Err(format!(
                 "GPU pressure projection failed: {} iterations left residual {:e}",
                 outcome.iterations, outcome.residual

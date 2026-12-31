@@ -5,7 +5,8 @@
 //! of slope `p` in log-log coordinates. [`fit_order`] recovers `p` by
 //! ordinary least squares of `log(e)` against `log(h)`; [`study`] drives
 //! the same fit while obtaining each error from a caller-supplied
-//! measurement closure.
+//! measurement closure. When no exact value is known, [`observed_order`]
+//! takes the order from the results themselves.
 
 use crate::{ValidationError, require_finite};
 
@@ -87,6 +88,95 @@ pub fn fit_order(step_sizes: &[f64], errors: &[f64]) -> Result<f64, ValidationEr
     Ok(slope)
 }
 
+/// Observed order of accuracy from three or more results whose exact value is
+/// unknown.
+///
+/// With `value(h) = limit + C h^p` the three smallest steps `h1 > h2 > h3`
+/// give `(v1 - v2) / (v2 - v3) = (h1^p - h2^p) / (h2^p - h3^p)`, which fixes
+/// `p` without the limit. Measuring errors against the finest result instead
+/// overstates the order: for steps halved twice it reads 1.58 for a
+/// first-order method and 2.32 for a second-order one.
+///
+/// The steps may come in any order; only the three smallest are used.
+///
+/// # Errors
+///
+/// - [`ValidationError::InvalidInput`] if the slices differ in length or a
+///   step size is not positive, or two steps are equal;
+/// - [`ValidationError::InsufficientData`] for fewer than three results;
+/// - [`ValidationError::NonFinite`] for a NaN or infinite input;
+/// - [`ValidationError::StatisticsError`] if the three results do not
+///   approach a limit: the changes vanish, alternate in sign or do not shrink.
+pub fn observed_order(step_sizes: &[f64], values: &[f64]) -> Result<f64, ValidationError> {
+    if step_sizes.len() != values.len() {
+        return Err(ValidationError::InvalidInput(format!(
+            "step_sizes ({} values) and values ({} values) must have the same length",
+            step_sizes.len(),
+            values.len()
+        )));
+    }
+    if step_sizes.len() < 3 {
+        return Err(ValidationError::InsufficientData);
+    }
+    let mut runs = Vec::with_capacity(values.len());
+    for (index, (&h, &value)) in step_sizes.iter().zip(values).enumerate() {
+        require_finite(h, &format!("step_sizes[{index}]"))?;
+        require_finite(value, &format!("values[{index}]"))?;
+        if h <= 0.0 {
+            return Err(ValidationError::InvalidInput(format!(
+                "step_sizes[{index}] must be positive, got {h}"
+            )));
+        }
+        runs.push((h, value));
+    }
+    runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if runs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(ValidationError::InvalidInput(
+            "step sizes must be distinct".to_string(),
+        ));
+    }
+    let [(fine, v3), (middle, v2), (coarse, v1)] = [runs[0], runs[1], runs[2]];
+    let (first, second) = (v1 - v2, v2 - v3);
+    if first == 0.0 || second == 0.0 || (first > 0.0) != (second > 0.0) {
+        return Err(ValidationError::StatisticsError(
+            "the three finest results do not approach a limit from one side".to_string(),
+        ));
+    }
+    // Steps relative to the middle one, so powers stay in range.
+    let (wide, narrow) = ((coarse / middle).ln(), (fine / middle).ln());
+    let change = |p: f64| (p * wide).exp_m1() / -(p * narrow).exp_m1();
+    let ratio = first / second;
+    // `change` rises with p from this value at p = 0.
+    if ratio <= wide / -narrow {
+        return Err(ValidationError::StatisticsError(
+            "the three finest results do not settle as the step shrinks".to_string(),
+        ));
+    }
+    let (mut low, mut high) = (0.0, 1.0);
+    while change(high) < ratio {
+        low = high;
+        high *= 2.0;
+        if high > 64.0 {
+            return Err(ValidationError::StatisticsError(
+                "the change between the two finest results is too small to give an order"
+                    .to_string(),
+            ));
+        }
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (low + high);
+        if mid <= low || mid >= high {
+            break;
+        }
+        if change(mid) < ratio {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(0.5 * (low + high))
+}
+
 /// Runs a refinement study, measuring the error at each step size.
 ///
 /// `measure(h)` must return the error observed at step size `h` (against
@@ -132,6 +222,52 @@ pub fn study<F: Fn(f64) -> Result<f64, ValidationError>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_order_needs_no_exact_value() {
+        for p in [0.5, 1.0, 2.0, 4.0] {
+            for hs in [
+                vec![0.25, 0.125, 0.0625],
+                vec![0.05, 0.2, 0.08],
+                vec![1.0, 0.1, 0.25, 0.05],
+            ] {
+                for sign in [-3.0, 3.0] {
+                    let values: Vec<f64> =
+                        hs.iter().map(|h: &f64| 7.0 + sign * h.powf(p)).collect();
+                    let order = observed_order(&hs, &values).unwrap();
+                    assert!((order - p).abs() < 1e-6, "{hs:?}: {order} should be {p}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn observed_order_rejects_results_without_a_limit() {
+        let hs = [0.4, 0.2, 0.1];
+        for values in [
+            [1.0, 1.0, 1.0],
+            [1.0, 2.0, 1.5],
+            [1.0, 2.0, 3.0],
+            [1.0, 1.1, 1.3],
+            [1.0, 2.0, 2.0],
+        ] {
+            assert!(
+                matches!(
+                    observed_order(&hs, &values),
+                    Err(ValidationError::StatisticsError(_))
+                ),
+                "{values:?}"
+            );
+        }
+        assert!(matches!(
+            observed_order(&hs[..2], &[1.0, 2.0]),
+            Err(ValidationError::InsufficientData)
+        ));
+        assert!(matches!(
+            observed_order(&[0.1, 0.1, 0.2], &[1.0, 2.0, 3.0]),
+            Err(ValidationError::InvalidInput(_))
+        ));
+    }
 
     #[test]
     fn fit_order_recovers_quadratic() {

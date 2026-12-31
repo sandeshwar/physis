@@ -1,8 +1,8 @@
 # Claims audit: documented numbers against the tree
 
-> **Review update (2026-12-29):** Rows B16, A15 and A16 are `stale`; P06 and
+> **Review update (2026-12-29):** Rows A15 and A16 are `stale`; P06 and
 > M11 are `unguarded`. R18 and A01 were re-pinned from 2534 to 2630 listed
-> tests after the review fixes and are `verified` again. The review also added
+> tests after the review fixes, and to 2800 on 2026-12-31. B16 is current again. The review also added
 > DOM01–DOM08 (the astro and reacting-flow claims in `docs/domains.md`) and
 > [Assertion strength and C4 bounds](#assertion-strength-and-c4-bounds), and the
 > evidence registry labels 27 of its 91 entries `independent` and 64
@@ -74,7 +74,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | R07 | Coupled hot-sphere relative mass and energy drift | `0.0` | `docs_snippets.rs::architecture_outputs_match_cli` prints `0.0` for both | verified |
 | R08 | Coupled hot-sphere final sphere mean | `598.9964179614548` | `physis run examples/hot_sphere_2d.phys --backend cpu`; asserted in `the_2d_examples_keep_their_reference_numbers` | verified |
 | R09 | Coupled hot-sphere final water mean | `293.15173665174956` | same run and test | verified |
-| R10 | Plume peak upward velocity | `0.0007924005598230926` | same run; `acceptance.rs::the_hot_sphere_run_integrates_buoyant_flow` prints it | verified |
+| R10 | Plume peak upward velocity | `0.0007924005598230721` | same run; `acceptance.rs::the_hot_sphere_run_integrates_buoyant_flow` prints it | verified |
 | R11 | Tissue grid, steps, horizon and warm-up | `31` | `physis run examples/tissue_oxygen_2d.phys --backend cpu`; `the_2d_examples_keep_their_reference_numbers` | verified |
 | R12 | Oxygen supplied through the capillary wall (mol) | `1.4942020171648122e-9` | `physis run examples/tissue_oxygen_2d.phys --backend cpu`; `docs_snippets.rs::architecture_outputs_match_cli` (reaction block) | verified |
 | R13 | Oxygen consumed by respiration (mol) | `1.4942019373283121e-9` | same run and test | verified |
@@ -82,7 +82,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `2630` | `cargo test --workspace -- --list` lists 2630 tests (2580 library/integration + 50 doctests; one ignored cylinder refinement → 2629 non-ignored); full-suite pass recorded in the review verification log | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `2800` | `cargo test --workspace -- --list` lists 2800 tests (2749 library/integration + 51 doctests; one ignored cylinder refinement → 2799 non-ignored); full-suite pass on 2026-12-31 | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -109,7 +109,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | R42 | 3D tissue diffusion length (m) | `0.00012926306828486194` | same run; same test | verified |
 | R43 | 3D coupled run at `--grid 32`: sphere mean temperature | `599.5167872880277` | `physis run examples/hot_sphere_3d.phys --grid 32 --backend cpu`; pinned in `docs_snippets.rs::quickstart_3d_run_report_matches_cli` | verified |
 | R44 | 3D coupled run at `--grid 32`: steps | `32` | same run; same test | verified |
-| R45 | 3D coupled run at `--grid 32`: max CFL | `0.0020964446116519208` | same run; same test | verified |
+| R45 | 3D coupled run at `--grid 32`: max CFL | `0.0020964446116519203` | same run; same test | verified |
 | R46 | `physis check` soft_bar_yield_3d reports ok items | `4` | `physis check examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::documented_check_commands_match_cli` | verified |
 | R47 | MPM soft-bar particles | `90` | `physis run examples/soft_bar_yield_3d.phys`; `docs_snippets.rs::mpm_soft_bar_run_matches_docs` | verified |
 | R48 | MPM soft-bar peak mean von Mises stress (Pa) | `1000.9836892719228` | same run and test | verified |
@@ -139,7 +139,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | B04 | `tissue_oxygen_drift` baseline | `2.764e-16` | `xtask bench`; current `2.76395857387148e-16` | verified |
 | B05 | `mpm_wave_speed_error` baseline | `-1.373e-3` | `xtask bench` and `physis-mpm` `wave_speed` test | verified |
 | B06 | `ssa_diffusion_length` baseline | `3.0029` | `xtask bench` (3.002936) and `physis-reaction` `spatial` test (3.003) | verified |
-| B07 | `gpu_f32_throughput` baseline | `7.791e9` | `xtask bench --release`; debug bench skips; current release example measures 2.77e9 | excluded |
+| B07 | `gpu_f32_throughput` baseline | `8.436e9` | `xtask bench --release`; debug bench skips; current release example measures 2.77e9 | excluded |
 | B08 | Order band ±0.2 absolute | `0.2` | `xtask/src/main.rs` `ORDER_BAND`; `xtask bench --check` | verified |
 | B09 | Drift band 10× baseline with floor 1e-12 | `1e-12` | `xtask/src/main.rs` `DRIFT_FACTOR`, `DRIFT_FLOOR` | verified |
 | B10 | GPU throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND` | verified |
@@ -148,14 +148,14 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | B13 | Acceptance drift bounds 1e-9 / 1e-6 | `1e-9` | `physis-cli` acceptance and `physis-gpu` tests assert these | verified |
 | B14 | MPM/SSA acceptance bands 5% / 10% | `5` | `physis-mpm` `wave_speed` and `physis-reaction` `spatial` tests | verified |
 | B15 | GPU benchmark protocol 512×512, 100 iterations, 5 warm-up | `512` | `throughput` example and `crates/physis-gpu/examples/throughput.rs` constants | verified |
-| B16 | Baseline commit and date | `2abf4a0` | `docs/benchmarks.json` records commit `15e02cc91cc6ff74d8a27fbe961f174c583862b9` (and `docs/dashboard.md` shows it); the documented 2abf4a0 is not the current baseline | stale |
+| B16 | Baseline commit and date | `3021334` | `docs/benchmarks.json` records commit `3021334088ebc56abb086fe30010be30c3dffaa2` (and `docs/dashboard.md` shows it), measured 2026-12-31 on the changes that followed it | verified |
 | B17 | `pressure_3d_warm_iterations` baseline | `7.0` | `cargo run -p xtask -- bench`; `physis-discir` `flow3d_pressure` test | verified |
 | B18 | `cavity_2d_ghia_error` baseline | `0.0355` | `cargo run -p xtask -- bench`; `physis-discir` `flow3d_cavity` test | verified |
 | B19 | `conjugate_3d_temperature_error` baseline | `3.701e-3` | `cargo run -p xtask -- bench`; `physis-discir` `conjugate3d` test | verified |
 | B20 | `mms_coupled_velocity_order` baseline | `1.9074` | `cargo run -p xtask -- bench`; `physis-discir` `mms_coupled` test | verified |
 | B21 | `tau_leap_accuracy` baseline | `6.674e-4` | `cargo run -p xtask -- bench`; `physis-reaction` `spatial3d_tau` test | verified |
-| B22 | `tau_leap_speedup` baseline 6.28× | `6.28` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
-| B23 | `coupled3d_gpu_throughput` baseline 32³ | `3.442e7` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
+| B22 | `tau_leap_speedup` baseline 4.22× | `4.22` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
+| B23 | `coupled3d_gpu_throughput` baseline 32³ | `5.050e7` | `xtask bench --release`; skipped in debug builds, timing-dependent | excluded |
 | B24 | 3D coupled throughput band ±30% | `0.30` | `xtask/src/main.rs` `THROUGHPUT_BAND`; `xtask bench --check` | verified |
 | B25 | 2D tiled and adaptive GPU wall clocks at 512²: dense CPU 0.066 s, dense GPU 0.039 s, tiled GPU 0.040 s, adaptive GPU 0.310 s, adaptive CPU 0.375 s | `0.066` | timing-dependent measurement (`physis run examples/conduction_2d.phys --grid 512 --steps 3 ...`, release, best of three); the guard `docs_snippets.rs::gpu_tiled_and_adaptive_benchmark_layouts_match_cli` pins the 16-brick/6-dispatch tiled and 4156-brick/20-split adaptive layouts | excluded |
 | B26 | 3D tiled and adaptive GPU wall clocks at 80³: dense CPU 0.166 s, dense GPU 0.060 s, tiled GPU 0.061 s, adaptive GPU 0.115 s, adaptive CPU 0.055 s | `0.166` | same timing-dependent measurement (`physis run examples/hot_sphere_3d.phys --steps 2 ...`, release, best of three); the guard pins the 8-brick/5-dispatch tiled and 1056-brick/8-split adaptive layouts | excluded |
@@ -286,7 +286,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964179614581` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, the note that 6400 cells is below the 65536-cell threshold so the pressure projection stays on the host, sphere 598.9964179614581 K / water 293.1517366517497 K, energy drift 1.9073486328125e-6 J (relative 3.8889967949484136e-16), plume peak 0.0007924005598195971 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
+| H01 | `physis run examples/hot_sphere_2d.phys --backend gpu`: coupled run reports the GPU backend | `598.9964179614581` | `physis run examples/hot_sphere_2d.phys --backend gpu` prints 80×80, 51 steps, `backend: gpu (metal)`, the note that 6400 cells is below the 65536-cell threshold so the pressure projection stays on the host, sphere 598.9964179614581 K / water 293.1517366517497 K, energy drift 1.9073486328125e-6 J (relative 3.8889967949484136e-16), plume peak 0.000792400559819552 m/s; pinned in `docs_snippets.rs::gpu_coupled_run_outputs_match_cli` (skips without an adapter) | verified |
 | H02 | GPU vs CPU relative difference, sphere and water (80², both host projection) | `2.1e-14` | `physis run examples/hot_sphere_2d.phys --backend gpu` vs `--backend cpu` gives 2.11e-14 (sphere) and 3.88e-16 (water); `acceptance.rs` bounds both at 1e-6; both runs use the host projection at 80² | verified |
 | H03 | GPU energy drift relative (coupled 80×80 run) | `3.8889967949484136e-16` | `cargo test -p physis-cli --test acceptance gpu_backend_runs_the_example_and_agrees_with_the_cpu -- --nocapture` prints `GPU energy drift relative: 3.889e-16` | verified |
 | H04 | Wall clocks CPU 0.0070–0.0151 s, GPU 0.0309–0.0369 s | `0.0070-0.0151` | timing dependent | excluded |
@@ -326,7 +326,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | M11 | Particle count (2 vs 4 per cell) leaves drift essentially unchanged: 0.885% vs 0.884% | `0.885` | older measurement under the previous instantaneous-energy convention; not retested under the shadow-energy convention (no test varies particle count) | unguarded |
 | M12 | Cubic B-spline would cost ~2.4× the stencil work | `2.4` | `cargo test -p physis-mpm --test mass -- --nocapture` prints `cubic B-spline stencil work: 2.370x the quadratic stencil (64 vs 27 nodes)` | verified |
 | M13 | 3D z-bar J2 yield stress | `1000.001` | `cargo test -p physis-mpm --test material_3d -- --nocapture` prints `first yield at τ_zz 1000.001 Pa` | verified |
-| M14 | 3D z-bar damage dissipated energy vs fracture budget | `5.8888e-3` | same test prints `dissipated 5.8888e-3 J vs G_c*A 5.7600e-3 J` | verified |
+| M14 | 3D z-bar damage dissipated energy vs fracture budget | `6.1309e-3` | same test prints `dissipation 6.1309e-3 J vs G_c*A 5.7600e-3 J` | verified |
 
 ## ADR 0014: Learned surrogates
 
@@ -359,10 +359,10 @@ should be deleted; do not carry unguarded rows forward as if verified.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests listed by `--list` | `2630` | `--list` counts 2630 tests (2580 library/integration + 50 doctests; one ignored → 2629 non-ignored); refreshed after the review fixes | verified |
+| A01 | Workspace tests listed by `--list` | `2800` | `--list` counts 2800 tests (2749 library/integration + 51 doctests; one ignored → 2799 non-ignored); refreshed after the review fixes | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
-| A03 | Coupled result: 598.9964179614548 / 293.15173665174956 K, 51 steps, max CFL 0.0157907236876587, zero drift | `598.9964179614548` | same test prints the full block | verified |
-| A04 | Plume peak 0.0007924005598230926 at 0.75 R; column mean 0.00015403032286221945 over 48 cells; edge -0.00011259876702626363 | `0.0007924005598230926` | same test and `acceptance` prints | verified |
+| A03 | Coupled result: 598.9964179614548 / 293.15173665174956 K, 51 steps, max CFL 0.015790723687658725, zero drift | `598.9964179614548` | same test prints the full block | verified |
+| A04 | Plume peak 0.0007924005598230721 at 0.75 R; column mean 0.00015403032286222552 over 48 cells; edge -0.00011259876702626804 | `0.0007924005598230721` | same test and `acceptance` prints | verified |
 | A05 | Pressure CG mean 133.1764705882353, max 146; max div 1.7252231544404029e-15 | `133.1764705882353` | `architecture_outputs_match_cli` | verified |
 | A06 | Conduction-only grid 160×160 with 0.0125 m cells | `160` | requires the momentum-free copy, not a repo fixture | unguarded |
 | A07 | Conduction-only GPU residual 9.5367431640625e-7 J, relative 1.9442298694112165e-16 after 2 steps | `9.5367431640625e-7` | no repo fixture runs that copy | unguarded |
@@ -434,11 +434,11 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
 | V01 | 2D inflow/outflow Poiseuille mid-channel L2 error (%) | `0.0827` | `cargo test -p physis-discir --test inflow_outflow_channel -- --nocapture` prints `0.0827%` | verified |
-| V02 | 2D channel outlet/inlet flux mismatch | `1.110e-15` | same test prints `relative mismatch=1.110e-15` | verified |
+| V02 | 2D channel outlet/inlet flux mismatch | `1.080e-13` | same test prints `relative mismatch=1.080e-13` | verified |
 | V03 | 2D uniform inlet outlet profile error (%) | `0.160` | same test prints `x = 1.938: L2 error vs Poiseuille = 0.160%` | verified |
-| V04 | Cylinder Re = 100 on 6 cells/D: Cd and St (printed; test asserts broad bands Cd 2.0–3.5 / St 0.20–0.31, not these digits) | `3.0910` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2730`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
-| V05 | Cylinder Re = 100 refined (12 cells/D): Cd and St (test is `#[ignore]`d by default; asserts bands Cd 3.0–3.45 / St 0.26–0.32) | `3.28` | `cargo test --release -p physis-discir --test cylinder_drag -- --ignored --nocapture`; St `0.287` against the published `3.22`/`0.30`; loose bound and not in the default suite/guard | verified |
-| V06 | Cylinder Re = 200 on 6 cells/D: Cd and St (printed; test asserts bands Cd 1.5–3.0 / St 0.20–0.32) | `2.7490` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2804`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
+| V04 | Cylinder Re = 100 on 6 cells/D: Cd and St (printed; test asserts broad bands Cd 2.0–3.5 / St 0.20–0.31, not these digits) | `3.3563` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2797`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
+| V05 | Cylinder Re = 100 refined (12 cells/D): Cd and St (test is `#[ignore]`d by default; asserts bands Cd 3.0–3.45 / St 0.26–0.32) | `3.44` | `cargo test --release -p physis-discir --test cylinder_drag -- --ignored --nocapture`; St `0.290` against the published `3.22`/`0.30`; loose bound and not in the default suite/guard | verified |
+| V06 | Cylinder Re = 200 on 6 cells/D: Cd and St (printed; test asserts bands Cd 1.5–3.5 / St 0.20–0.32) | `3.0640` | `cargo test -p physis-discir --test cylinder_drag -- --nocapture`; St `0.2926`; loose bound, see [C4 bounds](#assertion-strength-and-c4-bounds) | verified |
 | V07 | Rayleigh–Bénard Ra = 5000 Nu vs Clever & Busse 2.112 (+1.3%) | `2.1393` | `cargo test -p physis-discir --test rayleigh_benard_finite_amplitude -- --nocapture` | verified |
 | V08 | Rayleigh–Bénard Ra = 3000 Nu and rise to Ra = 5000 | `1.6772` | same test prints `+27.6%` | verified |
 | V09 | 3D Taylor–Green mean order on 32×4×32, 64×4×64 and 128×4×128 grids with Δt proportional to Δx² | `1.885` | `cargo test -p physis-discir --test taylor_green3d_order -- --nocapture` | verified |
@@ -450,7 +450,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | V15 | Coupled temporal order (velocity) | `1.101` | `cargo test -p physis-discir --test mms_temporal -- --nocapture`; temperature `1.042`/`1.081` | verified |
 | V16 | Thermal Heun sub-step alone temporal order | `1.947` | same test prints orders `1.947` and `1.968` | verified |
 | V17 | 3D square duct fine L2 error (%) and convergence ratio | `0.8920` | `cargo test -p physis-discir --test flow3d_duct -- --nocapture`; ratio `3.89` | verified |
-| V18 | 3D inflow/outflow channel mid-channel L2 error (%) and flux mismatch | `0.4184` | `cargo test -p physis-discir --test flow3d_inflow -- --nocapture`; mismatch `3.05e-14` | verified |
+| V18 | 3D inflow/outflow channel mid-channel L2 error (%) and flux mismatch | `0.4366` | `cargo test -p physis-discir --test flow3d_inflow -- --nocapture`; mismatch `1.55e-14` | verified |
 | V19 | 3D SSA threshold sweep spread across 1/100/1000 (%) | `0.06` | `cargo test -p physis-reaction --test spatial3d_threshold -- --nocapture`; resolved continuum `0.79%` from pure SSA | verified |
 | V20 | 3D GPU speed at 96³ (release) | `3.4` | `physis run examples/hot_sphere_3d.phys --grid 96 --backend gpu/cpu`; timing-dependent | excluded |
 | V21 | 2D GPU speed-ups at 256² / 512² (release) | `5.3` | `physis run examples/hot_sphere_2d.phys --grid 256/512 --steps 2 --backend cpu/gpu`; timing-dependent | excluded |
@@ -494,9 +494,9 @@ flow-test rows below were not edited in this review
 | --- | --- | --- | --- |
 | T11 / architecture 3D natural convection | Nu 4.71 vs Churchill 6.21 | printed; `nusselt_steady > 2.0` and within 30% of Churchill 6.21 | **loose bound**; exact Nu is not asserted |
 | T12 plume peak upward velocity | 0.3541 m/s | printed; only peak > mean and mean > 1e-2 | **loose bound**; numeric value not asserted |
-| V04 Re=100 6 cells/D | Cd 3.0910, St 0.2730 | Cd in 2.0–3.5 and > unconfined; St in 0.20–0.31 | **broad bands**; digits not asserted |
-| V05 Re=100 12 cells/D | Cd 3.28, St 0.287 | Cd in 3.0–3.45; St in 0.26–0.32; test `#[ignore]`d by default | **broad bands**; not in the default suite or guard |
-| V06 Re=200 6 cells/D | Cd 2.7490, St 0.2804 | Cd in 1.5–3.0 and >1.2× unconfined; St in 0.20–0.32 | **broad bands**; digits not asserted |
+| V04 Re=100 6 cells/D | Cd 3.3563, St 0.2797 | Cd in 2.0–3.5 and > unconfined; St in 0.20–0.31 | **broad bands**; digits not asserted |
+| V05 Re=100 12 cells/D | Cd 3.44, St 0.290 | Cd in 3.0–3.45; St in 0.26–0.32; test `#[ignore]`d by default | **broad bands**; not in the default suite or guard |
+| V06 Re=200 6 cells/D | Cd 3.0640, St 0.2926 | Cd in 1.5–3.5 and >1.2× unconfined; St in 0.20–0.32 | **broad bands**; digits not asserted |
 | V22 heat3d_mode | order 2.011 | order in 1.8–2.2; only grids 16→32 (two levels) | **bounded**; E2 policy asks three levels |
 | EQ-05 / capability matrix | Ghia max\|Δu\| 0.00410; de Vahl Davis +0.19%/+1.12% | Ghia asserted <0.03; de Vahl Davis asserted <2% | asserted bounds documented in the matrix; quoted measurements are not separately pinned |
 

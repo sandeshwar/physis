@@ -62,12 +62,8 @@ impl StepLimit {
             cfl.is_finite() && cfl <= f64::from(u32::MAX >> (MAX_BUCKETS - 1)),
             "invalid advection Courant number {cfl}"
         );
-        let max_bucket = (0..MAX_BUCKETS)
-            .rev()
-            .find(|b| cfl * f64::from(1u32 << b) <= 1.0)
-            .unwrap_or(0);
         Self {
-            max_bucket,
+            max_bucket: bucket_for_cfl(cfl),
             subdivisions: (cfl.ceil() as u32).max(1),
         }
     }
@@ -463,7 +459,25 @@ impl Schedule {
         space: &Space,
         activity: &mut dyn FnMut(&Key, &Tile) -> f64,
     ) -> Plan {
-        self.plan_interval_inner(space, activity, None, StepLimit::UNRESTRICTED)
+        self.plan_interval_inner(
+            space,
+            activity,
+            None,
+            &mut |_| usize::MAX,
+            StepLimit::UNRESTRICTED,
+        )
+    }
+
+    /// Like [`Self::plan_interval`], with a per-brick bucket limit: `cap` returns
+    /// the coarsest bucket a brick may use. A brick with a small gradient can
+    /// still be near its stability limit, which the activity does not show.
+    pub fn plan_interval_capped(
+        &mut self,
+        space: &Space,
+        activity: &mut dyn FnMut(&Key, &Tile) -> f64,
+        cap: &mut dyn FnMut(&Key) -> usize,
+    ) -> Plan {
+        self.plan_interval_inner(space, activity, None, cap, StepLimit::UNRESTRICTED)
     }
 
     /// Like [`Self::plan_interval`], but measures the refinement indicator with
@@ -474,7 +488,13 @@ impl Schedule {
         activity: &mut dyn FnMut(&Key, &Tile) -> f64,
         projection: &mut dyn FnMut(&Key, &Tile) -> f64,
     ) -> Plan {
-        self.plan_interval_inner(space, activity, Some(projection), StepLimit::UNRESTRICTED)
+        self.plan_interval_inner(
+            space,
+            activity,
+            Some(projection),
+            &mut |_| usize::MAX,
+            StepLimit::UNRESTRICTED,
+        )
     }
 
     pub(crate) fn plan_advection(
@@ -488,6 +508,7 @@ impl Schedule {
             space,
             &mut |_, tile| transport_gradient(space, tile, velocity, awake),
             None,
+            &mut |_| usize::MAX,
             limit,
         )
     }
@@ -497,6 +518,7 @@ impl Schedule {
         space: &Space,
         activity: &mut dyn FnMut(&Key, &Tile) -> f64,
         projection: Option<RefineProbe<'_>>,
+        cap: &mut dyn FnMut(&Key) -> usize,
         limit: StepLimit,
     ) -> Plan {
         let mut plan = Plan {
@@ -550,7 +572,8 @@ impl Schedule {
                 asleep += 1;
                 continue;
             }
-            match self.bucket_for_activity(activity).min(limit.max_bucket) {
+            let limit = limit.max_bucket.min(cap(&key));
+            match self.bucket_for_activity(activity).min(limit) {
                 0 => plan.fine.push(key),
                 1 => plan.coarse.push(key),
                 b => plan.deeper[b - 2].push(key),
@@ -667,6 +690,15 @@ pub fn bucket_for_activity(fine_activity: f64, activity: f64, buckets: u8) -> us
         cost *= 2.0;
     }
     bucket
+}
+
+/// Coarsest bucket whose step keeps a brick's Courant number at or below one,
+/// given its Courant number `cfl` for the finest step.
+pub fn bucket_for_cfl(cfl: f64) -> usize {
+    (0..MAX_BUCKETS)
+        .rev()
+        .find(|bucket| cfl * f64::from(1u32 << bucket) <= 1.0)
+        .unwrap_or(0)
 }
 
 /// Activity that ignores the values themselves and only reports motion, for

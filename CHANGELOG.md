@@ -41,8 +41,30 @@ listed below.
   `tau`; the k-omega SST blending and diffusion and the Spalart-Allmaras `fv2`
   follow the published models; `reacting_flow` resolves an ignition inside a step;
   `two_stream` solves the two-stream equations.
-- A run warns when its fracture energy is outside the calibrated range (see
+- A crack in a soft body costs its declared fracture energy. Damage is solved as a
+  field that gives a crack the width `fracture_band`, by default five particle
+  spacings instead of one, so every damaging run changes: a crack used to cost 2.2
+  to 2.6 times `fracture_energy` at the default settings and now costs 1.0 to 1.15
+  times. `broken_fraction` counts points with damage of at least 0.999. A run warns
+  when the width is not resolved or the opening is too large (see
   [ADR 0013](docs/adr/0013-material-point-method.md#fracture-energy-of-a-crack)).
+- Flow that enters through an inlet or a prescribed-value side carries the
+  prescribed value, on CPU and GPU and with tiles. It used to carry the first
+  cell's own value, which removed advection from that cell and lowered the drag of
+  the cylinder benchmark.
+- The pressure force on a body that touches a wall no longer depends on the
+  arbitrary constant in the pressure.
+- A coupled run whose driving acceleration is tiny beside its speed no longer stops
+  with a zero time step.
+- `--tiles` holds every brick to its own stability limit, even where little happens.
+- The GPU pressure solve scales its right side, so very slow flows are solved to the
+  same tolerance as fast ones, and it reports an error whenever its result misses
+  the tolerance. The 3D device momentum step wraps correctly on periodic sides.
+- `physis converge` takes the order from the three finest grids without treating the
+  finest as exact. It used to print 2.32 for a second-order method and 1.58 for a
+  first-order one.
+- Comparing equations no longer simplifies `(x^2)^(1/2)` to `x`, which has the wrong
+  sign for negative `x`.
 - Soft bodies keep exact velocity gradients up to the faces of the domain and may
   have walls (`boundary: free_slip` or `no_slip`); one that leaves the domain is
   an error. Plastic-damage bodies apply `(1 − d)` once, not twice. Soft-body and

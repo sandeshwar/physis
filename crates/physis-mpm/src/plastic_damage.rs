@@ -23,10 +23,12 @@
 //! `d = 0` the model reduces exactly to [`J2Plasticity`], and at `α = 0` it
 //! reduces exactly to the scalar damage law.
 //!
-//! The damage `d` is driven by the elastic tensile strain
-//! `max(0, λ_max(F_e) − 1)` so plastic flow does not itself open a crack. The
-//! damage law is the crack-band softening law of [`FractureParams`], so a
-//! fully failed band still dissipates `G_c A`.
+//! The damage `d` is driven by the energy-equivalent elastic tensile strain
+//! ([`equivalent_tensile_strain`] of `F_e`) so plastic flow does not itself
+//! open a crack. [`PlasticDamage::update`] applies the softening law of
+//! [`FractureParams`] to one uniformly strained point. [`PlasticDamageBody`]
+//! solves the damage of all its points together ([`crate::damage`]), so a crack
+//! dissipates `G_c A` in damage.
 //!
 //! ## Shared energy ledger
 //!
@@ -52,6 +54,7 @@
 
 use physis_discir::Grid3D;
 
+use crate::crack::{BROKEN, CrackField};
 use crate::damage::{FractureParams, apply_grips, equivalent_tensile_strain};
 use crate::grid::NodeGrid;
 use crate::mat3::{Mat3, dot, norm};
@@ -238,7 +241,7 @@ pub struct PlasticDamageReport {
     pub max_plastic_strain: f64,
     /// Mean damage over the body.
     pub mean_damage: f64,
-    /// Fraction of particles with `d ≥ 1 − 1e-9`.
+    /// Fraction of particles with `d ≥ 0.999`.
     pub broken_fraction: f64,
     /// Largest particle speed (m/s).
     pub max_speed: f64,
@@ -254,6 +257,7 @@ pub struct PlasticDamageBody {
     particles: Vec<Particle>,
     states: Vec<PlasticState>,
     damage_states: Vec<PlasticDamageState>,
+    crack: CrackField,
     config: PlasticDamageConfig,
     time: f64,
     velocity_time: f64,
@@ -276,12 +280,14 @@ impl PlasticDamageBody {
         config: PlasticDamageConfig,
     ) -> Self {
         let count = particles.len();
+        let crack = CrackField::new(material.fracture(), &particles, config.grips, config.axis);
         Self {
             grid: NodeGrid::new(geometry),
             material,
             particles,
             states: vec![PlasticState::virgin(); count],
             damage_states: vec![PlasticDamageState::virgin(); count],
+            crack,
             config,
             time: 0.0,
             velocity_time: 0.0,
@@ -601,32 +607,48 @@ impl PlasticDamageBody {
         Ok(())
     }
 
+    /// Return map at every point, then the damage field of the whole body
+    /// under the resulting elastic strain, then both dissipations.
     fn update_plastic_damage(&mut self) -> Result<(), PlasticityError> {
+        let plastic = *self.material.plastic();
+        let elastic = plastic.elastic();
+        let mut updates = Vec::with_capacity(self.particles.len());
+        let mut drive = Vec::with_capacity(self.particles.len());
+        for (index, (particle, state)) in self
+            .particles
+            .iter()
+            .zip(self.states.iter_mut())
+            .enumerate()
+        {
+            let inverted = PlasticityError::InvertedParticle(index);
+            let update = plastic
+                .return_map(state, &particle.deformation)
+                .ok_or(inverted)?;
+            let energy = elastic
+                .energy_density(&update.elastic_deformation)
+                .ok_or(inverted)?;
+            let strain = equivalent_tensile_strain(elastic, &update.elastic_deformation);
+            let finite = |matrix: &Mat3| matrix.rows.iter().flatten().all(|x| x.is_finite());
+            if !finite(&update.stress) || !strain.is_finite() {
+                return Err(PlasticityError::NonFiniteState(index));
+            }
+            let history = &mut self.damage_states[index];
+            history.peak_strain = history.peak_strain.max(strain);
+            drive.push(0.5 * elastic.youngs_modulus() * strain * strain);
+            updates.push((energy, update.plastic_dissipation));
+        }
+        self.crack.advance(&drive);
         let mut plastic_total = Kahan::new();
         plastic_total.add(self.plastic_dissipation);
         let mut damage_total = Kahan::new();
         damage_total.add(self.damage_dissipation);
-        for (index, ((particle, state), damage)) in self
-            .particles
-            .iter()
-            .zip(self.states.iter_mut())
-            .zip(self.damage_states.iter_mut())
-            .enumerate()
-        {
-            let update = self
-                .material
-                .update(state, damage, &particle.deformation)
-                .ok_or(PlasticityError::InvertedParticle(index))?;
-            if !update
-                .stress
-                .rows
-                .iter()
-                .all(|row| row.iter().all(|value| value.is_finite()))
-            {
-                return Err(PlasticityError::NonFiniteState(index));
-            }
-            plastic_total.add(update.plastic_dissipation * particle.rest_volume);
-            damage_total.add(update.damage_dissipation * particle.rest_volume);
+        for (index, (energy, work)) in updates.into_iter().enumerate() {
+            let volume = self.particles[index].rest_volume;
+            let history = &mut self.damage_states[index];
+            let next = self.crack.damage(index).max(history.damage);
+            plastic_total.add((1.0 - next) * work * volume);
+            damage_total.add(energy * (next - history.damage) * volume);
+            history.damage = next;
         }
         self.plastic_dissipation = plastic_total.value();
         self.damage_dissipation = damage_total.value();
@@ -663,7 +685,7 @@ impl PlasticDamageBody {
             plastic_total.add(state.equivalent_plastic_strain);
             max_plastic = max_plastic.max(state.equivalent_plastic_strain);
             damage_total.add(damage.damage);
-            if damage.damage >= 1.0 - 1e-9 {
+            if damage.damage >= BROKEN {
                 broken += 1;
             }
             max_speed = max_speed.max(norm(particle.velocity));

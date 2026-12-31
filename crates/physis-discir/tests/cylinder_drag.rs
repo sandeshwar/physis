@@ -1,4 +1,4 @@
-//! Flow past a circular cylinder at Re = 40, Re = 100 and Re = 200 in a plane
+//! Flow past a circular cylinder at Re = 20, Re = 40, Re = 100 and Re = 200 in a plane
 //! channel with a parabolic (Poiseuille) inlet and a zero-gradient outlet.
 //!
 //! The geometry is the Schäfer & Turek (1996) channel: `2.2 × 0.41` with a
@@ -31,11 +31,11 @@
 //!
 //! The inlet is the benchmark's Poiseuille profile, `u(y) = 6 U (y/H)(1 -
 //! y/H)` with mean `U = 1`. The default `cylinder_at_re_100` run keeps a
-//! bounded wall clock at about 6 cells per diameter and measures Cd ≈ 3.08,
-//! St ≈ 0.27 (up from 2.36 and 0.247 with the previous uniform inlet). The
+//! bounded wall clock at about 6 cells per diameter and measures Cd ≈ 3.36,
+//! St ≈ 0.28. The
 //! `#[ignore]`d `cylinder_at_re_100_refined` test resolves the cylinder with
-//! about 12 cells per diameter (`264 × 49`) and measures Cd ≈ 3.28, St ≈ 0.287
-//! against the published 3.22 and 0.30. What remains is a few percent from the
+//! about 12 cells per diameter (`264 × 49`) and measures Cd ≈ 3.44, St ≈ 0.290
+//! against the published 3.22 and 0.30. What remains is about 7 % from the
 //! Brinkman penalty smearing the cylinder boundary over roughly one cell and
 //! from the discrete zero-gradient outlet. The `Re = 200` case uses the same
 //! parabolic inlet and `132 × 25` grid; higher Reynolds number raises the
@@ -63,6 +63,8 @@ const PRESSURE_TOLERANCE: f64 = 1.0e-8;
 /// DFG 2D-2, parabolic inlet).
 const LITERATURE_CONFINED_CD: f64 = 3.22;
 const LITERATURE_CONFINED_ST: f64 = 0.30;
+/// Published steady drag at `Re = 20` (Schäfer & Turek 1996, DFG 2D-1).
+const LITERATURE_CONFINED_CD_RE20: f64 = 5.5795;
 /// Unconfined `Re = 40` steady cylinder (Tritton 1959; Fornberg 1985).
 const LITERATURE_UNCONFINED_CD_RE40: f64 = 1.55;
 /// Unconfined `Re = 100` cylinder (Williamson 1996; Norberg 2003).
@@ -260,6 +262,32 @@ fn upward_crossings(time: &[f64], signal: &[f64], level: f64) -> Vec<f64> {
 fn parabolic_inlet(y: f64, mean: f64) -> f64 {
     let normalized = y / CHANNEL_HEIGHT;
     6.0 * mean * normalized * (1.0 - normalized)
+}
+
+/// The steady DFG 2D-1 case has a drag known to four digits, so it can hold the
+/// solver to a value instead of a band. An inlet that loses the momentum of its
+/// first cell misses it by 3.6 % on this grid.
+#[test]
+fn cylinder_at_re_20_matches_the_benchmark_drag() {
+    let grid = Grid2D::new(0.0, 0.0, CHANNEL_LENGTH, CHANNEL_HEIGHT, 134, 25).unwrap();
+    let body = Region::disk(&grid, CENTRE, DIAMETER / 2.0);
+    let config = FlowConfig::new(INFLOW * DIAMETER / 20.0)
+        .with_bounds(FlowBounds::inflow_outflow())
+        .with_parabolic_inflow(INFLOW)
+        .with_brinkman(Brinkman::new(PENALTY_TIME))
+        .with_pressure_tolerance(PRESSURE_TOLERANCE);
+    let mut flow = IncompressibleFlow::new(grid, config).unwrap();
+    flow.set_velocity_fn(|_, y| [parabolic_inlet(y, INFLOW), 0.0]);
+    let cfl = CflControl::new(MAX_COURANT);
+    let mut cd = 0.0;
+    while flow.time() < 2.5 {
+        let step = flow.step(&cfl, 1.0, None, Some(&body)).unwrap();
+        cd = -(step.impulse.drag[0] + step.body_pressure_impulse[0])
+            / step.dt
+            / (0.5 * INFLOW * INFLOW * DIAMETER);
+    }
+    println!("cylinder Re=20: Cd = {cd:.4}, published {LITERATURE_CONFINED_CD_RE20}");
+    assert!((cd / LITERATURE_CONFINED_CD_RE20 - 1.0).abs() < 0.025);
 }
 
 #[test]
@@ -476,8 +504,8 @@ fn cylinder_at_re_200() {
     // Resolution-limited band around the coarse-grid confined solution at
     // 6 cells/D; numerical diffusion damps the wake relative to a fine grid.
     assert!(
-        (1.5..=3.0).contains(&report.cd),
-        "Cd {:.4} fell outside the resolution-limited band 1.5–3.0",
+        (1.5..=3.5).contains(&report.cd),
+        "Cd {:.4} fell outside the resolution-limited band 1.5–3.5",
         report.cd
     );
     assert!(

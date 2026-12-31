@@ -275,14 +275,14 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: cpu
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.0157907236876587
+max CFL: 0.015790723687658725
 operator split: momentum prediction (advection, viscosity, buoyancy) -> Brinkman penalization -> pressure projection -> energy advection-diffusion with the projected velocity
-max velocity: 0.0019743470570060713 m/s
-mean upward velocity above sphere: 0.00015403032286221945 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
-peak upward velocity above sphere: 0.0007924005598230926 m/s (0.75 R off the axis)
-return flow at the column edge: -0.00011259876702626363 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
+max velocity: 0.001974347057006071 m/s
+mean upward velocity above sphere: 0.00015403032286222552 m/s (48 cells; column mean over |x - x_c| < 2R, y_c + R .. y_c + 4R, so it also averages the return flow)
+peak upward velocity above sphere: 0.0007924005598230721 m/s (0.75 R off the axis)
+return flow at the column edge: -0.00011259876702626804 m/s (mean over |x - x_c| >= 1.5R at the peak's height)
 pressure CG iterations per step: mean 133.1764705882353, max 146
-max |div v| after projection: 1.8388068845354155e-15 1/s
+max |div v| after projection: 1.8839096949108125e-15 1/s
 max slip speed on body: 0.0 m/s
 body centre: (1.0, 1.0) m
 body velocity: (0.0, 0.0) m/s
@@ -316,7 +316,7 @@ grid: 80 x 80 cells (0.025 m per cell)
 backend: gpu (metal)
 steps: 51
 simulated seconds: 5.0
-max CFL: 0.01579072368769409
+max CFL: 0.015790723687694776
 energy drift: 1.9073486328125e-6 (relative 3.8889967949484136e-16)
 sphere mean temperature: 598.9964179614581 K
 water mean temperature: 293.1517366517497 K
@@ -523,7 +523,7 @@ grid: 32 x 32 x 32 cells (0.0625 m per cell)
 backend: cpu
 steps: 32
 simulated seconds: 5.0
-max CFL: 0.0020964446116519208
+max CFL: 0.0020964446116519203
 pressure CG iterations per step: mean 9.84375, max 11
 body centre: (1.0, 1.0, 1.8) m (held; declare `gravity`, `vel` or `omega` to release translation and rotation)
 body velocity: (0.0, 0.0, 0.0) m/s

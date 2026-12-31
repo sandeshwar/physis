@@ -948,10 +948,10 @@ The inelastic model is also selected by body properties:
 - `fracture_strength` (aliases `tensile_strength`, `f_t`) in Pa and
   `fracture_energy` (alias `G_c`) in J/m² select scalar tensile damage and must
   be declared together; optional `fracture_band` (aliases `crack_band`,
-  `band_width`) in m sets the crack-band width (default `spacing`). A crack
-  dissipates close to `G_c` per area only when the band equals the spacing and
-  the full opening `2 G_c / f_t` is below it. The run warns otherwise (see
-  [the limits of the damage model](adr/0013-material-point-method.md#fracture-energy-of-a-crack)).
+  `band_width`) in m sets the width of a crack (default five times `spacing`).
+  A crack dissipates close to `G_c` per area when that width spans at least
+  three spacings and the full opening `2 G_c / f_t` is below 1.6 spacings. The
+  run warns otherwise (see [the damage model](adr/0013-material-point-method.md#fracture-energy-of-a-crack)).
 - `grip_velocity` (alias `pull_velocity`) in m/s moves the two end layers
   apart at the declared speed and requires a plasticity or damage model;
   optional `load_axis` is `x`, `y` or `z` (default: the longest extent).

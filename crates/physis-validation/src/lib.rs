@@ -46,7 +46,7 @@ pub mod experiments_data;
 pub mod sensitivity;
 pub mod uq;
 
-pub use convergence::{ConvergenceStudy, fit_order, study};
+pub use convergence::{ConvergenceStudy, fit_order, observed_order, study};
 pub use experiment::{Measurement, ValidationReport, compare};
 pub use sensitivity::{elementary_effects, jacobian_fd};
 pub use uq::{UqStats, monte_carlo, sobol_first_order, summarize};

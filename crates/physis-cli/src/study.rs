@@ -330,9 +330,8 @@ fn parse_grids(argument: &str) -> Result<Vec<usize>, String> {
 /// physis converge <file> --grids 4,8,16 [--observable field]:
 /// runs the equation program at each grid override, reports the
 /// final observable mean and the error proxy
-/// |value(n) - value(finest)|, and fits an observed order with
-/// physis-validation where at least two grids have a positive
-/// error proxy (so at least three grids are needed for a fit).
+/// |value(n) - value(finest)|, and takes the observed order from the
+/// three finest grids without treating any of them as exact.
 pub(crate) fn converge(path: &Path, grids_arg: &str, observable: Option<&str>) -> u8 {
     let grids = match parse_grids(grids_arg) {
         Ok(grids) => grids,
@@ -377,33 +376,22 @@ pub(crate) fn converge(path: &Path, grids_arg: &str, observable: Option<&str>) -
         .unwrap_or(0.0);
     println!("observable: {}", rows[0].1);
     println!("grid value error_proxy");
-    let mut step_sizes = Vec::new();
-    let mut errors = Vec::new();
     for (grid, _, value) in &rows {
-        let error = (value - finest_value).abs();
         if *grid == finest {
             println!("{grid} {value} 0 (finest)");
         } else {
-            println!("{grid} {value} {error}");
-            if error > 0.0 {
-                step_sizes.push(1.0 / *grid as f64);
-                errors.push(error);
-            }
+            println!("{grid} {value} {}", (value - finest_value).abs());
         }
     }
-    if step_sizes.len() >= 2 {
-        match physis_validation::convergence::fit_order(&step_sizes, &errors) {
-            Ok(order) => println!("fitted_order: {order}"),
-            Err(error) => {
-                eprintln!("error: fitted order: {error}");
-                return 2;
-            }
-        }
-    } else {
-        println!(
-            "fitted_order: unavailable ({} grid(s) have a positive error proxy; at least two positive errors, from at least three grids, are needed to fit an order)",
-            step_sizes.len()
-        );
+    let step_sizes: Vec<f64> = rows.iter().map(|(grid, ..)| 1.0 / *grid as f64).collect();
+    let values: Vec<f64> = rows.iter().map(|(_, _, value)| *value).collect();
+    match physis_validation::convergence::observed_order(&step_sizes, &values) {
+        Ok(order) => println!("fitted_order: {order}"),
+        Err(physis_validation::ValidationError::InsufficientData) => println!(
+            "fitted_order: unavailable ({} grids given; at least three are needed)",
+            rows.len()
+        ),
+        Err(error) => println!("fitted_order: unavailable ({error})"),
     }
     0
 }

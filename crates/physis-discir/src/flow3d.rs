@@ -1054,8 +1054,7 @@ impl IncompressibleFlow3D {
         let [x0, y0, z0] = grid.origin();
         let pivot = self.body_pivot;
         let scale = rho * dt * volume;
-        let mut impulse = [0.0; 3];
-        let mut torque = [0.0; 3];
+        let (mut impulse, mut torque) = self.contact_response(&kinematic, body, dt);
         for k in 0..nz {
             let z = z0 + (k as f64 + 0.5) * grid.dz();
             for j in 0..ny {
@@ -1110,6 +1109,50 @@ impl IncompressibleFlow3D {
             }
         }
         Ok((impulse, torque))
+    }
+
+    /// Impulse and torque of the pressure under a body that touches a closed
+    /// wall; zero for any other body. See [`crate::flow::contact_pressure`].
+    fn contact_response(
+        &self,
+        kinematic: &Scalar3D,
+        body: &Region3D,
+        dt: f64,
+    ) -> ([f64; 3], [f64; 3]) {
+        let grid = &self.grid;
+        let bounds = self.config.bounds;
+        let sides = [
+            [bounds.left, bounds.right],
+            [bounds.bottom, bounds.top],
+            [bounds.back, bounds.front],
+        ];
+        let origin = grid.origin();
+        let spacing = [grid.dx(), grid.dy(), grid.dz()];
+        let mut impulse = [0.0; 3];
+        let mut torque = [0.0; 3];
+        for (axis, face, force) in crate::flow::contact_pressure(
+            body.cells().map(|(i, j, k)| [i, j, k]),
+            [grid.nx(), grid.ny(), grid.nz()],
+            spacing,
+            |axis, high| {
+                matches!(
+                    sides[axis][usize::from(high)],
+                    FlowBc3D::NoSlip | FlowBc3D::Inflow
+                )
+            },
+            |[i, j, k]| body.contains(i, j, k),
+            |[i, j, k]| kinematic.value(i as isize, j as isize, k as isize),
+        ) {
+            let force = self.config.density * dt * force;
+            let arm: [f64; 3] = std::array::from_fn(|a| {
+                origin[a] + (face[a] as f64 + 0.5) * spacing[a] - self.body_pivot[a]
+            });
+            let (next, last) = ((axis + 1) % 3, (axis + 2) % 3);
+            impulse[axis] += force;
+            torque[next] += arm[last] * force;
+            torque[last] -= arm[next] * force;
+        }
+        (impulse, torque)
     }
 
     /// Sets every penalized face of `body` to the current rigid-body velocity.
@@ -1951,7 +1994,9 @@ impl IncompressibleFlow3D {
         // Brinkman drag; the momentum delivered to the body is its negative.
         let mut body_pressure_impulse = [0.0; 3];
         let mut body_pressure_torque = [0.0; 3];
-        if let Some(mask) = &mask {
+        if let (Some(mask), Some(body)) = (&mask, body) {
+            (body_pressure_impulse, body_pressure_torque) =
+                self.contact_response(&poisson.pressure, body, dt);
             let volume = grid.volume();
             let [x0, y0, z0] = grid.origin();
             let scale = rho * dt * volume;
@@ -3952,15 +3997,22 @@ mod momentum3d {
         vc.set_bounds(centre);
         wc.set_bounds(centre);
         (
-            tendency(&uc, u, v, w, grid, walls, scheme),
-            tendency(&vc, u, v, w, grid, walls, scheme),
-            tendency(&wc, u, v, w, grid, walls, scheme),
+            tendency(&uc, 0, u, v, w, grid, walls, scheme),
+            tendency(&vc, 1, u, v, w, grid, walls, scheme),
+            tendency(&wc, 2, u, v, w, grid, walls, scheme),
         )
     }
 
-    /// `-div(u φ)` at cell centres for the cell sample `phi`.
+    /// `-div(u φ)` at cell centres for the cell sample `phi` of velocity
+    /// `component`.
+    ///
+    /// Flow entering through an inlet carries the prescribed velocity: the
+    /// inflow speed for the normal component and zero for the others. The ghost
+    /// behind the inlet puts that value on the face.
+    #[allow(clippy::too_many_arguments)]
     fn tendency(
         phi: &Scalar3D,
+        component: usize,
         u: &Scalar3D,
         v: &Scalar3D,
         w: &Scalar3D,
@@ -3969,6 +4021,44 @@ mod momentum3d {
         scheme: AdvectionScheme,
     ) -> Scalar3D {
         let (nx, ny, nz) = (grid.nx(), grid.ny(), grid.nz());
+        let bounds = walls.bounds;
+        let sides = [
+            [bounds.left, bounds.right],
+            [bounds.bottom, bounds.top],
+            [bounds.back, bounds.front],
+        ];
+        // Prescribed value on the low (0) or high (1) side of `axis`.
+        let inlet = |axis: usize, high: usize| {
+            (sides[axis][high] == FlowBc3D::Inflow).then(|| match (axis == component, high) {
+                (false, _) => 0.0,
+                (true, 0) => walls.inflow_velocity,
+                (true, _) => -walls.inflow_velocity,
+            })
+        };
+        let entering = |axis: usize, face: usize, count: usize, speed: f64| {
+            if face == 0 && speed >= 0.0 {
+                inlet(axis, 0)
+            } else if face == count && speed < 0.0 {
+                inlet(axis, 1)
+            } else {
+                None
+            }
+        };
+        let cells = [nx as isize, ny as isize, nz as isize];
+        let at = |cell: CellIndex| {
+            let mut first = [cell.0, cell.1, cell.2];
+            for axis in 0..3 {
+                let high = usize::from(first[axis] >= cells[axis]);
+                if (0..cells[axis]).contains(&first[axis]) {
+                    continue;
+                }
+                if let Some(value) = inlet(axis, high) {
+                    first[axis] = if high == 1 { cells[axis] - 1 } else { 0 };
+                    return 2.0 * value - phi.value(first[0], first[1], first[2]);
+                }
+            }
+            phi.value(cell.0, cell.1, cell.2)
+        };
         let mut fx = Scalar3D::x_face(grid.clone());
         let mut fy = Scalar3D::y_face(grid.clone());
         let mut fz = Scalar3D::z_face(grid.clone());
@@ -3978,7 +4068,9 @@ mod momentum3d {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                     let speed = u_at(u, grid, walls, ii, jj, kk);
                     let (near, far, down) = upwind_cells(ii, jj, kk, speed, Axis3::X);
-                    fx.set(i, j, k, [-speed * face_value(phi, near, far, down, scheme)]);
+                    let face = entering(0, i, nx, speed)
+                        .unwrap_or_else(|| face_value(&at, near, far, down, scheme));
+                    fx.set(i, j, k, [-speed * face]);
                 }
             }
         }
@@ -3988,7 +4080,9 @@ mod momentum3d {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                     let speed = v_at(v, grid, walls, ii, jj, kk);
                     let (near, far, down) = upwind_cells(ii, jj, kk, speed, Axis3::Y);
-                    fy.set(i, j, k, [-speed * face_value(phi, near, far, down, scheme)]);
+                    let face = entering(1, j, ny, speed)
+                        .unwrap_or_else(|| face_value(&at, near, far, down, scheme));
+                    fy.set(i, j, k, [-speed * face]);
                 }
             }
         }
@@ -3998,7 +4092,9 @@ mod momentum3d {
                     let (ii, jj, kk) = (i as isize, j as isize, k as isize);
                     let speed = w_at(w, grid, walls, ii, jj, kk);
                     let (near, far, down) = upwind_cells(ii, jj, kk, speed, Axis3::Z);
-                    fz.set(i, j, k, [-speed * face_value(phi, near, far, down, scheme)]);
+                    let face = entering(2, k, nz, speed)
+                        .unwrap_or_else(|| face_value(&at, near, far, down, scheme));
+                    fz.set(i, j, k, [-speed * face]);
                 }
             }
         }
@@ -4061,23 +4157,19 @@ mod momentum3d {
 
     /// Upwind face value from the adjacent, far-upstream and downstream cells.
     fn face_value(
-        phi: &Scalar3D,
-        near: (isize, isize, isize),
-        far: (isize, isize, isize),
-        down: (isize, isize, isize),
+        at: &impl Fn(CellIndex) -> f64,
+        near: CellIndex,
+        far: CellIndex,
+        down: CellIndex,
         scheme: AdvectionScheme,
     ) -> f64 {
-        let first = phi.value(near.0, near.1, near.2);
+        let first = at(near);
         match scheme {
             AdvectionScheme::Upwind => first,
-            AdvectionScheme::SecondOrderUpwind => {
-                1.5 * first - 0.5 * phi.value(far.0, far.1, far.2)
+            AdvectionScheme::SecondOrderUpwind => 1.5 * first - 0.5 * at(far),
+            AdvectionScheme::LimitedSecondOrderUpwind => {
+                crate::flux::limited_upwind_face(first, at(far), at(down))
             }
-            AdvectionScheme::LimitedSecondOrderUpwind => crate::flux::limited_upwind_face(
-                first,
-                phi.value(far.0, far.1, far.2),
-                phi.value(down.0, down.1, down.2),
-            ),
         }
     }
 

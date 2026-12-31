@@ -40,10 +40,11 @@
 //!
 //! ## Damage law and fracture energy
 //!
-//! A local scalar damage model needs a softening law and a length scale to make
-//! the dissipated energy a *material* property. We use a crack-band model of
-//! width `ℓ_c` ([`FractureParams::band_width`]): the damage is a function of the
-//! irreversibly increasing maximum strain `κ = max ε_eq`,
+//! A softening material needs a length scale to make the dissipated energy a
+//! *material* property. The crack has a band of width `ℓ_c`
+//! ([`FractureParams::band_width`]). Where the strain is uniform over the band,
+//! the damage is a function of the irreversibly increasing maximum strain
+//! `κ = max ε_eq`,
 //!
 //! ```text
 //! d(κ) = 0                                              κ ≤ ε₀
@@ -69,6 +70,16 @@
 //! and `ε_f` is clamped to `ε₀`; such a band releases its stored onset energy
 //! `½ f_t ε₀` at failure, which is already more than the declared `G_c`.)
 //!
+//! A softening bar does not strain uniformly: the strain concentrates on as few
+//! points as the grid allows, and a damage that every point computed alone would
+//! follow it there, so a crack would cost `G_c` times the failed layers over the
+//! layers in `ℓ_c`. [`FractureBody`] therefore finds the damage of all points
+//! together, from an energy that charges for the damage gradient as well. It
+//! reduces to the law above where the strain is uniform, and spreads the damage
+//! of a crack over `ℓ_c` where it is not, for a cost of `G_c` per area at any
+//! spacing that resolves `ℓ_c` (`src/crack.rs` has the equations). Each layer of
+//! points that fails beyond the first adds a fraction `Δ/ℓ_c` of `G_c`.
+//!
 //! ## Energy bookkeeping
 //!
 //! With `ψ = (1 − d) ψ₀`, the mechanical energy balance is
@@ -79,7 +90,7 @@
 //!
 //! so `ψ₀ ḋ` is the rate energy leaves the mechanical system through damage.
 //! Because `ε_eq = √(2 ψ₀ / E)`, `ψ₀ = ½ E ε_eq²` exactly for every stress
-//! state; integrating `ψ₀ ḋ` over a fully failed band therefore gives
+//! state; integrating `ψ₀ ḋ` over a uniformly failed band therefore gives
 //! `G_c A` independent of stress triaxiality. [`FractureBody`] accumulates that
 //! as [`DamageReport::damage_dissipation`]; it is the energy actually released
 //! by the model, and it should approach `G_c A`.
@@ -120,6 +131,7 @@ use std::fmt;
 
 use physis_discir::Grid3D;
 
+use crate::crack::{BROKEN, CrackField};
 use crate::grid::{NodeGrid, Walls};
 use crate::mat3::{Mat3, dot, norm};
 use crate::material::NeoHookean;
@@ -164,8 +176,9 @@ pub struct FractureParams {
     tensile_strength: f64,
     /// Fracture energy `G_c` (J/m²): energy to create a unit of crack area.
     fracture_energy: f64,
-    /// Crack-band width `ℓ_c` (m); the localisation length the energy is
-    /// smeared over. Normally one particle spacing.
+    /// Crack-band width `ℓ_c` (m) that the energy is spread over. It must be
+    /// resolved, with about five particle spacings, and be less than
+    /// `2 E G_c / f_t²` for the band to soften.
     band_width: f64,
     /// Young's modulus `E` (Pa) that sets the damage-onset strain `f_t / E`.
     youngs: f64,
@@ -558,7 +571,7 @@ pub struct DamageReport {
     pub max_speed: f64,
     /// Mean damage over the body.
     pub mean_damage: f64,
-    /// Fraction of particles with `d ≥ 1 − 1e-9`.
+    /// Fraction of particles with `d ≥ 0.999`.
     pub broken_fraction: f64,
     /// Gross external work done by the grips, `Σ m (target − v_nat) target` (J),
     /// equal to `grip_kinetic_work + grip_override_work`.
@@ -573,9 +586,8 @@ pub struct FractureBody {
     particles: Vec<Particle>,
     params: FractureParams,
     config: FractureConfig,
+    crack: CrackField,
     damage: Vec<f64>,
-    peak_strain: Vec<f64>,
-    initial_positions: Vec<[f64; 3]>,
     time: f64,
     velocity_time: f64,
     steps: usize,
@@ -597,16 +609,15 @@ impl FractureBody {
         config: FractureConfig,
     ) -> Self {
         let count = particles.len();
-        let initial_positions = particles.iter().map(|p| p.position).collect();
+        let crack = CrackField::new(&params, &particles, config.grips, config.axis);
         Self {
             grid: NodeGrid::new(geometry),
             material,
             particles,
             params,
             config,
+            crack,
             damage: vec![0.0; count],
-            peak_strain: vec![0.0; count],
-            initial_positions,
             time: 0.0,
             velocity_time: 0.0,
             steps: 0,
@@ -854,22 +865,24 @@ impl FractureBody {
         Ok(audit)
     }
 
+    /// Moves the damage field to its minimum under the present strain and books
+    /// the elastic energy that the lost stiffness releases.
     fn update_damage(&mut self) -> Result<(), FractureError> {
-        let mut damage_dissipation = Kahan::new();
-        damage_dissipation.add(self.damage_dissipation);
+        let mut drive = Vec::with_capacity(self.particles.len());
         for (index, particle) in self.particles.iter().enumerate() {
             let strain = equivalent_tensile_strain(&self.material, &particle.deformation);
             if !strain.is_finite() {
                 return Err(FractureError::NonFiniteState(index));
             }
-            let peak = self.peak_strain[index].max(strain);
-            self.peak_strain[index] = peak;
-            let previous = self.damage[index];
-            let next = self.params.damage(peak).max(previous);
-            let undamaged = self.material.energy_density(&particle.deformation);
-            if let Some(energy) = undamaged {
-                let increment = energy * (next - previous) * particle.rest_volume;
-                damage_dissipation.add(increment);
+            drive.push(0.5 * self.params.youngs() * strain * strain);
+        }
+        self.crack.advance(&drive);
+        let mut damage_dissipation = Kahan::new();
+        damage_dissipation.add(self.damage_dissipation);
+        for (index, particle) in self.particles.iter().enumerate() {
+            let next = self.crack.damage(index).max(self.damage[index]);
+            if let Some(energy) = self.material.energy_density(&particle.deformation) {
+                damage_dissipation.add(energy * (next - self.damage[index]) * particle.rest_volume);
             }
             self.damage[index] = next;
         }
@@ -963,7 +976,7 @@ impl FractureBody {
             volume_total.add(particle.rest_volume);
             max_speed = max_speed.max(norm(particle.velocity));
             damage_total.add(*damage);
-            if *damage >= 1.0 - 1e-9 {
+            if *damage >= BROKEN {
                 broken += 1;
             }
         }
