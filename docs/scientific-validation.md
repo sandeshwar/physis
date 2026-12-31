@@ -3,10 +3,10 @@
 This guide defines the evidence policy proposed in the
 [scientific roadmap](scientific-roadmap.md). The [capability matrix](capability-matrix.md)
 links to existing implementations and tests. A generated evidence registry
-exists (`scripts/check-evidence.py`): 91 entries plus 8 constants at audit
+exists (`scripts/check-evidence.py`): 92 entries plus 8 constants at audit
 revision `2026-12-29-review`. Every entry records a `review_status`: 27
 entries from the Wave-1 slices (EQ-01…EQ-05, PM-01…PM-12, EX-01…EX-03,
-EN-01…EN-07) are `independent`; the other 64 are `provisional` owner
+EN-01…EN-07) are `independent`; the other 65 are `provisional` owner
 assessments and have not been independently reviewed. The eight constants
 are separately owner-audited and are not counted in the entry totals.
 

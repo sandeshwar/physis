@@ -1,0 +1,121 @@
+# Building blocks
+
+You say what a thing is made of and its shape. How it falls, bounces, slides,
+tumbles and cools follows from that. The plan is in
+[ADR 0017](adr/0017-building-blocks.md). This page covers what works today: one
+piece on one floor, in still surroundings. It is a Rust library, `physis-blocks`;
+`.phys` files cannot use it yet.
+
+## Drop a ball
+
+```rust
+use physis_blocks::{Floor, Library, PairProperty, Piece, Scene, Shape, State, Surroundings};
+
+let library = Library::builtin()?;
+let ball = Piece::new(Shape::Sphere { radius: 0.05 }, "structural_steel", &library)?;
+let surroundings = Surroundings {
+    floor: Some(Floor::level("structural_steel", 0.0)),
+    ..Surroundings::earth()
+};
+let start = State::at([0.0, 0.0, 1.05], 293.15);
+let mut scene = Scene::new(ball, start, surroundings, library)?;
+scene.assume(PairProperty::Restitution, 0.7)?;
+scene.advance(3.0)?;
+println!("{}", scene.report());
+```
+
+Without the `assume` line the run stops after three bounces. The fourth is
+slower than any bounce that was measured for steel on steel, and the error says
+so. After `assume`, the same scene can go on from where it stopped. An assumed
+value fills gaps only, and the report prints `ASSUMED` next to it.
+
+A hot ball and a tumbling block, with full reports:
+
+```sh
+cargo run --release -p physis-blocks --example one_piece
+```
+
+## The parts
+
+| Type | Holds |
+| --- | --- |
+| `Shape` | `Sphere`, `Box` or `Cylinder`, centred on its balance point; volume, surface and inertia |
+| `Piece` | A shape filled with one solid material from the `Library`; its mass and inertia |
+| `State` | Position, velocity, spin, orientation and temperature |
+| `Surroundings` | Gravity, one flat `Floor` with a material and any slope, and `Air` |
+| `Scene` | A piece in its surroundings; `advance`, `state`, `temperature_at`, `energy`, `report` |
+| `Tolerances` | How large an effect may be and still be left out: 1 mm of bounce, 0.1 K, 1 % |
+
+All quantities are in SI units.
+
+## How motion works
+
+The [contact solver](contact-solver.md) moves the piece in steps of at most 1 ms.
+Before each step, the scene works out how fast the piece will meet the floor and
+picks the values:
+
+- **Bounce:** the published restitution, if it was measured at that speed. Hits
+  too slow to rebound by 1 mm do not bounce.
+- **Friction:** static while the contact grips, and kinetic once the sideways
+  force passes the static limit or the surfaces already slide. A flat landing
+  that needs no friction does not ask for it.
+- **Rest:** a box or cylinder stops for good when its energy could not lift it by
+  an eighth of the bounce tolerance, corners all round its weight are that close
+  to the floor, and static friction can hold it.
+
+## How cooling works
+
+`Air` has a temperature and a heat transfer coefficient that you give. It
+belongs to the surroundings, and has to include radiation.
+
+The Biot number `h (V/A) / k` decides the treatment. Up to 0.1 the piece has one
+temperature, which follows `exp(-h A t / (m c))`. Above it, the temperature inside
+is resolved: a radial profile for a ball, the product of three slabs for a box, and
+a slab times a round profile for a cylinder. These products are exact for a uniform
+start and constant air. Conductivity and specific heat are taken halfway between
+the starting and air temperatures.
+
+## The report
+
+- **Energy:** motion and height, what each hit took, what sliding took, and heat
+  given to the air. Anything that does not add up is printed as `unexplained`.
+- **Values:** each one used, with spread and source, or `ASSUMED`.
+- **Effects:** computed, left out with an estimate that errs on the large side, or
+  `NOT AVAILABLE`.
+
+Losses are measured from the change in motion, not predicted. So the energy
+record shows energy that appears from nowhere, but not a loss that is too large.
+The tests below cover that by comparing with formulas.
+
+## What was checked
+
+`cargo test -p physis-blocks` compares with formulas that the code does not use:
+
+| Check | Agreement |
+| --- | --- |
+| Free fall of a ball, box and cylinder | 1 nm after 1.5 s |
+| Speed and loss of every bounce of a ball | 1 µm/s and 1 µJ |
+| Stopping distance of a sliding block | 1 % |
+| A block on a 40° slope; on a 30° slope it stays | 2 % |
+| A ball rolling down a slope at 5/7 g sin θ | 0.1 % |
+| Temperature inside a ball, box and long cylinder, against series solutions | 0.05 K of 100 K |
+| Heat through the surface against heat lost inside | 0.1 % |
+| 40 random throws of boxes and cylinders | unexplained energy below 0.1 % |
+
+These are checks against theory, not against experiments.
+
+## Limits
+
+- One piece and one endless flat floor. Several pieces need stage 3.
+- No drag or lift from the air. The report says when they pass 1 % of the weight.
+- No heat into the floor, and no warming from hits. The report estimates the
+  second one.
+- No denting or breaking. The solver gives the impulse of a hit, not its force.
+- A cylinder touches the floor with 64 flat faces. It therefore slows down too
+  soon when it rolls: at 1 m/s, a 3 cm radius loses more than half its energy of
+  motion in 2 s. Balls roll exactly, and never stop on a level floor, because there is no
+  rolling resistance.
+- Bounce values come from small balls hitting squarely. Using them for corners and
+  edges is an approximation, and usually the largest error for a tumbling box.
+- Wood conducts heat differently along and across the grain. The library has one
+  value.

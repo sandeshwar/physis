@@ -1,8 +1,8 @@
 # 0017: Physical building blocks
 
 **Status:** Accepted on 2026-12-31 with the [decisions](#decisions) below.
-Stage 1, [material data](../materials.md#strength-and-toughness), is done. The
-rest is not implemented.
+Stage 1, [material data](../materials.md#strength-and-toughness), and stage 2,
+[one piece](../blocks.md), are done. The rest is not implemented.
 
 ## Goal
 
@@ -62,8 +62,8 @@ large deformation. The material properties stand in for everything smaller.
 | Need | Exists | Missing |
 |---|---|---|
 | Materials | 20 records with density, heat and mostly stiffness values; strength for 14 solids, toughness for 6; friction or bounce for 11 *pairs* of materials; units, spread and source | The [listed gaps](../materials.md#missing-values); glue |
-| Shapes | Sphere, box, cylinder and combinations of them; imported surfaces | A link from these shapes to collision bodies |
-| Motion | [Contact solver](../contact-solver.md) for many rigid bodies | Peak force of a hit: it computes impulse only |
+| Shapes | Sphere, box and cylinder as [pieces](../blocks.md); combinations of them and imported surfaces in other crates | A link from combinations and imported surfaces to collision bodies; a round cylinder in the contact solver |
+| Motion | [Contact solver](../contact-solver.md) for many rigid bodies; one piece on a floor with friction and bounce chosen for each contact | The same for several pieces; peak force of a hit: the solver computes impulse only |
 | Connections | Centre-to-centre rods and sliders; a [static frame solver](../truss.md) | Glue, bolts, hinges, and heat across a contact |
 | Deformation | [Material points](0013-material-point-method.md) with yielding and damage | More than one body in `physis run` |
 | Several solvers together | An exchange interface with rollback in `physis-runtime` | Pieces that take part in it |
@@ -94,9 +94,11 @@ Each stage ends with a check that can fail.
    published range were left out, among them toughness for steel and strength
    for glass. For the hammer, friction between oak and steel is known only as
    0.4 ± 0.2, and its bounce is missing.
-2. **One piece.** It falls, collides and changes temperature from its shape and
+2. **One piece (done).** It falls, collides and changes temperature from its shape and
    material alone. *Check:* fall and cooling match their formulas, and the
-   energy record closes, with impact losses listed.
+   energy record closes, with impact losses listed. *Result:* both hold; the
+   [checks and limits](../blocks.md#what-was-checked) are listed. A steel ball
+   already needs an assumed value for its slow bounces.
 3. **Connections and objects.** Glue first, treated as unbreakable.
    *Check:* a bar cut in two and glued back together must match the whole bar:
    the same mass, balance point and inertia to rounding, the same motion up to
@@ -115,6 +117,11 @@ modules and results do not change.
 
 ## Known difficulties
 
+- **Several pieces need more from the contact solver.** With one piece on one
+  floor, the speed of a hit and its loss can be worked out from outside. With
+  several pieces they cannot be told apart. Stage 3 needs the solver to report
+  each contact, and to ask for a bounce value at its speed. That adds to an
+  existing module, without changing its results.
 - **Force of a hit.** Stress needs a force and a duration, and the contact solver
   has neither. Stage 4 needs a contact stiffness, estimated from the two
   materials and shapes. This is the largest uncertainty in the plan.

@@ -33,7 +33,7 @@ Exactly 27 entries are `independent`: the Wave-1 reviewed set
 EQ-01…EQ-05, PM-01…PM-12, EX-01…EX-03 and EN-01…EN-07. The other 64
 entries are `provisional`: owner-assessed from their linked tests but
 not independently reviewed. The eight constants are a separately
-owner-audited slice and are not counted in the 91 entries or the
+owner-audited slice and are not counted in the 92 entries or the
 review-status totals. All slices must share the current audit revision
 (`2026-12-29-review`); the checker errors on a mismatch and the merged
 registry takes its revision from the slices.
@@ -166,7 +166,7 @@ validate the vocabulary, so keep role names consistent within a slice.
 
 ## Honest limits
 
-- **27 independent, 64 provisional entries.** Levels were assessed by the
+- **27 independent, 65 provisional entries.** Levels were assessed by the
   owning workstream from the linked tests. The 27 Wave-1 entries were then
   independently reviewed (see [reviews](../reviews/)) and corrected where
   overstated (EQ-04, EQ-05) without claiming any E4/E5. The remaining 64
