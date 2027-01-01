@@ -173,7 +173,8 @@ and can break. The hinge then stays with the part nearest to it.
 
 A bar that hits the floor just before its lowest point can wedge itself: to bounce,
 its end would have to slide back against the friction. The bar then stops dead, and
-the report lists the hit with a restitution of 0.
+the report lists the hit with a restitution of 0. The same is done where shards wedge
+each other so that no motion has the measured bounce, even in the shortest step.
 
 ## How breaking works
 
@@ -323,25 +324,25 @@ large. The tests below cover that by comparing with formulas.
 These are checks against theory, not against experiments.
 
 Beyond the tests, 180 random scenes with two to four boxes, balls and hammers ran
-for 3 s each. All finished. The unexplained energy was below 0.01 % in 179 of them,
-and 0.3 % in the last. In 500 more it was at most 0.3 %.
+for 3 s each. All finished, and at most 0.005 % of the energy was unexplained. In 500
+more it was at most 0.02 %.
 
 Of 64 random scenes with one or two falling objects of concrete, wood, plastic and
-steel, 39 broke something, 259 times in all. All finished, mass was kept to rounding,
-no break added energy, and at most 0.4 % of the energy was unexplained.
+steel, 39 broke something, 264 times in all. All finished, mass was kept to rounding,
+no break added energy, and at most 0.01 % of the energy was unexplained.
 
 Another 64 scenes with two or three falling objects had tubes in them: hollow bars,
-rings and open cups. 60 finished their 1.5 s, half of them within 2 s and the slowest
-in 109 s. Four were too slow and were stopped after two and a half minutes or more, and
-none stopped by itself. In the 63 that gave numbers, 43 broke something, 647 times in
-all, mass was kept to rounding, and at most 0.7 % of the energy was unexplained.
+rings and open cups. 60 finished their 1.5 s, half of them in 2.1 s or less and the slowest
+in 87 s. Four were too slow and were stopped after two and a half minutes or more, and
+none stopped by itself. In the 63 that gave numbers, 43 broke something, 550 times in
+all, mass was kept to rounding, and at most 0.01 % of the energy was unexplained.
 
 In 2,400 scenes a steel ball of 2 or 7 kg fell on a small oak board that leaned on the
 floor like a strut. All finished, and at most 0.003 % of the energy was unexplained.
 
-Of 64 scenes with chains of up to three hinged bars and a flying ball, 63 finished 2 s,
-and one was stopped after 50 s. 29 broke something, 181 times in all. No hinge was
-lost, mass was kept to rounding, and at most 0.4 % of the energy was unexplained.
+Of 64 scenes with chains of up to three hinged bars and a flying ball, 62 finished 2 s,
+and two were stopped after 50 s. 29 broke something, 192 times in all. No hinge was
+lost, mass was kept to rounding, and at most 0.04 % of the energy was unexplained.
 
 Half the time step and half the segment length change the force that breaks a
 concrete or brick bar by at most 4 %.
@@ -392,11 +393,11 @@ concrete or brick bar by at most 4 %.
   parts mostly takes 5 to 40 s for 1.5 s. Shards of a tube that fall into 80 or more
   parts take many minutes, because there are many contacts, and the smallest shard,
   which spins fastest, sets the time step for all. The cup that falls 1 m takes 1 s, and
-  the one that slides off the table 13 s, because it falls into 7 parts.
-- **Pushing objects apart can add energy.** When corners or edges of two objects touch, the
-  solver sometimes moves them apart by several millimetres at once, which lifts one of
-  them. The run lists what it cannot take back as `unexplained`. That was at most 0.7 %
-  in the scenes above.
+  the one that slides off the table 7 s, because it falls into 7 parts.
+- **Pushing objects apart can add a little energy.** In a heap the solver can find an
+  overlap of a few tenths of a millimetre late, and undoing it lifts something. The run
+  lists what it has not taken back yet as `unexplained`. That was at most 0.04 % in the
+  scenes above.
 - A heavy object on a very light one, or a heap of fragments, is hard to solve. It can
   be slow, and would stop the run if the solver could not settle it. That did not happen
   in the scenes above.

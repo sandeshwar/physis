@@ -20,4 +20,8 @@ scene Swing for 1<s> {
     assume restitution of concrete_c30 and concrete_c30: 0.3
     assume static_friction of concrete_c30 and concrete_c30: 0.6
     assume kinetic_friction of concrete_c30 and concrete_c30: 0.5
+    // The upper part of the bar falls against the handle.
+    assume restitution of concrete_c30 and oak_along_grain: 0.3
+    assume static_friction of concrete_c30 and oak_along_grain: 0.6
+    assume kinetic_friction of concrete_c30 and oak_along_grain: 0.5
 }

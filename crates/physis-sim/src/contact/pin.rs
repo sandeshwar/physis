@@ -11,6 +11,8 @@ const GAP: f64 = 1e-9;
 /// Part of its own stiffness that is added to each condition, so that several
 /// pins can hold the same thing. Repeating the solve removes the effect.
 const SOFT: f64 = 1e-9;
+/// Largest turn in radians by which an overlap is removed in one go.
+const LARGEST_TURN: f64 = 0.05;
 
 /// Two points that stay together. Each body can turn around them.
 #[derive(Clone, Debug)]
@@ -447,6 +449,65 @@ impl<'a> System<'a> {
             }
         }
         Ok(most > 1e-12_f64.max(64. * f64::EPSILON * size))
+    }
+
+    /// Whether a pin holds this body.
+    pub fn holds(&self, body: usize) -> bool {
+        self.responses[body].is_some()
+    }
+
+    /// Move two bodies apart by `depth` at the point `at`, along `normal`, which points
+    /// to the first one. What is pinned to them moves and turns with them, and all of
+    /// it as little as possible for its mass. Returns whether the pins let them.
+    pub fn part(
+        &self,
+        bodies: &mut [Body],
+        pair: [usize; 2],
+        at: V,
+        normal: V,
+        depth: f64,
+    ) -> bool {
+        // The motion after a unit impulse there, and then after what the pins do.
+        let mut motions = vec![([0.; 3], [0.; 3]); bodies.len()];
+        for (k, push) in pair.into_iter().zip([normal, scale(normal, -1.)]) {
+            let response = Response::new(&bodies[k]);
+            let twist = cross(sub(at, bodies[k].position), push);
+            motions[k] = (scale(push, response.mass), response.turn(twist));
+        }
+        let rate = |motions: &[(V, V)]| {
+            let [a, b] = pair.map(|k| {
+                let (shift, turn) = motions[k];
+                add(shift, cross(turn, sub(at, bodies[k].position)))
+            });
+            dot(sub(a, b), normal)
+        };
+        let free = rate(&motions);
+        let speeds = self.rows.iter().map(|row| {
+            let [a, b] = row.bodies.map(|k| motions[k]);
+            dot(b.0, row.direction)
+                - dot(a.0, row.direction)
+                - dot(a.1, row.twists[0])
+                - dot(b.1, row.twists[1])
+        });
+        let pushes = self.solve(speeds.collect());
+        for (k, shift, turn) in self.changes(&pushes) {
+            motions[k] = (add(motions[k].0, shift), add(motions[k].1, turn));
+        }
+        let held = rate(&motions);
+        let by = depth / held;
+        let most = motions
+            .iter()
+            .fold(0., |most: f64, m| most.max(norm(m.1) * by));
+        if !(held > 1e-6 * free && most < LARGEST_TURN) {
+            return false;
+        }
+        for (body, (shift, turn)) in bodies.iter_mut().zip(motions) {
+            if body.mass > 0. {
+                body.position = add(body.position, scale(shift, by));
+                body.orientation = turned(body.orientation, scale(turn, by));
+            }
+        }
+        true
     }
 
     /// Let the bodies move for `h` seconds so that the points meet at the end.

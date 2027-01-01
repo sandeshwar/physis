@@ -20,6 +20,9 @@ const SWEEPS_BETWEEN_DIRECT: usize = 8;
 /// ones follow after twice as many each time, and when the budget is used up.
 const SWEEPS_BEFORE_SETTLING: usize = 1_024;
 
+/// Pairs that are moved apart by less than this, in metres, are not reported.
+const UNNOTICED: f64 = 1e-9;
+
 /// Restitution formulation used when resolving impacts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RestitutionMode {
@@ -174,7 +177,7 @@ pub(super) struct State<'a> {
     pub direct: bool,
     pub recheck: bool,
     pub limit_bounce: bool,
-    /// Pairs taken apart without having been a contact.
+    /// Pairs taken apart without having pushed each other.
     pub parted: Vec<[usize; 2]>,
     /// Surface values chosen for each contact, and what the contacts did.
     pub law: Option<&'a SurfaceLaw<'a>>,
@@ -331,6 +334,24 @@ fn lowest(mesh: &crate::geometry::Mesh, body: &Body, n: V) -> V {
 
 fn overlap(a: &Body, b: &Body, pair: Option<&Pair>) -> Result<Overlap, String> {
     detect(a, b, pair, &mut Vec::new())
+}
+
+// Where the bodies overlap most, in world coordinates, if at least one is a mesh.
+fn touching(a: &Body, b: &Body, found: &Overlap, points: &[surface::Point]) -> Option<V> {
+    let corner = |body: &Body, towards: V| match &body.shape {
+        Shape::Mesh(mesh) => Some(add(body.position, lowest(mesh, body, towards))),
+        _ => None,
+    };
+    match (&a.shape, &b.shape) {
+        (_, Shape::Plane { .. }) => corner(a, found.normal),
+        (Shape::Plane { .. }, _) => corner(b, scale(found.normal, -1.)),
+        (Shape::Sphere { radius }, _) => Some(sub(a.position, scale(found.normal, *radius))),
+        (_, Shape::Sphere { radius }) => Some(add(b.position, scale(found.normal, *radius))),
+        _ => points
+            .iter()
+            .max_by(|p, q| p.depth.total_cmp(&q.depth))
+            .map(|p| p.position),
+    }
 }
 
 fn detect(
@@ -1593,6 +1614,8 @@ fn resolve(
     let plain = state.links.is_empty() && state.sliders.is_empty() && pins.is_none();
     let direct = state.direct && plain;
     let mut met = Met::default();
+    // How far each pair of contacts was moved apart.
+    let mut moved: HashMap<(usize, usize), f64> = HashMap::new();
     for sweep in 1..=position_sweeps {
         if direct && sweep >= SWEEPS_BEFORE_DIRECT && sweep % SWEEPS_BETWEEN_DIRECT == 0 {
             let leaders = contacts.iter().filter(|c| c.leader).map(|c| (c.i, c.j));
@@ -1614,7 +1637,25 @@ fn resolve(
         let mut penetration: f64 = 0.;
         for contact in contacts.iter_mut().filter(|p| p.leader) {
             let (i, j) = (contact.i, contact.j);
-            let found = overlap(&bodies[i], &bodies[j], contact.pair)?;
+            let mut points = Vec::new();
+            let found = detect(&bodies[i], &bodies[j], contact.pair, &mut points)?;
+            // A shift alone would tear a pinned body from its pins, which then turn it
+            // back into the other one, and so on.
+            if state.direct
+                && found.depth > 0.
+                && let Some(pins) = &pins
+                && (pins.holds(i) || pins.holds(j))
+                && let Some(at) = touching(&bodies[i], &bodies[j], &found, &points)
+                && pins.part(bodies, [i, j], at, found.normal, found.depth)
+            {
+                if state.recheck {
+                    *moved.entry((i, j)).or_default() += found.depth;
+                }
+                changed |= found.depth > 1e-12;
+                sweep_correction = sweep_correction.max(found.depth);
+                penetration = penetration.max(found.depth);
+                continue;
+            }
             if direct {
                 met.note((i, j), &found, bodies);
             }
@@ -1644,6 +1685,9 @@ fn resolve(
                 let correction = scale(direction, change);
                 a.position = add(a.position, scale(correction, wa / (wa + wb)));
                 b.position = sub(b.position, scale(correction, wb / (wa + wb)));
+                if state.recheck {
+                    *moved.entry((i, j)).or_default() += change.max(0.);
+                }
                 changed |= change.abs() > 1e-12;
                 sweep_correction = sweep_correction.max(change.abs());
                 penetration = penetration.max(depth.max(0.));
@@ -1691,6 +1735,14 @@ fn resolve(
     state
         .parted
         .extend(pushed_into.iter().map(|&(i, j)| [i, j]));
+    // A contact that is opening already pushes no more, so it reports nothing.
+    for c in contacts.iter().filter(|c| c.normal_impulse > 0.) {
+        moved.remove(&(c.i, c.j));
+    }
+    moved.retain(|_, by| *by > UNNOTICED);
+    let mut moved: Vec<[usize; 2]> = moved.into_keys().map(|(i, j)| [i, j]).collect();
+    moved.sort_unstable();
+    state.parted.extend(moved);
     let unconverged = !position_converged;
     state.stats.position_converged &= position_converged;
     if !position_converged {

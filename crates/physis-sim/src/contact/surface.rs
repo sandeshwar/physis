@@ -14,12 +14,21 @@ pub(super) struct Point {
     pub(super) depth: f64,
 }
 
+impl Point {
+    fn repeats(&self, other: &Self, tol: f64) -> bool {
+        norm(sub(self.position, other.position)) <= tol
+            && dot(self.normal, other.normal) > 1. - 1e-12
+    }
+}
+
 struct Face {
     ids: [usize; 3],
     normal: V,
     // For each convex edge, the opposite vertex of its second triangle.
     // Flat triangulation diagonals and reentrant edges cannot support a hit.
     across: [Option<usize>; 3],
+    // Which connected part of the boundary this face belongs to.
+    shell: usize,
 }
 
 pub(super) struct Solid {
@@ -27,6 +36,8 @@ pub(super) struct Solid {
     faces: Vec<Face>,
     neighbours: Vec<Vec<usize>>,
     roots: Vec<usize>,
+    // For each connected part of the boundary, whether it encloses a convex solid.
+    convex: Vec<bool>,
     span: f64,
     pub(super) feature: f64,
 }
@@ -47,6 +58,24 @@ fn box_mesh(h: V) -> Result<Mesh, String> {
     .flat_map(|[a, b, c, d]| [[a, b, c], [c, d, a]])
     .collect();
     Mesh::new(vertices, triangles)
+}
+
+// Whether all corners of these faces lie behind each of them.
+fn is_convex(vertices: &[V], faces: &[Face], shell: &[usize], span: f64) -> bool {
+    let mut corners: Vec<usize> = shell.iter().flat_map(|&id| faces[id].ids).collect();
+    corners.sort_unstable();
+    corners.dedup();
+    // A large mesh is rarely convex, and the test would take long.
+    if corners.len().saturating_mul(shell.len()) > 1_000_000 {
+        return false;
+    }
+    shell.iter().all(|&id| {
+        let Face { ids, normal, .. } = &faces[id];
+        let plane = dot(*normal, vertices[ids[0]]);
+        corners
+            .iter()
+            .all(|&k| dot(*normal, vertices[k]) - plane <= 256. * f64::EPSILON * span)
+    })
 }
 
 impl Solid {
@@ -74,6 +103,7 @@ impl Solid {
                 ids,
                 normal,
                 across: [None; 3],
+                shell: 0,
             });
             for k in 0..3 {
                 let (i, j) = (ids[k], ids[(k + 1) % 3]);
@@ -87,6 +117,7 @@ impl Solid {
         // Mesh::contains. An inner cavity and an inverted file both work.
         let mut seen = vec![false; faces.len()];
         let mut roots = Vec::new();
+        let mut convex = Vec::new();
         for index in 0..faces.len() {
             if seen[index] {
                 continue;
@@ -101,14 +132,17 @@ impl Solid {
             } else {
                 1.
             };
+            let mut shell = Vec::new();
             let mut stack = vec![index];
             while let Some(id) = stack.pop() {
                 if seen[id] {
                     continue;
                 }
                 seen[id] = true;
+                shell.push(id);
                 let face = &mut faces[id];
                 face.normal = scale(face.normal, sign);
+                face.shell = convex.len();
                 for k in 0..3 {
                     let (i, j) = (face.ids[k], face.ids[(k + 1) % 3]);
                     let &(other, opposite) = adjacent.get(&(j, i)).ok_or("open solid edge")?;
@@ -126,12 +160,14 @@ impl Solid {
                     face.across.swap(0, 2);
                 }
             }
+            convex.push(is_convex(vertices, &faces, &shell, span));
         }
         Ok(Self {
             mesh,
             faces,
             neighbours,
             roots,
+            convex,
             span,
             feature,
         })
@@ -380,7 +416,9 @@ impl Patch<'_> {
 struct Manifold {
     tol: f64,
     minimum: f64,
-    hits: Vec<Point>,
+    // With the number of the triangle pair that found it.
+    hits: Vec<(usize, Point)>,
+    pair: usize,
 }
 
 impl Manifold {
@@ -391,15 +429,50 @@ impl Manifold {
         p.depth = p.depth.max(0.);
         if p.depth < self.minimum {
             self.minimum = p.depth;
-            self.hits.retain(|q| q.depth <= self.minimum + self.tol);
+            self.hits
+                .retain(|(_, q)| q.depth <= self.minimum + self.tol);
         }
-        if self.hits.iter().any(|q| {
-            norm(sub(q.position, p.position)) <= self.tol && dot(q.normal, p.normal) > 1. - 1e-12
-        }) {
-            return;
+        if !self.hits.iter().any(|(_, q)| q.repeats(&p, self.tol)) {
+            self.hits.push((self.pair, p));
         }
-        self.hits.push(p);
     }
+}
+
+// Two solids can touch at several places, such as the legs of a table. Each has its own
+// depth, and the smallest one says nothing about the others. Returns the number of the
+// place for each pair of triangles that meet.
+//
+// Two convex parts meet at one place only. Otherwise the line along which two surfaces
+// cut each other leads from one pair of triangles to the next, where one of them changes
+// to a neighbour.
+fn places(a: &Solid, b: &Solid, pairs: &[[usize; 2]]) -> Vec<usize> {
+    let mut leader: Vec<usize> = (0..pairs.len()).collect();
+    let mut seen = HashMap::new();
+    for (index, &[x, y]) in pairs.iter().enumerate() {
+        let (u, v) = (&a.faces[x], &b.faces[y]);
+        let mut join = |key: [usize; 3]| {
+            let other = *seen.entry(key).or_insert(index);
+            let find = |mut k: usize| {
+                while leader[k] != k {
+                    k = leader[k];
+                }
+                k
+            };
+            let (i, j) = (find(other), find(index));
+            leader[i.max(j)] = i.min(j);
+        };
+        if a.convex[u.shell] && b.convex[v.shell] {
+            join([0, u.shell, v.shell]);
+        } else {
+            v.ids.iter().for_each(|&corner| join([1, x, corner]));
+            u.ids.iter().for_each(|&corner| join([2, y, corner]));
+        }
+    }
+    // A pair leads only to earlier ones.
+    for index in 0..leader.len() {
+        leader[index] = leader[leader[index]];
+    }
+    leader
 }
 
 fn around(triangles: &[Triangle]) -> [V; 2] {
@@ -429,23 +502,19 @@ pub(super) fn contacts(
     // residual tilt from a previous impact can select just one end of a
     // line of simultaneous contacts on the next bounce.
     let near = (tol * 1024.).max(reach);
-    let mut set = Manifold {
-        tol: near,
-        minimum: f64::INFINITY,
-        hits: Vec::new(),
-    };
-    let mut fallback: Option<Point> = None;
     let mut intersecting = false;
     let mut first = 0;
     // Only triangles near the other solid can touch it, and of those only the ones
     // near what is left of it.
     let others = b.triangles([a.low, a.high], near);
-    for x in &a.triangles(around(&others), near) {
+    let ours = a.triangles(around(&others), near);
+    let mut meeting = Vec::new();
+    for (i, x) in ours.iter().enumerate() {
         while first < others.len() && others[first].high[0] + near < x.low[0] {
             first += 1;
         }
         let u = a.patch(x);
-        for y in &others[first..] {
+        for (j, y) in others.iter().enumerate().skip(first) {
             if y.low[0] > x.high[0] + near {
                 break;
             }
@@ -453,30 +522,9 @@ pub(super) fn contacts(
                 continue;
             }
             let v = b.patch(y);
-            if !u.intersects(&v, near) {
-                continue;
-            }
-            intersecting = intersecting || u.intersects(&v, tol);
-            u.vertices_against(&v, 1., &mut set);
-            v.vertices_against(&u, -1., &mut set);
-            u.edges_against(&v, &mut set);
-            // If a trial step has already crossed both supports retain a
-            // boundary witness so bisection still brackets the first hit.
-            // This case is ambiguous for initially interpenetrating solids.
-            if set.hits.is_empty() {
-                let point = u
-                    .points
-                    .into_iter()
-                    .min_by(|&p, &q| dot(p, v.normal).total_cmp(&dot(q, v.normal)))
-                    .unwrap();
-                let depth = dot(sub(v.points[0], point), v.normal).max(0.);
-                if fallback.is_none_or(|p| p.depth < depth) {
-                    fallback = Some(Point {
-                        position: point,
-                        normal: v.normal,
-                        depth,
-                    });
-                }
+            if u.intersects(&v, near) {
+                intersecting = intersecting || u.intersects(&v, tol);
+                meeting.push([i, j]);
             }
         }
     }
@@ -487,8 +535,55 @@ pub(super) fn contacts(
             .into_iter()
             .collect());
     }
-    if set.hits.is_empty() {
-        set.hits.extend(fallback);
+    let ids: Vec<_> = meeting
+        .iter()
+        .map(|&[i, j]| [ours[i].id, others[j].id])
+        .collect();
+    let places = places(a.solid, b.solid, &ids);
+    let mut sets: HashMap<usize, Manifold> = HashMap::new();
+    for (pair, (&[i, j], &place)) in meeting.iter().zip(&places).enumerate() {
+        let (u, v) = (a.patch(&ours[i]), b.patch(&others[j]));
+        let set = sets.entry(place).or_insert_with(|| Manifold {
+            tol: near,
+            minimum: f64::INFINITY,
+            hits: Vec::new(),
+            pair,
+        });
+        set.pair = pair;
+        u.vertices_against(&v, 1., set);
+        v.vertices_against(&u, -1., set);
+        u.edges_against(&v, set);
     }
-    Ok(set.hits)
+    let mut hits: Vec<_> = sets.into_values().flat_map(|set| set.hits).collect();
+    hits.sort_by_key(|(pair, _)| *pair);
+    let mut points: Vec<Point> = Vec::with_capacity(hits.len());
+    for (_, point) in hits {
+        if !points.iter().any(|q| q.repeats(&point, near)) {
+            points.push(point);
+        }
+    }
+    if points.is_empty() {
+        // If a trial step has already crossed both supports retain a
+        // boundary witness so bisection still brackets the first hit.
+        // This case is ambiguous for initially interpenetrating solids.
+        let mut deepest: Option<Point> = None;
+        for &[i, j] in &meeting {
+            let (u, v) = (a.patch(&ours[i]), b.patch(&others[j]));
+            let point = u
+                .points
+                .into_iter()
+                .min_by(|&p, &q| dot(p, v.normal).total_cmp(&dot(q, v.normal)))
+                .unwrap();
+            let depth = dot(sub(v.points[0], point), v.normal).max(0.);
+            if deepest.is_none_or(|p| p.depth < depth) {
+                deepest = Some(Point {
+                    position: point,
+                    normal: v.normal,
+                    depth,
+                });
+            }
+        }
+        points.extend(deepest);
+    }
+    Ok(points)
 }

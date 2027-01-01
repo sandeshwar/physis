@@ -69,8 +69,8 @@ def main(argv=None):
     ap.add_argument(
         '--tests',
         type=int,
-        default=2999,
-        help='workspace test count (default 2999: the dated count stated in '
+        default=3002,
+        help='workspace test count (default 3002: the dated count stated in '
         'README.md, cargo test --workspace -- --list at 2027-01-01; '
         'pass an explicit N after re-listing)',
     )
@@ -106,7 +106,7 @@ def main(argv=None):
         f'- Measured: {measured} (unix {bench["measured_at_unix"]}) on {adapter}',
         f"- Reason recorded in benchmarks.json: {bench.get('reason', '')}",
         f'- Workspace tests listed: **{args.tests}** '
-        '(`--tests` flag; default 2999 per the dated README count, '
+        '(`--tests` flag; default 3002 per the dated README count, '
         '`cargo test --workspace -- --list` at 2027-01-01)',
         '- Status below means the metric has a recorded baseline in '
         'benchmarks.json; this dashboard does not re-measure '

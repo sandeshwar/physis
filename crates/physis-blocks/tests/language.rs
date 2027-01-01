@@ -276,6 +276,7 @@ fn a_hammer_from_a_file_swings_on_its_hinge() {
             (scene.assume_between("structural_steel", bar, property, steel)).unwrap();
         }
         scene.assume_between(bar, bar, property, concrete).unwrap();
+        scene.assume_between(bar, OAK, property, concrete).unwrap();
     }
 
     let run = example("pendulum.phys").scene("Swing").unwrap();

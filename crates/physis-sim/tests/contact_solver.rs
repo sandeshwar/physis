@@ -915,3 +915,152 @@ fn a_step_with_too_many_parts_is_refused() {
     world.set_most_substeps(65_536);
     assert!(world.step(1.).unwrap().substeps > 1_000);
 }
+
+/// A shape in the x-z plane with the given corners, 0.1 deep.
+fn prism(outline: &[[f64; 2]], triangles: &[[usize; 3]]) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+    let n = outline.len();
+    let corners = [-0.05, 0.05]
+        .iter()
+        .flat_map(|&y| outline.iter().map(move |&[x, z]| [x, y, z]))
+        .collect();
+    let mut faces = Vec::new();
+    for &[a, b, c] in triangles {
+        faces.extend([[a, b, c], [c + n, b + n, a + n]]);
+    }
+    for a in 0..n {
+        let b = (a + 1) % n;
+        faces.extend([[b, a, a + n], [b, a + n, b + n]]);
+    }
+    (corners, faces)
+}
+
+/// Two feet, 0.8 apart, with nothing between them or as one bench. They reach 0.1 below
+/// the origin.
+fn on_two_feet(bench: bool) -> Mesh {
+    if bench {
+        let outline = [
+            [-0.5, -0.1],
+            [-0.4, -0.1],
+            [-0.4, 0.],
+            [0.4, 0.],
+            [0.4, -0.1],
+            [0.5, -0.1],
+            [0.5, 0.1],
+            [-0.5, 0.1],
+        ];
+        let triangles = [
+            [0, 1, 2],
+            [0, 2, 7],
+            [2, 3, 7],
+            [3, 6, 7],
+            [3, 5, 6],
+            [3, 4, 5],
+        ];
+        let (corners, faces) = prism(&outline, &triangles);
+        return Mesh::new(corners, faces).unwrap();
+    }
+    let (mut corners, mut faces) = (Vec::new(), Vec::new());
+    for x in [-0.5, 0.4] {
+        let outline = [[x, -0.1], [x + 0.1, -0.1], [x + 0.1, 0.], [x, 0.]];
+        let (more, sides) = prism(&outline, &[[0, 1, 2], [0, 2, 3]]);
+        let first = corners.len();
+        faces.extend(sides.into_iter().map(|face| face.map(|k| k + first)));
+        corners.extend(more);
+    }
+    Mesh::new(corners, faces).unwrap()
+}
+
+#[test]
+fn a_foot_does_not_sink_in_while_another_one_stands() {
+    for bench in [false, true] {
+        let mut world = World::new([0., 0., -9.81]);
+        let slab = [[-1., -0.2], [1., -0.2], [1., 0.], [-1., 0.]];
+        let (corners, faces) = prism(&slab, &[[0, 1, 2], [0, 2, 3]]);
+        world.add(Body::mesh(Mesh::new(corners, faces).unwrap()));
+        // It tips over the left foot until the right one lands.
+        let tilt: f64 = 0.02;
+        let mut body = Body::moving_mesh(on_two_feet(bench), 1.);
+        body.mesh_inertia = Some(0.1);
+        body.restitution = 0.;
+        body.orientation = [(0.5 * tilt).cos(), 0., -(0.5 * tilt).sin(), 0.];
+        body.position = [0., 0., 0.5 * tilt.sin() + 0.1 * tilt.cos()];
+        world.add(body);
+        let mut deepest: f64 = 0.;
+        for _ in 0..200 {
+            world.step(1e-3).unwrap();
+            let body = &world.bodies()[1];
+            for x in [-0.5, 0.5] {
+                deepest = deepest.max(-body.world_point([x, 0., -0.1])[2]);
+            }
+        }
+        assert!(deepest < 1e-4, "bench {bench}: {deepest}");
+        let [_, _, y, _] = world.bodies()[1].orientation;
+        assert!(
+            y.abs() < 1e-4,
+            "bench {bench}: it still tilts by {}",
+            2. * y
+        );
+    }
+}
+
+#[test]
+fn pairs_that_move_apart_by_themselves_are_reported_when_they_are_parted() {
+    for (recheck, speed) in [(true, 1.), (true, -1.), (false, 1.)] {
+        let mut world = World::new([0.; 3]);
+        world.set_overlap_recheck(recheck);
+        for side in [-1., 1.] {
+            let mut ball = Body::sphere([0.0099 * side, 0., 0.], 0.01, 1.);
+            ball.velocity = [speed * side, 0., 0.];
+            world.add(ball);
+        }
+        world.step(1e-6).unwrap();
+        let apart = world.bodies()[1].position[0] - world.bodies()[0].position[0];
+        assert!(apart > 0.02 - 1e-9, "{apart}");
+        // Those that run into each other push, which a contact event tells.
+        let silent = recheck && speed > 0.;
+        assert_eq!(
+            world.parted_pairs(),
+            if silent { &[[0, 1]][..] } else { &[] },
+            "recheck {recheck}, speed {speed}"
+        );
+    }
+}
+
+#[test]
+fn a_hinged_body_is_turned_out_of_another_one_at_once() {
+    // A steep bar on a hinge just above the floor. Its lower corner is 0.1 mm inside,
+    // close to the hinge, so only a turn of the long bar can lift it.
+    const HALF: f64 = 0.05;
+    let outline = [[-HALF, -0.5], [HALF, -0.5], [HALF, 0.5], [-HALF, 0.5]];
+    let (corners, faces) = prism(&outline, &[[0, 1, 2], [0, 2, 3]]);
+    let bar = Mesh::new(corners, faces).unwrap();
+    let corner = |body: &Body| body.world_point([-HALF, 0., -0.5])[2];
+    let hinge = [0., 0., -0.5 + HALF];
+    let moved = |direct: bool| {
+        let mut world = World::new([0.; 3]);
+        world.add(Body::plane([0., 0., 1.], 0.));
+        let mut body = Body::uniform_mesh(bar.clone(), 1.).unwrap();
+        let tilt: f64 = 0.1;
+        body.orientation = [(0.5 * tilt).cos(), 0., -(0.5 * tilt).sin(), 0.];
+        body.position = [0.; 3];
+        body.position[2] = -1e-4 - corner(&body);
+        body.friction = 0.;
+        let middle = body.world_point(hinge);
+        let bar = world.add(body);
+        world.add_hinge(0, bar, middle, [0., 1., 0.], 0.1).unwrap();
+        world.set_direct_solve(direct);
+        world.step(1e-6)?;
+        let body = &world.bodies()[bar];
+        let gap: f64 = (0..3)
+            .map(|k| (body.world_point(hinge)[k] - middle[k]).abs())
+            .sum();
+        assert!(gap < 1e-9, "{gap}");
+        Ok::<_, String>((corner(body), world.solver_stats()))
+    };
+    // Lifting it and pulling it back to the hinge in turn gets nowhere.
+    assert!(moved(false).is_err());
+    let (height, stats) = moved(true).unwrap();
+    assert!((-1e-11..1e-6).contains(&height), "{height}");
+    assert!(stats.position_converged);
+    assert!(stats.position_sweeps < 10, "{}", stats.position_sweeps);
+}

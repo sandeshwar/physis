@@ -478,15 +478,19 @@ impl Motion {
                     continue;
                 }
                 // A bar on a hinge can hit the floor so that friction keeps it from
-                // ever coming back. Then no motion has the measured bounce.
-                if stats.velocity_residual > solved && !tried {
+                // ever coming back, and shards can wedge each other in the same way.
+                // Then no motion has the measured bounce. Without a hinge that is
+                // rare, so a shorter step comes first.
+                let last = step <= shortest;
+                if stats.velocity_residual > solved && (last || !tried) {
                     tried = true;
-                    wedged = self.may_wedge(&events[..touched]);
-                    if !wedged.is_empty() {
+                    let pairs = self.may_wedge(&events[..touched], last);
+                    if !pairs.is_subset(&wedged) {
+                        wedged.extend(pairs);
                         continue;
                     }
                 }
-                if step <= shortest {
+                if last {
                     return Err(BlockError::Solver(stats.warnings().join("; ")));
                 }
                 step *= 0.5;
@@ -893,15 +897,16 @@ impl Motion {
         }
     }
 
-    /// Pairs with something on a hinge that should bounce, but may be unable to.
-    fn may_wedge(&self, events: &[ContactEvent]) -> BTreeSet<[usize; 2]> {
+    /// Pairs that should bounce, but may be unable to: those with something on a
+    /// hinge, or `all`.
+    fn may_wedge(&self, events: &[ContactEvent], all: bool) -> BTreeSet<[usize; 2]> {
         let hangs = |body: usize| self.mover_of(body).is_some_and(|index| self.hangs(index));
         events
             .iter()
             .map(|event| &event.point)
             .filter(|point| point.closing_speed() > self.rest_speed)
             .map(|point| point.bodies)
-            .filter(|bodies| bodies.iter().any(|&body| hangs(body)))
+            .filter(|bodies| all || bodies.iter().any(|&body| hangs(body)))
             .collect()
     }
 

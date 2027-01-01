@@ -431,7 +431,8 @@ impl World {
     ///
     /// Overlapping bodies are also moved apart all at once when that takes more
     /// than 16 sweeps, as where a light body lies between a heavy one and the
-    /// floor.
+    /// floor. In worlds with pins, a pinned body is instead pushed out where it
+    /// overlaps, together with what hangs on it.
     pub fn set_direct_solve(&mut self, enabled: bool) {
         self.direct = enabled;
     }
@@ -467,8 +468,9 @@ impl World {
         self.limit_bounce = enabled;
     }
 
-    /// Pairs that [`World::set_overlap_recheck`] found in the last step. They were
-    /// moved apart, but they are not among the contacts of the step.
+    /// Pairs that were moved apart in the last step without pushing each other, if
+    /// [`World::set_overlap_recheck`] is on. Either it found them only then, or they were
+    /// contacts that were opening already. No contact event tells of them.
     pub fn parted_pairs(&self) -> &[[usize; 2]] {
         &self.parted
     }

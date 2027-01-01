@@ -5,7 +5,7 @@
 - Baseline commit: `3021334088eb` (full: `3021334088ebc56abb086fe30010be30c3dffaa2`)
 - Measured: 2026-12-31 (unix 1798718424) on Apple M4 Max
 - Reason recorded in benchmarks.json: coupled3d_gpu_throughput measures 45-60% above the old baseline in three consecutive release runs after the solver fixes; plume peak, critical Rayleigh number and timings refreshed with it
-- Workspace tests listed: **2999** (`--tests` flag; default 2999 per the dated README count, `cargo test --workspace -- --list` at 2027-01-01)
+- Workspace tests listed: **3002** (`--tests` flag; default 3002 per the dated README count, `cargo test --workspace -- --list` at 2027-01-01)
 - Status below means the metric has a recorded baseline in benchmarks.json; this dashboard does not re-measure (`cargo run --release -p xtask -- bench --check` does). Values are formatted to 6 significant figures; benchmarks.json holds the full-precision records.
 
 ## Benchmark baselines

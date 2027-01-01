@@ -173,12 +173,22 @@ limits. A body that does not turn can be pinned only at its centre.
   and again after twice as many each time, and its result is kept only if it leaves
   less uncorrected. For positions it starts after 16 sweeps. Velocities need the corners on a plane from
   above and the default restitution mode; rolling and torsional friction, links,
-  sliders and pins are not covered. It is off by default.
+  sliders and pins are not covered. With pins it has another use: a pinned body that
+  overlaps another one is pushed out at the place where they touch, together with what
+  hangs on it. Otherwise it is only shifted, and then drawn back to its pins, which can
+  move it much farther than the overlap. It is off by default.
+- **Meshes that touch at several places:** two meshes can touch at more than one place,
+  such as the legs of a table or the pieces of a glued object. Each place has a depth
+  of its own, and the deepest one counts. Until 2027-01-01 only the shallowest did, so
+  that while one leg stood, another one sank through the floor, and was pushed out at
+  once when the first leg lifted off. Two convex meshes touch at one place, where nothing
+  has changed.
 - **New overlaps:** moving two overlapping bodies apart can push a light one into a
   third. By default the solver moves only pairs that it found before, so it
   reports success, and finds the new overlap in the next step.
   `World::set_overlap_recheck(true)` looks again until nothing overlaps, and
-  `World::parted_pairs` names the pairs that it found. It costs one more search for
+  `World::parted_pairs` names the pairs that it found, and those that it moved apart
+  although they no longer pushed each other. It costs one more search for
   pairs in each internal step, and is off by default, so existing trajectories stay
   unchanged. It has no effect in worlds with links, sliders or pins.
 
