@@ -128,6 +128,15 @@ limits. A body that does not turn can be pinned only at its centre.
   multi-contact impacts can differ from the default scheme; neither mode is
   a full complementarity/LCP impact solver.
 
+- **No energy from a hit:** the default mode gives each contact its own bounce speed to
+  reach. Where several contacts act at the same moment, with friction, these can ask for
+  more energy than the hit brought in, as when a heavy ball hits a light board that
+  leans on the floor. `World::set_bounce_limit(true)` compares the energy of motion
+  before and after each solve. Touching bodies that gained some get the largest common
+  part of their bounce that creates none. Without any bounce a hit always loses energy,
+  so there is such a part. All other hits stay the same, bit for bit. The limit is off
+  by default, so existing trajectories stay unchanged, and the impulse-based mode above
+  does not use it.
 - **Impact location:** a step normally stops at the moment of each new
   impact. `World::set_impact_location(false)` skips that search: bodies move
   for the whole internal step and all contacts at its end are resolved

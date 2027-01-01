@@ -8,7 +8,7 @@
 //! that is left is the softness times the impulse, so it vanishes with the
 //! softness if the hard contacts have a solution at all.
 
-use super::{Body, Contact, Grip, V, add, cross, dot, scale, sub, tangents};
+use super::{Body, Contact, Grip, V, add, cross, dot, leaders, scale, sub, tangents};
 
 /// Largest group of contacts worth solving at once. The work grows with the
 /// third power of their number.
@@ -317,21 +317,10 @@ pub(super) fn covers(contact: &Contact<'_>) -> bool {
 
 /// Pairs that act on each other through the bodies they move.
 fn groups(bodies: &[Body], pairs: &[[usize; 2]]) -> Vec<Vec<usize>> {
-    let mut leader: Vec<usize> = (0..bodies.len()).collect();
-    let find = |leader: &[usize], mut body: usize| {
-        while leader[body] != body {
-            body = leader[body];
-        }
-        body
-    };
-    let moves = |body: usize| bodies[body].mass > 0.;
-    for &[i, j] in pairs.iter().filter(|[i, j]| moves(*i) && moves(*j)) {
-        let (a, b) = (find(&leader, i), find(&leader, j));
-        leader[a.max(b)] = a.min(b);
-    }
+    let leaders = leaders(bodies, pairs);
     let mut groups = vec![Vec::new(); bodies.len()];
     for (index, &[i, j]) in pairs.iter().enumerate() {
-        groups[find(&leader, if moves(i) { i } else { j })].push(index);
+        groups[leaders[if bodies[i].mass > 0. { i } else { j }]].push(index);
     }
     groups.retain(|group| !group.is_empty() && group.len() <= LARGEST_GROUP);
     groups

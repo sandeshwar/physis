@@ -325,6 +325,7 @@ pub struct World {
     mesh_corners: bool,
     direct: bool,
     recheck: bool,
+    limit_bounce: bool,
     parted: Vec<[usize; 2]>,
     time: f64,
 }
@@ -350,6 +351,7 @@ impl World {
             mesh_corners: false,
             direct: false,
             recheck: false,
+            limit_bounce: false,
             parted: Vec::new(),
             time: 0.,
         }
@@ -419,8 +421,8 @@ impl World {
         self.direct
     }
 
-    /// Solve the velocities of a group of contacts all at once when the sweeps
-    /// over one after the other have used up their budget. Wedged bodies need
+    /// Solve the velocities of a group of contacts all at once when 1,024 sweeps
+    /// over one after the other have not settled them. Wedged bodies need
     /// this: sweeps can go around in circles there. The result is kept only if
     /// less is left uncorrected than after the sweeps. It works with
     /// [`World::set_mesh_plane_corners`] and [`RestitutionMode::VelocityTarget`],
@@ -428,7 +430,7 @@ impl World {
     /// friction, in worlds without links, sliders or pins.
     ///
     /// Overlapping bodies are also moved apart all at once when that takes more
-    /// than 64 sweeps, as where a light body lies between a heavy one and the
+    /// than 16 sweeps, as where a light body lies between a heavy one and the
     /// floor.
     pub fn set_direct_solve(&mut self, enabled: bool) {
         self.direct = enabled;
@@ -448,6 +450,21 @@ impl World {
     /// often cannot undo what it finds.
     pub fn set_overlap_recheck(&mut self, enabled: bool) {
         self.recheck = enabled;
+    }
+
+    /// Whether a hit bounces less where it would otherwise create energy. Off by
+    /// default.
+    pub fn bounce_limit(&self) -> bool {
+        self.limit_bounce
+    }
+
+    /// Never let a hit create energy. With [`RestitutionMode::VelocityTarget`] each
+    /// contact aims for its own bounce speed. Where several contacts act at the same
+    /// moment, with friction, these aims can ask for more energy than the hit brought
+    /// in. The touching bodies then get the largest part of their bounce that creates
+    /// none. All other hits stay the same.
+    pub fn set_bounce_limit(&mut self, enabled: bool) {
+        self.limit_bounce = enabled;
     }
 
     /// Pairs that [`World::set_overlap_recheck`] found in the last step. They were
@@ -675,6 +692,7 @@ impl World {
         state.mesh_corners = self.mesh_corners;
         state.direct = self.direct;
         state.recheck = self.recheck;
+        state.limit_bounce = self.limit_bounce;
         state.law = law;
         state.time = self.time;
         let mut report = Step {

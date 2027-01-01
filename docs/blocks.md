@@ -135,7 +135,9 @@ They depend on the two materials that touch there, so the head of a hammer
 bounces differently from its handle:
 
 - **Bounce:** the published restitution, if it was measured at that speed. Hits
-  too slow to rebound by 1 mm do not bounce.
+  too slow to rebound by 1 mm do not bounce. Where several contacts act at the same
+  moment, the whole bounce of each could together create energy. The objects then bounce
+  by the largest part that creates none, and the report lists that smaller value.
 - **Friction:** static while the contact grips, and kinetic once the sideways
   force passes the static limit or the surfaces already slide. A flat landing
   that needs no friction does not ask for it.
@@ -321,8 +323,8 @@ large. The tests below cover that by comparing with formulas.
 These are checks against theory, not against experiments.
 
 Beyond the tests, 180 random scenes with two to four boxes, balls and hammers ran
-for 3 s each. All finished. The unexplained energy was below 0.01 % in 178 of them,
-0.3 % in one, and 5 % in one where a hit squeezed an object between two others.
+for 3 s each. All finished. The unexplained energy was below 0.01 % in 179 of them,
+and 0.3 % in the last. In 500 more it was at most 0.3 %.
 
 Of 64 random scenes with one or two falling objects of concrete, wood, plastic and
 steel, 39 broke something, 259 times in all. All finished, mass was kept to rounding,
@@ -331,12 +333,11 @@ no break added energy, and at most 0.4 % of the energy was unexplained.
 Another 64 scenes with two or three falling objects had tubes in them: hollow bars,
 rings and open cups. 60 finished their 1.5 s, half of them within 2 s and the slowest
 in 109 s. Four were too slow and were stopped after two and a half minutes or more, and
-none stopped by itself. In the 63 that gave numbers, 43 broke something, 652 times in
+none stopped by itself. In the 63 that gave numbers, 43 broke something, 647 times in
 all, mass was kept to rounding, and at most 0.7 % of the energy was unexplained.
 
 In 2,400 scenes a steel ball of 2 or 7 kg fell on a small oak board that leaned on the
-floor like a strut. All finished. More than 0.01 % of the energy was unexplained in five
-of them, and 2.7 % in the worst.
+floor like a strut. All finished, and at most 0.003 % of the energy was unexplained.
 
 Of 64 scenes with chains of up to three hinged bars and a flying ball, 63 finished 2 s,
 and one was stopped after 50 s. 29 broke something, 181 times in all. No hinge was
@@ -392,8 +393,10 @@ concrete or brick bar by at most 4 %.
   parts take many minutes, because there are many contacts, and the smallest shard,
   which spins fastest, sets the time step for all. The cup that falls 1 m takes 1 s, and
   the one that slides off the table 13 s, because it falls into 7 parts.
-- **Hits at several contacts at once can create energy**, if they bounce and rub at the
-  same time. The run does not correct this, but lists it as `unexplained`.
+- **Pushing objects apart can add energy.** When corners or edges of two objects touch, the
+  solver sometimes moves them apart by several millimetres at once, which lifts one of
+  them. The run lists what it cannot take back as `unexplained`. That was at most 0.7 %
+  in the scenes above.
 - A heavy object on a very light one, or a heap of fragments, is hard to solve. It can
   be slow, and would stop the run if the solver could not settle it. That did not happen
   in the scenes above.

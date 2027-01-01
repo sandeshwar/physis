@@ -15,7 +15,8 @@ pub struct Hit {
     pub position: [f64; 3],
     /// Speed at which the surfaces met, in m/s.
     pub speed: f64,
-    /// Coefficient of restitution that was used.
+    /// Coefficient of restitution that was used. It is below the value for the two
+    /// materials where the whole bounce would have created energy.
     pub restitution: f64,
     /// Push between the two, in N s.
     pub impulse: f64,
@@ -246,7 +247,7 @@ impl fmt::Display for Report {
                 hit.between[1],
                 hit.between[0],
                 hit.speed,
-                hit.restitution,
+                (1e4 * hit.restitution).round() / 1e4,
                 hit.impulse,
                 hit.energy_lost
             )?;

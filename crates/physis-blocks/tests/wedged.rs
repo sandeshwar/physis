@@ -67,7 +67,7 @@ fn hit_a_strut(lean: f64, along: f64, velocity: [f64; 3], restitution: f64, fric
     }
     let energy = scene.energy();
     let unexplained = energy.unexplained_motion().abs() / energy.start;
-    assert!(unexplained < 1e-3, "{unexplained}");
+    assert!(unexplained < 1e-9, "{unexplained}");
 }
 
 /// The solver went around in circles, because friction nearly holds the strut.
@@ -80,6 +80,13 @@ fn a_strut_that_friction_nearly_holds_is_solved() {
 #[test]
 fn a_heavy_ball_is_lifted_off_a_splinter() {
     hit_a_strut(5.0, 0.004, [-3.0, -1.0, -3.0], 0.4, [0.5, 0.4]);
+}
+
+/// The ball, the board and the floor would all bounce at the same moment. That once
+/// created 2.7 % of the energy.
+#[test]
+fn a_ball_on_a_strut_creates_no_energy() {
+    hit_a_strut(9.0, 0.004, [0.0, 1.0, -3.0], 0.4, [0.5, 0.4]);
 }
 
 /// Hardly leaning, so that the ball crushes the board instead of tipping it.

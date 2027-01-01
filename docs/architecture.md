@@ -1440,7 +1440,7 @@ steps one uniform grid.
 
 | Number | Value | Source |
 | --- | --- | --- |
-| Workspace tests | `cargo test --workspace -- --list` lists 2996 tests at 2027-01-01 (2938 library/integration + 58 doctests; two ignored cylinder refinements → 2994 non-ignored) | `cargo test --workspace -- --list` counted by the `N tests, 0 benchmarks` lines per binary, cross-checked against the `: test` lines; method is `--list` plus the ignored count, not a full-pass claim |
+| Workspace tests | `cargo test --workspace -- --list` lists 2999 tests at 2027-01-01 (2941 library/integration + 58 doctests; two ignored cylinder refinements → 2997 non-ignored) | `cargo test --workspace -- --list` counted by the `N tests, 0 benchmarks` lines per binary, cross-checked against the `: test` lines; method is `--list` plus the ignored count, not a full-pass claim |
 | Coupled hot-sphere grid | 80 × 80, 0.025 m cells | `physis run` output; follows `FLOW_BODY_CELLS_ACROSS = 4` in `lower.rs:63` |
 | Coupled hot-sphere result | 598.9964179614548 K sphere, 293.15173665174956 K water, 51 steps, max CFL 0.015790723687658725, zero drift | `physis run --backend cpu` |
 | Coupled hot-sphere GPU result | `backend: gpu (metal)`, 598.9964179614581 K sphere, 293.1517366517497 K water, peak 0.000792400559819552 m/s, energy residual 1.9073486328125e-6 J (relative 3.8889967949484136e-16), host-projection note for 6,400 cells | `physis run examples/hot_sphere_2d.phys --backend gpu` |
@@ -1515,7 +1515,7 @@ Workspace tests, formatting, lints and the benchmark guard:
 
 ```text
 $ cargo test --workspace -- --list 2>&1 | rg -c ': test$'
-2996 listed at 2027-01-01 (2938 library/integration + 58 doctests; two ignored → 2994 non-ignored; listed-only count, see Numbers table)
+2999 listed at 2027-01-01 (2941 library/integration + 58 doctests; two ignored → 2997 non-ignored; listed-only count, see Numbers table)
 
 $ cargo fmt --all --check; echo "fmt exit: $?"
 fmt exit: 0

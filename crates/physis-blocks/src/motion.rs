@@ -237,6 +237,7 @@ impl Motion {
         world.set_mesh_plane_corners(true);
         world.set_overlap_recheck(true);
         world.set_direct_solve(true);
+        world.set_bounce_limit(true);
         let pull = match &floor {
             Some(floor) => {
                 world.add(Body::plane(floor.normal, floor.offset));
@@ -536,6 +537,10 @@ impl Motion {
             }
             if let Some(bounce) = bounce {
                 let wedged = wedged.contains(&event.point.bodies);
+                // Less than the measured bounce if that would have created energy.
+                let speed = event.point.closing_speed();
+                let leaving = dot(event.velocity_after, event.point.normal).max(0.0);
+                let limited = leaving < 0.99 * bounce.value * speed;
                 let hit = Hit {
                     time: event.time,
                     between: event
@@ -543,8 +548,14 @@ impl Motion {
                         .bodies
                         .map(|body| self.name_at(body, &event.point)),
                     position: event.point.position,
-                    speed: event.point.closing_speed(),
-                    restitution: if wedged { 0.0 } else { bounce.value },
+                    speed,
+                    restitution: if wedged {
+                        0.0
+                    } else if limited {
+                        leaving / speed
+                    } else {
+                        bounce.value
+                    },
                     impulse: event.normal_impulse(),
                     force: None,
                     duration: None,

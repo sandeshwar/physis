@@ -604,10 +604,9 @@ fn impulse_restitution_handles_simultaneous_contacts_without_energy_gain() {
     assert!(stats.position_converged);
 }
 
-/// A plate of 10 g that leans on the floor like a strut, and a ball of 1 kg that
-/// slides over its upper end. Friction nearly holds the strut in place, and the
-/// sweeps go around in circles.
-fn strut_under_a_ball(direct: bool) -> (World, Vec<ContactEvent>) {
+/// A plate of this mass and 4 x 2 x 10 cm that leans by `lean` degrees and touches
+/// the floor at z = 0.
+fn leaning_plate(mass: f64, lean: f64) -> Body {
     let size = [0.04, 0.02, 0.1];
     let corners = (0..8).map(|k| {
         std::array::from_fn(|axis| if k >> axis & 1 == 1 { 0.5 } else { -0.5 } * size[axis])
@@ -627,14 +626,23 @@ fn strut_under_a_ball(direct: bool) -> (World, Vec<ContactEvent>) {
         [3, 7, 5],
     ];
     let mesh = Mesh::new(corners.collect(), faces.to_vec()).unwrap();
-    let mut plate = Body::moving_mesh(mesh, 0.01);
-    let [a, b, c] = size.map(|s| s * s * 0.01 / 12.);
+    let mut plate = Body::moving_mesh(mesh, mass);
+    let [a, b, c] = size.map(|s| s * s * mass / 12.);
     plate.mesh_inertia_tensor =
         Some(InertiaTensor::new([b + c, a + c, a + b, 0., 0., 0.]).unwrap());
-    let (sin, cos) = 28_f64.to_radians().sin_cos();
-    let half = 14_f64.to_radians();
+    let (sin, cos) = lean.to_radians().sin_cos();
+    let half = (0.5 * lean).to_radians();
     plate.orientation = [half.cos(), 0., half.sin(), 0.];
     plate.position = [0., 0., 0.02 * sin + 0.05 * cos - 1e-9];
+    plate
+}
+
+/// A plate of 10 g that leans on the floor like a strut, and a ball of 1 kg that
+/// slides over its upper end. Friction nearly holds the strut in place, and the
+/// sweeps go around in circles.
+fn strut_under_a_ball(direct: bool) -> (World, Vec<ContactEvent>) {
+    let plate = leaning_plate(0.01, 28.);
+    let (sin, cos) = 28_f64.to_radians().sin_cos();
     let (along, above) = (0.008, 0.05 + 0.03 - 1e-9);
     let at = [
         along * cos + above * sin,
@@ -702,6 +710,93 @@ fn a_direct_solve_settles_a_strut_that_sweeps_do_not() {
     // What the contacts took is what the bodies lost.
     let taken: f64 = events.iter().map(|e| e.energy_lost).sum();
     assert!(taken > 0. && taken < 3.);
+}
+
+/// Light plates on the floor, far apart, and a heavy ball that hits each of them from
+/// above. Takes how far each plate leans and how fast its ball slides. Returns the
+/// energy that the hits took, and the velocities afterwards.
+fn balls_hit_plates(cases: &[(f64, f64)], limit: bool) -> (f64, Vec<[f64; 3]>) {
+    let mut world = World::new([0.; 3]);
+    world.add(Body::plane([0., 0., 1.], 0.));
+    for (number, &(lean, slide)) in cases.iter().enumerate() {
+        let away = 10. * number as f64;
+        let mut plate = leaning_plate(0.02, lean);
+        let (sin, cos) = lean.to_radians().sin_cos();
+        let top = plate.position[2] + 0.02 * sin + 0.05 * cos;
+        plate.position[0] = away;
+        let corner = away + 0.05 * sin - 0.02 * cos;
+        let mut ball = Body::sphere([corner, 0., top + 0.03 - 1e-9], 0.03, 1.);
+        ball.velocity = [slide, 1., -3.];
+        world.add(plate);
+        world.add(ball);
+    }
+    world.set_mesh_plane_corners(true);
+    world.set_direct_solve(true);
+    world.set_bounce_limit(limit);
+    assert_eq!(world.bounce_limit(), limit);
+    let settings = SolverSettings {
+        velocity_sweeps: Some(20_000),
+        position_sweeps: None,
+    };
+    world.set_solver_settings(settings).unwrap();
+    let (_, events) = world
+        .step_with(1e-9, &|_: &ContactPoint| PairMaterial {
+            friction: Some(0.5),
+            restitution: Some(0.8),
+            ..PairMaterial::default()
+        })
+        .unwrap();
+    assert!(world.solver_stats().velocity_residual < 1e-9);
+    let motions = world.bodies()[1..].iter();
+    (
+        events.iter().map(|e| e.energy_lost).sum(),
+        motions
+            .flat_map(|b| [b.velocity, b.angular_velocity])
+            .collect(),
+    )
+}
+
+/// Each contact has its own bounce speed to reach. Together they can ask for more energy
+/// than there was.
+#[test]
+fn a_hit_creates_no_energy_where_the_bounce_is_limited() {
+    let (mut creating, mut limited, mut same) = (0, 0, 0);
+    for lean in 1..20 {
+        for slide in -4..=4 {
+            let (lean, slide) = (4. * f64::from(lean), f64::from(slide));
+            let (lost, free) = balls_hit_plates(&[(lean, slide)], false);
+            let (kept, bound) = balls_hit_plates(&[(lean, slide)], true);
+            assert!(kept > -1e-9, "{lean} {slide}: {kept} J");
+            if lost < -1e-6 {
+                creating += 1;
+                // As much bounce as the energy allows.
+                limited += usize::from(kept < 0.01);
+            } else if lost > 0. {
+                same += 1;
+                assert_eq!(free, bound, "{lean} {slide}");
+            }
+        }
+    }
+    assert!(creating >= 10 && same > 100, "{creating} {same}");
+    assert_eq!(limited, creating);
+}
+
+#[test]
+fn hits_far_apart_are_limited_one_by_one() {
+    // The first two create energy without the limit, the last does not.
+    let cases = [(44., 4.), (4., -4.), (20., 0.)];
+    let (_, together) = balls_hit_plates(&cases, true);
+    let alone: Vec<[f64; 3]> = cases
+        .iter()
+        .flat_map(|&case| balls_hit_plates(&[case], true).1)
+        .collect();
+    let without = balls_hit_plates(&cases[..1], false).0;
+    assert!(without < -0.1 && balls_hit_plates(&cases[1..2], false).0 < -0.1);
+    assert!(balls_hit_plates(&cases[2..], false).0 > 0.);
+    assert_eq!(together.len(), alone.len());
+    for (a, b) in together.iter().flatten().zip(alone.iter().flatten()) {
+        assert!((a - b).abs() < 1e-6, "{a} {b}");
+    }
 }
 
 /// A light ball just above the floor, and a heavy one that overlaps it from

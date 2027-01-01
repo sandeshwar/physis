@@ -9,6 +9,7 @@ use super::{
 };
 use std::collections::HashMap;
 
+mod bounce;
 mod direct;
 
 /// Position sweeps before the first attempt to move all bodies apart at once, and
@@ -172,6 +173,7 @@ pub(super) struct State<'a> {
     pub mesh_corners: bool,
     pub direct: bool,
     pub recheck: bool,
+    pub limit_bounce: bool,
     /// Pairs taken apart without having been a contact.
     pub parted: Vec<[usize; 2]>,
     /// Surface values chosen for each contact, and what the contacts did.
@@ -209,6 +211,7 @@ impl<'a> State<'a> {
             mesh_corners: false,
             direct: false,
             recheck: false,
+            limit_bounce: false,
             parted: Vec::new(),
             law: None,
             events: Vec::new(),
@@ -1410,6 +1413,8 @@ fn resolve(
     duration: f64,
 ) -> Result<usize, String> {
     let linked = state.linked();
+    let before = (state.limit_bounce && contacts.iter().any(|c| c.target > 0.))
+        .then(|| bounce::Motion::of(bodies));
     if duration > 0. {
         for c in &mut contacts {
             if c.support
@@ -1460,7 +1465,7 @@ fn resolve(
     let position_sweeps = state.settings.position_sweeps.unwrap_or(sweeps);
     let pins = pin::System::new(state.pins, bodies);
     let mut pulls = vec![[0.; 3]; state.pins.len()];
-    let (converged, linear, angular) = velocity_phase(
+    let mut outcome = velocity_phase(
         bodies,
         &mut contacts,
         state,
@@ -1468,6 +1473,18 @@ fn resolve(
         velocity_sweeps,
         true,
     )?;
+    if let Some(before) = before {
+        outcome = bounce::limit(
+            bodies,
+            &mut contacts,
+            state,
+            (pins.as_ref(), &mut pulls),
+            velocity_sweeps,
+            &before,
+            outcome,
+        )?;
+    }
+    let (converged, linear, angular) = outcome;
     state.stats.velocity_converged &= converged;
     if !converged {
         state.stats.velocity_cap_hits += 1;
@@ -1819,6 +1836,24 @@ fn settle(bodies: &mut [Body], contacts: &mut [Contact<'_>], left: f64) -> Resul
         (c.normal_impulse, c.tangent_impulse) = (normal, tangent);
     }
     Ok(left)
+}
+
+// Bodies that act on each other through these pairs, as the lowest index among them.
+// Fixed bodies connect nothing.
+fn leaders(bodies: &[Body], pairs: &[[usize; 2]]) -> Vec<usize> {
+    let mut leader: Vec<usize> = (0..bodies.len()).collect();
+    let find = |leader: &[usize], mut body: usize| {
+        while leader[body] != body {
+            body = leader[body];
+        }
+        body
+    };
+    let moves = |body: usize| bodies[body].mass > 0.;
+    for &[i, j] in pairs.iter().filter(|[i, j]| moves(*i) && moves(*j)) {
+        let (a, b) = (find(&leader, i), find(&leader, j));
+        leader[a.max(b)] = a.min(b);
+    }
+    (0..bodies.len()).map(|body| find(&leader, body)).collect()
 }
 
 #[cfg(test)]

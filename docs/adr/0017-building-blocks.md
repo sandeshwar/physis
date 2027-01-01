@@ -139,8 +139,8 @@ modules and results do not change.
 - **Several pieces need more from the contact solver (solved in stage 3).** The
   solver now asks for the values of each contact and reports what it did. Results
   of existing programs do not change. Objects wedged between others remain the
-  hardest case: they are slow, and a few percent of the energy can stay
-  unexplained.
+  hardest case: they are slow, and up to 0.7 % of the energy stayed
+  unexplained in random scenes.
 - **Force of a hit (estimated in stage 4).** Stress needs a force and a duration,
   and the contact solver has neither. Both now come from the stiffness and strength
   of the two surfaces. The estimate errs on the large side, and remains the largest
