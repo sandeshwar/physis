@@ -1,0 +1,37 @@
+// A chest with a lid on a hinge. The hinge belongs to the chest.
+object Chest(length: 30<cm>, width: 20<cm>, height: 10<cm>, board: 1<cm>, open: 0<deg>) {
+    let glue = 0.2<mm>
+    let side = width / 2 - board / 2
+    let end = length / 2 - board / 2
+
+    piece bottom { shape: box(length, width, board), material: oak_along_grain }
+    piece back { shape: box(length, board, height), material: oak_along_grain }
+    piece front { shape: box(length, board, height), material: oak_along_grain }
+    // The ends fit between the long sides with 1 mm to spare.
+    piece left { shape: box(board, width - 2 * board - 2<mm>, height), material: oak_along_grain }
+    piece right { shape: box(board, width - 2 * board - 2<mm>, height), material: oak_along_grain }
+    piece lid { shape: box(length, width, board), material: oak_along_grain }
+    connect back.bottom to bottom.top { glue: epoxy_adhesive, thickness: glue, shift: (0<m>, side) }
+    connect front.bottom to bottom.top { glue: epoxy_adhesive, thickness: glue, shift: (0<m>, -side) }
+    connect left.bottom to bottom.top { glue: epoxy_adhesive, thickness: glue, shift: (-end, 0<m>) }
+    connect right.bottom to bottom.top { glue: epoxy_adhesive, thickness: glue, shift: (end, 0<m>) }
+    // The pin runs along the upper outer edge of the back.
+    hinge lid.bottom to back.top {
+        gap: 1<mm>, axis: (-1, 0, 0), length: length, open: open,
+        shift: (0<m>, board / 2), part_shift: (0<m>, width / 2)
+    }
+}
+
+// The lid falls shut.
+scene Shut for 2<s> {
+    floor: concrete_c30
+    temperature: 293.15<K>
+    place chest = Chest(open: 60<deg>) { stands_at: (0, 0, 0)<m> }
+    // The library has no values for these pairs.
+    assume restitution of oak_along_grain and oak_along_grain: 0.4
+    assume static_friction of oak_along_grain and oak_along_grain: 0.5
+    assume kinetic_friction of oak_along_grain and oak_along_grain: 0.4
+    assume restitution of oak_along_grain and concrete_c30: 0.4
+    assume static_friction of oak_along_grain and concrete_c30: 0.5
+    assume kinetic_friction of oak_along_grain and concrete_c30: 0.4
+}

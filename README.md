@@ -352,9 +352,9 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace -- --list` lists **3002 tests** at 2027-01-01
-  (2944 library/integration plus 58 doctests; two ignored cylinder
-  refinements), so 3000 non-ignored tests run. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **3064 tests** at 2027-01-01
+  (3005 library/integration plus 59 doctests; two ignored cylinder
+  refinements), so 3062 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records clean-checkout
@@ -376,6 +376,13 @@ See the [quickstart](docs/quickstart.md) for the five-minute path from a
 checkout to a checked module and a running simulation.
 
 ## What changed most recently
+
+2027-01-01 (building blocks and a third review): [objects](docs/blocks.md) can have hinged
+parts, metal bars bend for good, air slows solid pieces, heat passes between objects that
+touch, and runs are [compared with published experiments](docs/blocks.md#compared-with-experiments).
+The [review](docs/reviews/finite-elements-readers-surrogates-2027-01-01.md) of the finite
+elements, file readers and 3D surrogates found 11 faults, which are fixed. Linear elasticity
+now rejects `lambda <= -2/3 mu`.
 
 2026-12-29 (accuracy and realism review): the [review](docs/reviews/accuracy-realism-2026-12-29.md)
 fixes are integrated. Flow: immersed bodies receive the pressure impulse and
@@ -700,7 +707,7 @@ Twenty library crates, the `physis-cli` driver and the `xtask` task runner (21 c
 | `physis-runtime` | Shared lowering (`lower`/`constitutive`) and `simulate` driver used by CLI and FFI, simulation session lifecycle and checkpoint/restart (clock, pending events, serializable RNG stream, rollback of rejected steps), Jacobi coupling graph with all-or-nothing rollback, and the in-process domain-extension registry; the `Session` stepper drives eligible CPU equation programs in the CLI run loop, while other run kinds remain direct |
 | `physis-mesh` | Mesh types, quality diagnostics and repair, OBJ/STL import, Gmsh 2.2/4.1 ASCII import plus STEP point extraction and brep walker, SDF/CSG marching-tetrahedra meshing, tet/hex refinement, cut-cell volume fractions and Rivara remeshing (see [mesh](docs/mesh.md)) |
 | `physis-materials` | Versioned material records with sources, uncertainties and applicable ranges, a 20-record builtin library with a quadratic-T model, sourced strength, toughness, friction and bounce values, format-v1 JSON registry (pre-quadratic files still parse) and assignment provenance validation (see [materials](docs/materials.md)) |
-| `physis-blocks` | Physical building blocks (ADR 0017): spheres, boxes, cylinders and tubes of a library material, glued into objects that fall, bounce off each other, slide, tumble, cool, conduct heat through the glue, turn on hinges and break, with an energy record and a list of what was left out; from Rust or `.phys` files (see [blocks](docs/blocks.md)) |
+| `physis-blocks` | Physical building blocks (ADR 0017): spheres, boxes, cylinders and tubes of a library material, glued into objects that fall, bounce off each other, slide, tumble, cool, conduct heat through glue and where they touch, are slowed by air, turn on hinges, bend and break, with an energy record and a list of what was left out; from Rust or `.phys` files (see [blocks](docs/blocks.md)) |
 | `physis-validation` | Convergence-order fits, finite-difference Jacobians and Morris screening, seeded Monte Carlo/Sobol uncertainty quantification, and experiment comparison — behind the `physis` study commands (see [validation](docs/validation.md)) |
 | `physis-distributed` | Domain decomposition with thread halo exchange (bitwise vs serial), scaling-efficiency formulas, and backend adapters (MPI/multi-GPU explicitly unavailable) — see [distributed](docs/distributed.md) |
 | `physis-cli` | The `physis` driver (`check`, `compile` incl. `--explain`, `fmt`, `run`, `simulate`, `verify`, `converge`, `uncertainty`, `validate`, `benchmark`, `inspect`, `resume`, `mesh`, `materials`) |

@@ -511,8 +511,8 @@ impl<'a> System<'a> {
     }
 
     /// Let the bodies move for `h` seconds so that the points meet at the end.
-    /// `predict` moves one body freely. Returns the impulse of each pin at the
-    /// start of that time.
+    /// `predict` moves one body freely, as `next` already is. Returns the impulse of
+    /// each pin at the start of that time.
     pub fn flight(
         &self,
         current: &[Body],
@@ -520,8 +520,11 @@ impl<'a> System<'a> {
         h: f64,
         predict: &dyn Fn(&Body, &mut Body) -> Result<(), String>,
     ) -> Result<Vec<V>, String> {
-        let mut kicked = current.to_vec();
         let mut totals = vec![[0.; 3]; self.pins.len()];
+        if h < super::SHORTEST_FLIGHT {
+            return Ok(totals);
+        }
+        let mut kicked = current.to_vec();
         let mut best = f64::INFINITY;
         for _ in 0..64 {
             for (k, response) in self.responses.iter().enumerate() {

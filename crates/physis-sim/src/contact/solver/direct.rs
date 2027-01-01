@@ -8,6 +8,9 @@
 //! that is left is the softness times the impulse, so it vanishes with the
 //! softness if the hard contacts have a solution at all.
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use super::{Body, Contact, Grip, V, add, cross, dot, leaders, scale, sub, tangents};
 
 /// Largest group of contacts worth solving at once. The work grows with the
@@ -17,16 +20,51 @@ const LARGEST_GROUP: usize = 96;
 /// the one at which to stop.
 const SOFTEST: f64 = 1e-1;
 const HARDEST: f64 = 1e-10;
-/// Newton steps before some more sweeps have to bring it closer.
+/// The first one when it starts from the impulses of the sweeps.
+const FROM_SWEEPS: f64 = 1e-4;
+/// Newton steps with a line search before giving up.
 const NEWTON: usize = 40;
+/// Newton steps without one. The first few are whole, which is all that most groups need.
+const WHOLE: usize = 8;
+const HALVES: Strides = Strides {
+    count: 60,
+    part: 0.5,
+};
+const HALVES_LONGER: Strides = Strides {
+    count: 100,
+    part: 0.5,
+};
+const THIRDS: Strides = Strides {
+    count: 100,
+    part: 0.3,
+};
 /// Speed in m/s that counts as solved.
 const DONE: f64 = 1e-9;
+
+/// Softness while taking away the error that it leaves, how often to do that, and the
+/// speed in m/s at which there is nothing left to take.
+const POLISHING: f64 = 1e-7;
+const POLISH: usize = 6;
+const POLISHED: f64 = 1e-13;
+
+/// Speed in m/s from which polishing gets there.
+const CLOSE: f64 = 1e-6;
+
+/// How many Newton steps to take, and how much of each.
+#[derive(Clone, Copy)]
+struct Strides {
+    count: usize,
+    part: f64,
+}
 
 /// Contacts as numbers. Each has three entries: along its normal and along two
 /// directions in its plane.
 struct Group {
     /// Velocity per impulse, one row after the other.
     response: Vec<f64>,
+    /// For each contact, the entries that can move it. The response to others is zero.
+    /// With neighbours next to each other, as [`line_up`] puts them, these are few.
+    reach: Vec<Range<usize>>,
     /// Velocity without any impulse.
     free: Vec<f64>,
     /// Least normal velocity of each contact.
@@ -45,6 +83,12 @@ impl Group {
         &self.response[index * self.size()..][..self.size()]
     }
 
+    /// The part of a row that is not zero, and where it starts.
+    fn near(&self, index: usize) -> (usize, &[f64]) {
+        let reach = self.reach[index / 3].clone();
+        (reach.start, &self.row(index)[reach])
+    }
+
     /// Velocity per impulse of an entry on itself, in contacts this soft.
     fn own(&self, entry: usize, softness: f64) -> f64 {
         self.row(entry)[entry] + softness / self.weight[entry / 3]
@@ -53,7 +97,8 @@ impl Group {
     fn velocity(&self, impulse: &[f64], softness: f64) -> Vec<f64> {
         (0..self.size())
             .map(|k| {
-                let moved: f64 = self.row(k).iter().zip(impulse).map(|(w, j)| w * j).sum();
+                let (start, row) = self.near(k);
+                let moved: f64 = row.iter().zip(&impulse[start..]).map(|(w, j)| w * j).sum();
                 self.free[k] + moved + softness / self.weight[k / 3] * impulse[k]
             })
             .collect()
@@ -65,7 +110,8 @@ impl Group {
         let mut largest: f64 = 0.;
         let change = |velocity: &mut [f64], entry: usize, by: f64| {
             // The response is symmetric, so a row is also a column.
-            for (v, w) in velocity.iter_mut().zip(self.row(entry)) {
+            let (start, row) = self.near(entry);
+            for (v, w) in velocity[start..].iter_mut().zip(row) {
                 *v += w * by;
             }
             velocity[entry] += softness / self.weight[entry / 3] * by;
@@ -120,7 +166,7 @@ impl Group {
             let weight = self.weight[contact];
             let Push { press, pull, part } = self.push(contact, impulse, &velocity);
             let size_of_pull = pull[0].hypot(pull[1]);
-            for k in 0..size {
+            for k in self.reach[contact].clone() {
                 let scale = self.weight[k / 3];
                 let by = |entry: usize| {
                     let same = f64::from(u8::from(entry == k));
@@ -218,24 +264,79 @@ impl Group {
         })
     }
 
-    /// The best impulses that were found.
-    fn solve(&self) -> Vec<f64> {
-        let mut impulse = vec![0.; self.size()];
-        let mut best = (f64::INFINITY, impulse.clone());
-        let mut softness = SOFTEST;
-        while softness > 0.5 * HARDEST {
-            let mut swept = impulse.clone();
-            for sweeps in [0, 20, 40, 80, 160, 320, 640] {
-                for _ in 0..sweeps {
-                    self.sweep(&mut swept, softness);
-                }
-                let mut found = swept.clone();
-                let done = self.newton(&mut found, softness);
-                impulse = found;
-                if done {
-                    break;
+    /// The best impulses that were found. Those of the sweeps are one place to start.
+    /// Stops trying once the speed that is left is `enough`.
+    fn solve(self, swept: Option<Vec<f64>>, enough: f64) -> Vec<f64> {
+        let nothing = vec![0.; self.size()];
+        let mut best = self.harden(nothing.clone(), SOFTEST, HALVES, false);
+        for (start, softness, strides) in [
+            (Some(nothing), SOFTEST, THIRDS),
+            (swept, FROM_SWEEPS, HALVES_LONGER),
+        ] {
+            if let Some(start) = start.filter(|_| best.0 > enough) {
+                let other = self.harden(start, softness, strides, true);
+                if other.0 < best.0 {
+                    best = other;
                 }
             }
+        }
+        self.polish(best).1
+    }
+
+    /// Takes away the error that soft contacts leave. Here they give way to the change of
+    /// the impulses only, which vanishes when this is repeated.
+    fn polish(mut self, mut best: (f64, Vec<f64>)) -> (f64, Vec<f64>) {
+        let free = self.free.clone();
+        for _ in 0..POLISH {
+            if best.0 < POLISHED {
+                break;
+            }
+            for (k, free) in free.iter().enumerate() {
+                self.free[k] = free - POLISHING / self.weight[k / 3] * best.1[k];
+            }
+            let mut impulse = best.1.clone();
+            let mut error = self.error(&impulse, POLISHING);
+            for _ in 0..WHOLE {
+                let left = largest(&error);
+                let Some(step) = solve(self.slope(&impulse, POLISHING), error) else {
+                    break;
+                };
+                let next: Vec<f64> = (0..self.size())
+                    .map(|k| impulse[k] - self.weight[k / 3] * step[k])
+                    .collect();
+                error = self.error(&next, POLISHING);
+                if largest(&error) >= left {
+                    break;
+                }
+                impulse = next;
+            }
+            self.free.clone_from(&free);
+            let left = self.sweep(&mut impulse.clone(), 0.);
+            if left >= best.0 {
+                break;
+            }
+            best = (left, impulse);
+        }
+        best
+    }
+
+    /// Makes the contacts harder step by step. Newton's method can miss one step and
+    /// still find the next one. What the strides miss, a line search may find if it
+    /// `searches` too. Returns the speed that is left and the impulses.
+    fn harden(
+        &self,
+        mut impulse: Vec<f64>,
+        mut softness: f64,
+        strides: Strides,
+        searches: bool,
+    ) -> (f64, Vec<f64>) {
+        let mut best = (f64::INFINITY, impulse.clone());
+        while softness > 0.5 * HARDEST {
+            let (mut next, done) = self.stride(impulse.clone(), softness, strides);
+            if !done && searches && self.newton(&mut impulse, softness) {
+                next = impulse;
+            }
+            impulse = next;
             let left = self.sweep(&mut impulse.clone(), 0.);
             if left < best.0 {
                 best = (left, impulse.clone());
@@ -245,7 +346,33 @@ impl Group {
             }
             softness *= 0.1;
         }
-        best.1
+        best
+    }
+
+    /// Newton's method without asking each step to come closer. At the kinks of friction
+    /// that gets further than a line search, which gets stuck there, and shorter steps
+    /// keep it from jumping back and forth. Returns the best it met and whether that is
+    /// the solution.
+    fn stride(&self, mut impulse: Vec<f64>, softness: f64, strides: Strides) -> (Vec<f64>, bool) {
+        let mut best = (f64::INFINITY, impulse.clone());
+        for count in 0..strides.count {
+            let error = self.error(&impulse, softness);
+            let left = largest(&error);
+            if left < best.0 {
+                best = (left, impulse.clone());
+            }
+            if left < DONE {
+                break;
+            }
+            let Some(step) = solve(self.slope(&impulse, softness), error) else {
+                break;
+            };
+            let part = if count < WHOLE { 1. } else { strides.part };
+            for (k, by) in step.iter().enumerate() {
+                impulse[k] -= part * self.weight[k / 3] * by;
+            }
+        }
+        (best.1, best.0 < DONE)
     }
 }
 
@@ -272,11 +399,30 @@ fn largest(values: &[f64]) -> f64 {
     })
 }
 
-/// Solves linear equations by elimination, taking the largest pivot.
+/// Solves linear equations by elimination, taking the largest pivot. Fast if the numbers
+/// that are not zero lie near the diagonal.
 fn solve(mut rows: Vec<f64>, mut right: Vec<f64>) -> Option<Vec<f64>> {
     let size = right.len();
+    // Behind this, each row has only zeros.
+    let mut ends: Vec<usize> = rows
+        .chunks_exact(size)
+        .map(|row| {
+            row.iter()
+                .rposition(|&v| v != 0.)
+                .map_or(0, |last| last + 1)
+        })
+        .collect();
+    // No row above this one starts later than it does.
+    let mut lowest = vec![0; size];
+    for (index, row) in rows.chunks_exact(size).enumerate() {
+        if let Some(first) = row.iter().position(|&v| v != 0.) {
+            lowest[first] = lowest[first].max(index + 1);
+        }
+    }
+    let mut last = 0;
     for k in 0..size {
-        let pivot = (k..size).max_by(|&a, &b| {
+        last = lowest[k].max(last).max(k + 1);
+        let pivot = (k..last).max_by(|&a, &b| {
             let value = |row: usize| rows[row * size + k].abs();
             value(a).total_cmp(&value(b))
         })?;
@@ -284,24 +430,30 @@ fn solve(mut rows: Vec<f64>, mut right: Vec<f64>) -> Option<Vec<f64>> {
             let (upper, lower) = rows.split_at_mut(pivot * size);
             upper[k * size..][..size].swap_with_slice(&mut lower[..size]);
             right.swap(k, pivot);
+            ends.swap(k, pivot);
         }
         let (upper, lower) = rows.split_at_mut((k + 1) * size);
-        let top = &upper[k * size..];
+        let end = ends[k];
+        let top = &upper[k * size..][..end.max(k + 1)];
         if top[k] == 0. || !top[k].is_finite() {
             return None;
         }
-        for (offset, row) in lower.chunks_exact_mut(size).enumerate() {
+        for (offset, row) in lower.chunks_exact_mut(size).take(last - k - 1).enumerate() {
             let factor = row[k] / top[k];
             if factor != 0. {
                 for (to, from) in row[k..].iter_mut().zip(&top[k..]) {
                     *to -= factor * from;
                 }
-                right[k + 1 + offset] -= factor * right[k];
+                let index = k + 1 + offset;
+                right[index] -= factor * right[k];
+                ends[index] = ends[index].max(end);
             }
         }
     }
     for k in (0..size).rev() {
-        let known: f64 = (k + 1..size).map(|i| rows[k * size + i] * right[i]).sum();
+        let known: f64 = (k + 1..ends[k])
+            .map(|i| rows[k * size + i] * right[i])
+            .sum();
         right[k] = (right[k] - known) / rows[k * size + k];
     }
     right.iter().all(|v| v.is_finite()).then_some(right)
@@ -324,6 +476,59 @@ fn groups(bodies: &[Body], pairs: &[[usize; 2]]) -> Vec<Vec<usize>> {
     }
     groups.retain(|group| !group.is_empty() && group.len() <= LARGEST_GROUP);
     groups
+        .into_iter()
+        .map(|group| line_up(bodies, pairs, group))
+        .collect()
+}
+
+/// The same pairs, so that those with a body in common come soon after each other. It
+/// goes from neighbour to neighbour, starting at one end.
+fn line_up(bodies: &[Body], pairs: &[[usize; 2]], group: Vec<usize>) -> Vec<usize> {
+    let mut of_body: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (place, &index) in group.iter().enumerate() {
+        for body in pairs[index].into_iter().filter(|&b| bodies[b].mass > 0.) {
+            of_body.entry(body).or_default().push(place);
+        }
+    }
+    let walk = |start: usize| {
+        let mut seen = vec![false; group.len()];
+        let mut order = vec![start];
+        seen[start] = true;
+        let mut next = 0;
+        while next < order.len() {
+            for body in pairs[group[order[next]]] {
+                for &place in of_body.get(&body).into_iter().flatten() {
+                    if !seen[place] {
+                        seen[place] = true;
+                        order.push(place);
+                    }
+                }
+            }
+            next += 1;
+        }
+        order
+    };
+    // What a walk reaches last lies at one end.
+    let end = *walk(0).last().expect("a group is not empty");
+    walk(end).into_iter().map(|place| group[place]).collect()
+}
+
+/// For each contact, the entries from the first to the last one that can move it.
+fn reaches(response: &[f64], size: usize) -> Vec<Range<usize>> {
+    (0..size)
+        .step_by(3)
+        .map(|contact| {
+            let rows = (contact..contact + 3).map(|k| &response[k * size..][..size]);
+            let ends = rows.filter_map(|row| {
+                let first = row.iter().position(|&w| w != 0.)?;
+                Some((first, row.iter().rposition(|&w| w != 0.)? + 1))
+            });
+            let (from, to) = ends.fold((contact, contact + 3), |(from, to), (first, end)| {
+                (from.min(first), to.max(end))
+            });
+            from..to
+        })
+        .collect()
 }
 
 /// An impulse along one direction at a contact, and how it turns both bodies.
@@ -413,9 +618,10 @@ pub(super) fn settle(bodies: &mut [Body], contacts: &mut [Contact<'_>]) {
                 .map(|&index| contacts[index].friction)
                 .collect(),
             weight: weights(&response, size),
+            reach: reaches(&response, size),
             response,
         }
-        .solve();
+        .solve(Some(current), CLOSE);
         for (&index, [press, x, y]) in group.iter().zip(found.as_chunks().0) {
             let c = &mut contacts[index];
             let (u, v) = tangents(c.normal);
@@ -463,9 +669,10 @@ pub(super) fn part(bodies: &mut [Body], overlaps: &[([usize; 2], V, f64)]) {
             target: group.iter().map(|&k| overlaps[k].2 / unit).collect(),
             friction: vec![0.; group.len()],
             weight: weights(&response, entries.len()),
+            reach: reaches(&response, entries.len()),
             response,
         }
-        .solve();
+        .solve(None, DONE);
         for (&index, [press, ..]) in group.iter().zip(found.as_chunks::<3>().0) {
             let ([i, j], normal, _) = overlaps[index];
             let push = scale(normal, press * unit);

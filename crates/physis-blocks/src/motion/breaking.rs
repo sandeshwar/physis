@@ -16,6 +16,7 @@ use std::sync::Arc;
 use physis_materials::MaterialRecord;
 use physis_sim::contact::{Body, ContactEvent, World};
 
+use super::bending::{Bending, Verdict};
 use super::{Motion, Mover, frame, rubbed, settle_hits};
 use crate::inside::{self, Force, Site, Strain};
 use crate::object::{Fragment, Object};
@@ -23,7 +24,8 @@ use crate::press::{self, Law, Partner};
 use crate::report::{Break, Failure, Hit, Load, UsedValue};
 use crate::shape::CRACK;
 use crate::solids::{Solids, Strength};
-use crate::swing::{self, Broken};
+use crate::swing::{self, Broken, Drive};
+use crate::vector::turned;
 use crate::vector::{Place, Vector, add, cross, dot, multiply, norm, rotate, scale, sub, unrotate};
 use crate::walls::{self, Bounds, Course, Fitted, Push, Spots, Stuff, Wall};
 use crate::{BlockError, Shape};
@@ -51,10 +53,12 @@ pub(crate) struct Split {
 }
 
 /// Forces of all contacts at one moment.
-struct Blow {
-    time: f64,
+pub(super) struct Blow {
+    pub time: f64,
     /// For each event of that moment, its number and force.
-    forces: Vec<(usize, Vector)>,
+    pub forces: Vec<(usize, Vector)>,
+    /// The stiffness in N/m of each contact that bounces, by its event.
+    pub stiff: Vec<(usize, f64)>,
     /// Duration of the hardest hit on each object, by body.
     hardest: Vec<(usize, f64, f64)>,
     /// What walls feel of the forces.
@@ -88,7 +92,7 @@ pub(super) struct Failed {
     /// the start of the hit that is.
     passed: f64,
     after: f64,
-    time: f64,
+    pub time: f64,
     /// Number of the hit, or `None` for a lasting load.
     hit: Option<usize>,
     /// Energy in J that the crack takes from the hit, if it is known.
@@ -98,7 +102,7 @@ pub(super) struct Failed {
 /// Energy of motion in J that is lost when a part `p` of a push has passed:
 /// `slope p - bend p²`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Cost {
+pub(super) struct Cost {
     slope: f64,
     bend: f64,
 }
@@ -109,7 +113,7 @@ impl Cost {
     }
 
     /// The most that can be lost, and the part of the push at which it is.
-    fn most(self) -> (f64, f64) {
+    pub fn most(self) -> (f64, f64) {
         let part = if self.slope <= 0.0 {
             0.0
         } else if self.slope < 2.0 * self.bend {
@@ -121,11 +125,11 @@ impl Cost {
     }
 
     /// The part of the push nearest to `part` at which this much is lost.
-    fn paying(self, part: f64, energy: f64) -> f64 {
+    pub fn paying(self, part: f64, energy: f64) -> f64 {
         if energy <= 0.0 || self.at(part) >= energy {
             return part;
         }
-        // Between here and the highest loss it only grows.
+        // Between here and the highest loss, which may be earlier, it only grows.
         let (mut short, mut enough) = (part, self.most().1);
         for _ in 0..60 {
             let middle = 0.5 * (short + enough);
@@ -165,11 +169,8 @@ fn push(object: &Object, place: &Place, at: Vector, force: Vector) -> Force {
 
 /// Where an object is `seconds` later, or earlier if negative.
 fn later(body: &Body, balance: Vector, seconds: f64) -> Place {
-    let turn = scale(body.angular_velocity, 0.5 * seconds);
-    let half = norm(turn);
-    let part = if half > 0.0 { half.sin() / half } else { 0.0 };
-    let [x, y, z] = scale(turn, part);
-    let orientation = multiply([half.cos(), x, y, z], body.orientation);
+    let turn = turned(scale(body.angular_velocity, seconds));
+    let orientation = multiply(turn, body.orientation);
     let middle = add(body.position, scale(body.velocity, seconds));
     Place {
         position: sub(middle, rotate(orientation, balance)),
@@ -203,7 +204,7 @@ impl Motion {
                 .map(|layer| {
                     // The strength must be known on both sides.
                     let [a, b] = layer.pieces.map(|part| kelvin[part]);
-                    let glue = |kelvin| self.solids.glue(layer.piece.material(), kelvin);
+                    let glue = |kelvin| self.solids.layer(layer, kelvin);
                     let (first, second) = (glue(a)?, glue(b)?);
                     Ok(if second.value < first.value {
                         second
@@ -212,6 +213,7 @@ impl Motion {
                     })
                 })
                 .collect(),
+            kinks: object.layers().iter().map(|layer| layer.kink).collect(),
             moduli: object
                 .parts()
                 .iter()
@@ -302,7 +304,7 @@ impl Motion {
         touched: usize,
         hits: &mut [(usize, Hit)],
         step: f64,
-    ) -> Option<Failed> {
+    ) -> Option<Verdict> {
         let mut times: Vec<f64> = hits.iter().map(|(_, hit)| hit.time).collect();
         times.dedup();
         for (k, &time) in times.iter().enumerate() {
@@ -358,6 +360,7 @@ impl Motion {
         let mut blow = Blow {
             time,
             forces: Vec::new(),
+            stiff: Vec::new(),
             hardest: Vec::new(),
             bent: Vec::new(),
         };
@@ -524,13 +527,17 @@ impl Motion {
                     });
                 }
             }
+            let stiffness = peak.force / law.depth(peak.force);
             for n in numbers {
+                let part = events[n].normal_impulse() / impulse;
+                blow.stiff.push((n, stiffness * part));
                 blow.forces
                     .push((n, scale(events[n].impulse, peak.force / impulse)));
                 for (_, hit) in hits.iter_mut().filter(|(number, _)| *number == n) {
                     hit.force = Some(peak.force * events[n].normal_impulse() / impulse);
                     hit.duration = Some(duration);
                     hit.dented = peak.dented;
+                    hit.dent = law.dent(peak.force).filter(|_| peak.dented);
                 }
             }
         }
@@ -696,9 +703,10 @@ impl Motion {
         hits: &[(usize, Hit)],
         blow: &Blow,
         places: &[Place],
-    ) -> Option<Failed> {
+    ) -> Option<Verdict> {
         let first = self.first_body();
         let mut worst: Option<Failed> = None;
+        let mut bends: Vec<Bending> = Vec::new();
         let mut loads: Vec<(usize, Strain, f64)> = Vec::new();
         for (index, place) in places.iter().enumerate() {
             let hardest = blow
@@ -747,11 +755,34 @@ impl Motion {
             if bars {
                 let own: Vec<Force> = forces.iter().map(|(_, force)| *force).collect();
                 let result = swing::peaks(object, strength, &own, duration, cost.most().0);
-                if result.broken.is_none() {
-                    let peaks = result.peaks.into_iter();
-                    loads.extend(peaks.map(|peak| (index, peak.strain, peak.cracked)));
-                }
                 broken = result.broken;
+                let peaks = || result.peaks.iter().map(|peak| peak.strain);
+                let bent = Self::yielding(peaks()).and_then(|strain| {
+                    let presses = self.presses(index, events, blow, place);
+                    Some((strain, self.flow(index, Drive::Hit(&presses))?))
+                });
+                // Metal that yields can keep the load of something else below its
+                // strength.
+                let spares = bent.as_ref().is_some_and(|(_, flow)| flow.holds);
+                if spares {
+                    broken = None;
+                }
+                if broken.is_none() {
+                    let peaks = result.peaks.iter().filter(|peak| {
+                        let breaks = peak.strain.failure == Failure::Breaks;
+                        !(spares && breaks && peak.strain.share >= 1.0)
+                    });
+                    loads.extend(peaks.map(|peak| (index, peak.strain, peak.cracked)));
+                    bends.extend(bent.filter(|(_, flow)| !flow.turns.is_empty()).map(
+                        |(strain, flow)| Bending {
+                            index,
+                            strain,
+                            flow,
+                            time: blow.time,
+                            hit,
+                        },
+                    ));
+                }
             }
             if walls {
                 let budget = cost.most().0;
@@ -802,12 +833,20 @@ impl Motion {
                 self.remember(index, &strain, blow.time, cracked);
             }
         }
-        worst
+        // After a break the rest of the hit is done again, with what bends then.
+        let bends = (!bends.is_empty()).then_some(Verdict::Bends(bends));
+        worst.map(Verdict::Breaks).or(bends)
     }
 
     /// Steady loads of one object. Returns the one that breaks it first, if any, and
     /// remembers the others.
-    fn judge(&mut self, index: usize, forces: &[Force], spin: Vector, time: f64) -> Option<Strain> {
+    fn judge(
+        &mut self,
+        index: usize,
+        forces: &[Force],
+        spin: Vector,
+        time: f64,
+    ) -> Result<Strain, Option<Strain>> {
         let mover = &self.movers[index];
         let strains = inside::strains(&mover.object, &mover.strength, forces, spin);
         let worst = strains
@@ -815,13 +854,14 @@ impl Motion {
             .filter(|strain| strain.failure == Failure::Breaks && strain.share >= 1.0)
             .max_by(|a, b| a.share.total_cmp(&b.share))
             .copied();
-        if worst.is_some() {
-            return worst;
+        if let Some(worst) = worst {
+            return Ok(worst);
         }
+        let bends = Self::yielding(strains.iter().copied());
         for strain in strains {
             self.remember(index, &strain, time, 0.0);
         }
-        None
+        Err(bends)
     }
 
     /// What a load is called in reports.
@@ -831,8 +871,13 @@ impl Motion {
         match site {
             Site::Layer(layer) => {
                 let [a, b] = object.layers()[layer].pieces;
+                let what = if object.layers()[layer].kink {
+                    "bend"
+                } else {
+                    "glue"
+                };
                 format!(
-                    "{}: glue between {} and {}",
+                    "{}: {what} between {} and {}",
                     object.name(),
                     name(a),
                     name(b)
@@ -845,7 +890,7 @@ impl Motion {
         }
     }
 
-    fn load(&self, index: usize, strain: &Strain, time: f64) -> Load {
+    pub(super) fn load(&self, index: usize, strain: &Strain, time: f64) -> Load {
         Load {
             of: self.name_of(index, strain.site),
             failure: strain.failure,
@@ -878,7 +923,7 @@ impl Motion {
 
     /// List the strength that a load was compared with, and what a crack needs if
     /// that counted.
-    fn note_strength(&mut self, index: usize, strain: &Strain, cracks: bool) {
+    pub(super) fn note_strength(&mut self, index: usize, strain: &Strain, cracks: bool) {
         let strength = &self.movers[index].strength;
         let mut used: Vec<UsedValue> = Vec::new();
         if cracks {
@@ -909,14 +954,19 @@ impl Motion {
     /// to go on until then. That step is judged in the same way, so it can stop
     /// at an earlier hit. In a hurry the solver puts all hits at the end of a
     /// step, however short, so there is nothing to come closer to.
-    pub(super) fn approach(&self, failed: &Failed) -> Option<f64> {
-        let wait = failed.time - self.time - CLOSE;
+    pub(super) fn approach(&self, time: f64) -> Option<f64> {
+        let wait = time - self.time - CLOSE;
         (self.hurried == 0 && wait > CLOSE).then_some(wait)
     }
 
     /// Velocity and spin of each object that is touched, once a part of the push
     /// at a moment has passed. Earlier contacts of the step count in full.
-    fn pushed(&self, events: &[ContactEvent], time: f64, part: f64) -> Vec<Option<[Vector; 2]>> {
+    pub(super) fn pushed(
+        &self,
+        events: &[ContactEvent],
+        time: f64,
+        part: f64,
+    ) -> Vec<Option<[Vector; 2]>> {
         let first = self.first_body();
         let mut motions = vec![None; self.movers.len()];
         for event in events.iter().filter(|event| event.time <= time) {
@@ -950,7 +1000,7 @@ impl Motion {
 
     /// Energy that a hit can take from the motion of an object and of all that
     /// push each other along with it at that moment.
-    fn cost(&self, events: &[ContactEvent], time: f64, index: usize) -> Cost {
+    pub(super) fn cost(&self, events: &[ContactEvent], time: f64, index: usize) -> Cost {
         let first = self.first_body();
         let mut group = vec![false; self.movers.len()];
         group[index] = true;
@@ -1037,9 +1087,10 @@ impl Motion {
         events: &[ContactEvent],
         hits: &[(usize, f64)],
         step: f64,
-    ) -> Option<Failed> {
+    ) -> Option<Verdict> {
         let first = self.first_body();
         let mut worst: Option<Failed> = None;
+        let mut bends = Vec::new();
         for (index, place) in places.iter().enumerate() {
             let own = |event: &&ContactEvent| event.point.bodies.contains(&(first + index));
             // At rest only a hinge still pulls.
@@ -1083,10 +1134,23 @@ impl Motion {
                 .collect();
             let spin = unrotate(place.orientation, self.body(index).angular_velocity);
             let time = self.time + step;
-            if let Some(strain) = self.judge(index, &forces, spin, time)
-                && worst
-                    .as_ref()
-                    .is_none_or(|known| strain.share > known.strain.share)
+            let strain = match self.judge(index, &forces, spin, time) {
+                Ok(strain) => strain,
+                Err(None) => continue,
+                Err(Some(strain)) => {
+                    bends.extend(self.sag(index, &forces).map(|flow| Bending {
+                        index,
+                        strain,
+                        flow,
+                        time,
+                        hit: None,
+                    }));
+                    continue;
+                }
+            };
+            if worst
+                .as_ref()
+                .is_none_or(|known| strain.share > known.strain.share)
             {
                 worst = Some(Failed {
                     index,
@@ -1101,7 +1165,8 @@ impl Motion {
                 });
             }
         }
-        worst
+        let bends = (!bends.is_empty()).then_some(Verdict::Bends(bends));
+        worst.map(Verdict::Breaks).or(bends)
     }
 
     /// Replace an object by its parts. They move on exactly as they did inside
@@ -1170,7 +1235,7 @@ impl Motion {
             }
         };
         for ((fragment, number), apart) in fragments.iter().zip(numbers).zip(apart) {
-            let (mut mover, mut part) = Mover::new(fragment.object.clone())
+            let (mut mover, mut part) = Mover::new(fragment.object.clone(), self.air)
                 .expect("part of a sound object is a sound object");
             part.position = place.outward(mover.balance);
             let arm = sub(part.position, body.position);
@@ -1200,6 +1265,6 @@ impl Motion {
                 self.wake(other);
             }
         }
-        self.broke = Some(Split { index, fragments });
+        self.broke.push(Split { index, fragments });
     }
 }

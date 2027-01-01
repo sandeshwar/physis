@@ -189,6 +189,9 @@ pub(super) fn flight(
     for link in links.iter_mut() {
         link.reset();
     }
+    if h < super::SHORTEST_FLIGHT {
+        return Ok(());
+    }
     for _ in 0..256 {
         let mut changed = false;
         for link in links.iter_mut().filter(|l| !l.broken) {

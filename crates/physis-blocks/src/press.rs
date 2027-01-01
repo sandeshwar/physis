@@ -67,6 +67,8 @@ pub(crate) struct Law {
     points: Vec<[f64; 3]>,
     /// Whether the pressure is at its limit at each point.
     full: Vec<bool>,
+    /// Contact modulus in Pa.
+    modulus: f64,
 }
 
 /// How the force grows as two shapes approach. The normal points from the second
@@ -120,6 +122,7 @@ impl Law {
         let mut law = Self {
             points: Vec::with_capacity(table.len()),
             full: Vec::with_capacity(table.len()),
+            modulus: resistance.modulus,
         };
         for &(next, area) in &table {
             let limit = resistance.pressure.map_or(f64::INFINITY, |p| p * area);
@@ -177,6 +180,21 @@ impl Law {
         let next = self.points.partition_point(|point| point[1] < force);
         let last = next.min(self.points.len().saturating_sub(1));
         self.points.get(last).map_or(0.0, |point| point[0])
+    }
+
+    /// How deep a dent in m stays after this force, or `None` without one. The
+    /// limiting pressure is the same everywhere in the dent, so its middle springs
+    /// back as under an even load on a circle: by `2 F / (π E a)`.
+    pub fn dent(&self, force: f64) -> Option<f64> {
+        let (area, dented) = self.touching(force);
+        let next = self.points.partition_point(|point| point[1] < force);
+        let &[to, high, _] = self.points.get(next)?;
+        let [from, low] = next.checked_sub(1).map_or([0.0; 2], |last| {
+            [self.points[last][0], self.points[last][1]]
+        });
+        let deep = from + (to - from) * (force - low) / (high - low);
+        let back = 2.0 * force / (PI * self.modulus * (area / PI).sqrt());
+        dented.then(|| (deep - back).max(0.0))
     }
 
     /// Area in m² that the surfaces share when the force first reaches this, and
@@ -695,6 +713,28 @@ mod tests {
 
     /// A long rod on its side is much thinner than its size. A soft one that
     /// sinks in by `d` presses on a strip of width `2 √(2 r d)`.
+    /// Under its limiting pressure `p`, a ball of radius `R` leaves an area of
+    /// `2 π R d`, so the force tells the depth.
+    #[test]
+    fn a_ball_leaves_a_dent_as_deep_as_its_force() {
+        let (radius, modulus, pressure) = (0.05, 1.1e11, 1.0e9);
+        let shape = Shape::Sphere { radius };
+        let place = at(radius);
+        let side = Some((shape, &place));
+        let hard = Resistance {
+            modulus,
+            pressure: Some(pressure),
+        };
+        let law = law(side, None, [0.0; 3], [0.0, 0.0, 1.0], hard);
+        let depth = 1e-3_f64;
+        let area = PI * depth * (2.0 * radius - depth);
+        let force = pressure * area;
+        let back = 2.0 * force / (PI * modulus * (area / PI).sqrt());
+        assert_close(law.dent(force).unwrap(), depth - back, 0.07);
+        // A light touch leaves none.
+        assert!(law.dent(1e-4 * force).is_none());
+    }
+
     #[test]
     fn a_lying_rod_presses_along_its_side() {
         let (radius, height) = (0.01, 0.4);

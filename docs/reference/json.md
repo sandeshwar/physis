@@ -41,10 +41,11 @@ fields for steps and grids. Everything is in SI units.
 | --- | --- |
 | `scene`, `backend`, `simulated_seconds`, `elapsed_seconds`, `at_rest` | The run |
 | `objects` | `name`, `mass`, `position` of the balance point, `velocity`, `spin`, `orientation` as `[w, x, y, z]`, and mean `temperature`; fragments are objects too |
-| `energy` | `start`, `kinetic`, `potential`, `lost_in_hits`, `lost_in_contact`, `lost_in_breaks`, `unexplained_motion`, `heat_to_air`, `heat_stored`, `unexplained_heat` |
-| `hits` | `time`, `between`, `position`, `speed`, `restitution`, `impulse`, estimated `force` and `duration` or `null`, `dented`, `energy_lost` |
+| `energy` | `start`, `kinetic`, `potential`, `lost_in_hits`, `lost_in_contact`, `lost_in_breaks`, `lost_in_bends`, `lost_to_air`, `unexplained_motion`, `heat_to_air`, `heat_stored`, `unexplained_heat` |
+| `hits` | `time`, `between`, `position`, `speed`, `restitution`, `impulse`, estimated `force` and `duration` or `null`, `dented`, depth of the `dent` or `null`, `energy_lost` |
 | `loads` | `of`, `failure` (`breaks`, `bends` or `crushes`), `share` of the strength, `share_range`, `time`, `crack_energy_share` |
 | `breaks` | The fields of a load, and `at`, `hit`, `into`, `energy_lost`, `crack_energy`. `into` names the two parts, or only the whole if a cracked wall still holds together |
+| `bends` | The fields of a load, and `at` in the coordinates of the bar, `angle` in rad, `hit`, `energy` |
 | `hinges` | `between`, `position` of the middle and `axis` at the end, highest `force` averaged over 0.05 s and without hits, and its `time` |
 | `values` | `of`, `name`, `value`, `spread`, `unit`, `assumed`, `source` |
 | `effects` | `of`, `name`, `treatment` (`computed`, `negligible` or `not_available`), `detail` |

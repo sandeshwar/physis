@@ -266,7 +266,7 @@ pub(crate) fn patches(object: &Object, index: usize, axis: usize) -> Vec<[f64; 2
 }
 
 /// Load of a layer of glue. It fails when its equivalent stress after von Mises
-/// reaches the tensile strength.
+/// reaches the tensile strength. Where a metal is bent already, it can bend more.
 pub(crate) fn judge_glue(
     strength: &Strength,
     index: usize,
@@ -277,13 +277,24 @@ pub(crate) fn judge_glue(
     twist: f64,
 ) -> Option<Strain> {
     let limit = strength.layers[index].as_ref().ok()?;
-    let pull = stretch / section.area + section.bending(bend);
-    let shear = shear / section.area + section.twisting(twist.abs());
-    let stress = pull.max(0.0).hypot(3.0_f64.sqrt() * shear);
+    let kink = strength.kinks[index];
+    let (bent, twisted) = (section.bending(bend), section.twisting(twist.abs()));
+    let stress = if kink {
+        // The same as in the metal on both sides of it.
+        ((stretch / section.area).abs() + bent).hypot(3.0_f64.sqrt() * twisted)
+    } else {
+        let pull = stretch / section.area + bent;
+        let shear = shear / section.area + twisted;
+        pull.max(0.0).hypot(3.0_f64.sqrt() * shear)
+    };
     let spread = limit.spread.unwrap_or(0.0);
     Some(Strain {
         site: Site::Layer(index),
-        failure: Failure::Breaks,
+        failure: if kink {
+            Failure::Bends
+        } else {
+            Failure::Breaks
+        },
         share: stress / limit.value,
         range: [
             stress / (limit.value + spread),
@@ -721,6 +732,25 @@ impl Section {
         }
     }
 
+    /// Moments about the two axes across, and the twist, under which the whole
+    /// section yields at a stress of 1, or `None` for the glue on a shard. That is
+    /// 1.5 times what makes a rectangle start to yield, and 1.7 times for a round
+    /// bar.
+    pub fn yielding(&self) -> Option<([f64; 2], f64)> {
+        let [w, h] = self.widths;
+        let shear = 1.0 / 3.0_f64.sqrt();
+        if self.arc.is_some() {
+            None
+        } else if self.round {
+            let solid = w.powi(3) * (1.0 - self.hole.powi(3));
+            Some(([solid / 6.0; 2], shear * PI * solid / 12.0))
+        } else {
+            let (long, short) = (w.max(h), w.min(h));
+            let twist = 0.5 * short * short * (long - short / 3.0);
+            Some(([0.25 * w * h * h, 0.25 * h * w * w], shear * twist))
+        }
+    }
+
     /// Highest shear stress from a twist. For a rectangle this is the usual
     /// approximation, good to 1 %.
     fn twisting(&self, twist: f64) -> f64 {
@@ -752,8 +782,9 @@ pub(crate) mod tests {
             layers: object
                 .layers()
                 .iter()
-                .map(|layer| solids.glue(layer.piece.material(), ROOM))
+                .map(|layer| solids.layer(layer, ROOM))
                 .collect(),
+            kinks: object.layers().iter().map(|layer| layer.kink).collect(),
             glue_moduli: vec![Some(3e9); object.layers().len()],
             cracks: pieces().map(|m| solids.cracking(m, ROOM)).collect(),
             glue_cracks: object

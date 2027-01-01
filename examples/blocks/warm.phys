@@ -1,0 +1,21 @@
+// A warm block lies on a cold one, in still air. Heat flows through the sides that
+// touch, and from all others to the air.
+object Block(height: 3<cm>) {
+    piece block { shape: box(8<cm>, 8<cm>, height), material: structural_steel }
+}
+
+object Coaster() {
+    piece plate { shape: box(12<cm>, 12<cm>, 2<cm>), material: oak_along_grain }
+}
+
+scene Cooling for 120<s> {
+    floor: concrete_c30
+    air_temperature: 293.15<K>
+    heat_transfer: 10<W/(m^2*K)>
+    temperature: 293.15<K>
+    place coaster = Coaster() { stands_at: (0, 0, 0)<m> }
+    place block = Block() { stands_at: (0, 0, 2)<cm>, temperature: 333.15<K> }
+    // It depends on how rough both sides are and how hard they are pressed together,
+    // so the library has no value.
+    assume contact_conductance of structural_steel and oak_along_grain: 500<W/(m^2*K)>
+}

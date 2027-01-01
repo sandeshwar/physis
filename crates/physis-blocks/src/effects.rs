@@ -4,6 +4,7 @@
 use physis_materials::MaterialError;
 use physis_materials::registry::MaterialLibrary;
 
+use crate::drag::{AIR, Drag, HIGHEST_REYNOLDS};
 use crate::heat::{Cooling, UNIFORM_BIOT};
 use crate::inside::{BAR, bar_axes};
 use crate::report::{Effect, Treatment};
@@ -34,9 +35,12 @@ pub(crate) struct Facts<'a> {
     /// Largest difference between the temperatures of its pieces and the air at
     /// the start, in K.
     pub difference: f64,
+    /// Whether heat has passed between it and another object.
+    pub shares: bool,
     pub top_speed: f64,
+    pub drag: Option<&'a Drag>,
     /// Whether it turns on a hinge.
-    pub hangs: bool,
+    pub hinges: usize,
     pub touched: bool,
     /// Energy of motion lost so far in the whole scene, in J.
     pub lost: f64,
@@ -58,7 +62,7 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
         "falling, turning and sliding",
         Treatment::Computed("as a rigid body".to_string()),
     );
-    if facts.hangs {
+    if facts.hinges > 0 {
         add(
             "turning on a hinge",
             Treatment::Computed("around a pin that both of its ends hold".to_string()),
@@ -70,7 +74,7 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
             ),
         );
     }
-    if !facts.object.layers().is_empty() {
+    if glued(facts.object) {
         add("breaking of the glue", glue(facts));
         add(
             "stretching of the glue",
@@ -80,7 +84,27 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
     breaking(facts, &mut add);
     walls_hit(facts, &mut add);
     if facts.surroundings.air.is_some() {
-        add("drag and lift of the air", air_forces(facts));
+        if let Some(drag) = facts.drag {
+            add(
+                "drag of the air",
+                Treatment::Computed(
+                    "from speed, size and shape, as an average over the ways it can face".into(),
+                ),
+            );
+            let reynolds = drag.reynolds(facts.top_speed);
+            if reynolds > HIGHEST_REYNOLDS {
+                add(
+                    "sudden drop of the drag at high speed",
+                    Treatment::NotAvailable(format!(
+                        "the Reynolds number reached {reynolds:.1e}, and above about \
+                         {HIGHEST_REYNOLDS:.0e} the real drag can be much lower"
+                    )),
+                );
+            }
+            add("lift and buoyancy of the air", air_forces(facts));
+        } else {
+            add("drag and lift of the air", air_forces(facts));
+        }
         add("heat exchange with the air", heat_exchange(facts));
     } else {
         add(
@@ -95,7 +119,11 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
         }
     } else {
         add(
-            "heat flow through the glue",
+            if glued(facts.object) {
+                "heat flow through the glue"
+            } else {
+                "heat flow between the parts of a bent bar"
+            },
             match facts.heat {
                 HeatFlow::Pieces => Treatment::Computed(
                     "between the pieces it holds together, but not from its edge to the air".into(),
@@ -116,12 +144,26 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
         add("warming by hits and sliding", warming(facts));
         add(
             "heat into whatever it touches",
-            Treatment::NotAvailable("heat flows only through glue so far".to_string()),
+            if facts.shares {
+                Treatment::Computed(
+                    "through flat sides that lie on each other, where the contact conductance is \
+                     known; the floor has no temperature, so it takes none"
+                        .to_string(),
+                )
+            } else {
+                Treatment::NotAvailable(
+                    "that needs flat sides that lie on each other, and a contact_conductance of \
+                     their materials, which the library does not have; the floor takes none"
+                        .to_string(),
+                )
+            },
         );
         add(
             "denting",
             Treatment::NotAvailable(
-                "a dent limits the force of a hit, but the shape stays as it was".to_string(),
+                "a dent limits the force of a hit, and the hit tells its depth, but the shape \
+                 stays as it was"
+                    .to_string(),
             ),
         );
         let shapes = || facts.object.pieces().map(|(_, piece)| piece.shape());
@@ -152,6 +194,11 @@ fn forces(facts: &Facts<'_>) -> Result<(), String> {
     }
 }
 
+/// Whether glue holds the object together, and not only the bends of a bar.
+fn glued(object: &Object) -> bool {
+    object.layers().iter().any(|layer| !layer.kink)
+}
+
 fn glue(facts: &Facts<'_>) -> Treatment {
     let missing = facts.strength.layers.iter().find_map(|l| l.as_ref().err());
     match (forces(facts), missing) {
@@ -168,6 +215,10 @@ fn glue(facts: &Facts<'_>) -> Treatment {
 fn crack_energy(facts: &Facts<'_>) -> Treatment {
     let strength = facts.strength;
     let mut missing: Vec<String> = Vec::new();
+    let layers = strength.glue_cracks.iter().zip(facts.object.layers());
+    let glue_cracks = layers
+        .filter(|(_, layer)| !layer.kink)
+        .map(|(crack, _)| crack);
     let pieces = strength.pieces.iter().zip(&strength.cracks);
     let pieces = facts.object.pieces().zip(pieces);
     // Only what can break needs it.
@@ -177,7 +228,7 @@ fn crack_energy(facts: &Facts<'_>) -> Treatment {
                 && limits.as_ref().is_ok_and(|l| !l.ductile)
         })
         .map(|(_, (_, crack))| crack)
-        .chain(&strength.glue_cracks)
+        .chain(glue_cracks)
         .filter_map(|crack| crack.as_ref().err());
     for error in errors {
         let error = error.to_string();
@@ -239,16 +290,28 @@ fn breaking(facts: &Facts<'_>, add: &mut impl FnMut(&'static str, Treatment)) {
         .object
         .pieces()
         .any(|(_, piece)| walls::is_wall(piece.shape()));
-    if !breaks.is_empty() || hollow || !facts.object.layers().is_empty() {
+    if !breaks.is_empty() || hollow || glued(facts.object) {
         add("energy that a crack needs", crack_energy(facts));
     }
     if !bends.is_empty() {
+        let names = bends.join(", ");
+        let twice = facts.hinges > 1;
         add(
             "bending of metal for good",
-            Treatment::NotAvailable(format!(
-                "only its load is worked out, and the shape stays as it was: {}",
-                bends.join(", ")
-            )),
+            match forces(facts) {
+                Err(why) => Treatment::NotAvailable(why),
+                Ok(()) if twice => Treatment::NotAvailable(format!(
+                    "only its load is worked out, because several hinges hold the object: {names}"
+                )),
+                Ok(()) => Treatment::Computed(format!(
+                    "as bars that bend on, without getting harder, where a whole section yields: \
+                     {names}"
+                )),
+            },
+        );
+        add(
+            "tearing, stretching and twisting of metal for good",
+            Treatment::NotAvailable(format!("it bends however far it has to: {names}")),
         );
     }
     if !stocky.is_empty() {
@@ -334,7 +397,7 @@ fn air_forces(facts: &Facts<'_>) -> Treatment {
     };
     let density = match facts
         .materials
-        .get("dry_air")
+        .get(AIR)
         .and_then(|record| record.require_at("density", air.temperature_k))
     {
         Ok(density) => density,

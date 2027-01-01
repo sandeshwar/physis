@@ -13,6 +13,8 @@ object Pair(gap: 2 * 10<cm>, wood: oak_along_grain) {
     connect left.handle.bottom to bar.top {
         glue: pmma, thickness: 0.2<mm>, shift: (-half, 0<m>), turn: 45<deg>
     }
+    piece flap { shape: box(5<cm>, 1<cm>, 1<cm>), material: wood }
+    hinge flap.left to bar.right { gap: 1<mm>, axis: (0, 1, 0), length: 1<cm> }
 }
 
 scene Drop for 2<s> {
@@ -46,6 +48,11 @@ fn blocks_keep_their_parts() {
     };
     assert_eq!(connect.part, ["left", "handle", "bottom"]);
     assert_eq!(connect.base, ["bar", "top"]);
+    let ObjectEntry::Hinge(hinge) = &pair.entries[5] else {
+        panic!("{:?}", pair.entries);
+    };
+    assert_eq!(hinge.part, ["flap", "left"]);
+    assert_eq!(hinge.base, ["bar", "right"]);
     let kinds: Vec<&str> = (scene.entries.iter())
         .map(|entry| match entry {
             SceneEntry::Let(_) => "let",

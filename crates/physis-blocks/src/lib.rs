@@ -1,11 +1,11 @@
 //! Physical building blocks: say what a thing is made of and its shape, and
 //! its behaviour follows.
 //!
-//! This is stage 6 of ADR 0017. A [`Piece`] is one [`Shape`] filled with one
+//! This is stage 7 of ADR 0017. A [`Piece`] is one [`Shape`] filled with one
 //! material, and an [`Object`] is several of them held together by [`Glue`].
 //! Mass, balance point and inertia follow from the pieces. In their
 //! [`Surroundings`], objects fall, bounce off each other, slide, tumble, turn on a
-//! [`Hinge`], cool and break without any behaviour being attached to them.
+//! [`Hinge`], cool, bend and break without any behaviour being attached to them.
 //!
 //! - [`shape`] holds the shapes and their geometry;
 //! - [`piece`] fills a shape with a material from the [`Library`];
@@ -63,6 +63,7 @@
 //! # Ok::<(), physis_blocks::BlockError>(())
 //! ```
 
+mod drag;
 mod effects;
 mod field;
 mod heat;
@@ -87,11 +88,12 @@ use std::fmt;
 
 use physis_materials::{MaterialError, pairs::PairLibrary, registry::MaterialLibrary};
 
-pub use object::{Glue, Joint, Object, Spot};
+pub use object::{Glue, Joint, Object, Spot, Swivel};
 pub use physis_materials::pairs::PairProperty;
 pub use piece::Piece;
 pub use report::{
-    Break, Effect, EnergyRecord, Failure, Hanging, Hit, Load, Origin, Report, Treatment, UsedValue,
+    Bend, Break, Effect, EnergyRecord, Failure, Hanging, Hit, Load, Origin, Report, Treatment,
+    UsedValue,
 };
 pub use scene::{Air, Floor, Hinge, Scene, State, Surroundings, Tolerances};
 pub use shape::{Shape, Side};
@@ -102,7 +104,7 @@ pub use solids::ASSUMABLE;
 pub struct Library {
     /// Properties of single materials.
     pub materials: MaterialLibrary,
-    /// Friction and bounce of two materials in contact.
+    /// Friction, bounce and heat flow of two materials in contact.
     pub pairs: PairLibrary,
 }
 

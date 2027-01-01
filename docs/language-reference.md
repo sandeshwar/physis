@@ -177,6 +177,12 @@ bottom:
   `glue` and `thickness` are needed. `shift` moves the part over the side of `B`,
   along the two axes of that side in the order x, y, z, and `turn` turns it.
 
+- `hinge A to B` hangs the new part `A` on `B`, so that it can turn. Sides, `shift` and
+  `turn` are as for `connect`. `gap` is the distance between the two sides, in which the pin
+  lies, `axis` its direction in the coordinates of the object, and `length` its length.
+  `part_shift` moves the part along its own side, and `open` says how far it is turned around
+  the pin at the start, by the right-hand rule. In a scene the part is called `object/A`.
+
 Everything must end up connected.
 
 **`scene`** says for how long. Its settings are:
@@ -186,7 +192,7 @@ Everything must end up connected.
 | `floor` | Material of the floor | no floor |
 | `floor_height`, `floor_normal` | Distance from the origin, and direction out of the floor | 0, straight up |
 | `gravity` | A number that pulls down, or three | 9.80665 m/s² |
-| `air_temperature`, `heat_transfer` | Air that cools or warms | no air |
+| `air_temperature`, `heat_transfer` | Air that cools or warms, and slows what flies | no air |
 | `temperature` | Of all objects at the start | must be given for each |
 | `rebound_tolerance`, `temperature_tolerance`, `relative_tolerance` | How large an effect may be and be left out | 1 mm, 0.1 K, 0.01 |
 
@@ -202,7 +208,10 @@ moved by `shift` if given. Or `A` is only the name of the object, and `at` says 
 middle of the pin is. All of this describes the start, in the directions of the scene.
 
 `assume` supplies a value that the library
-does not have; friction and bounce need two materials. The report marks it.
+does not have. Friction, bounce and `contact_conductance` need two materials. The last one lets
+heat pass between objects that lie on each other, for example
+`assume contact_conductance of structural_steel and oak_along_grain: 500<W/(m^2*K)>`.
+The report marks each of them.
 
 Numbers can use `+ - * / ^`, `|x|`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `min` and
 `max`, and their units are checked. An angle can be written with or without a unit.

@@ -3,9 +3,13 @@
 //! intervals for face normals and edge cross products. Otherwise pass the
 //! original boundaries to the surface solver, including for large hulls.
 
-use super::surface::Solid;
+use super::surface::{self, Point, Solid};
 use super::{Body, Shape, V, cross, dot, norm, rotate, scale, sub};
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Looks at one pair to remember. Sweeps come back to the same few places.
+const LOOKS: usize = 2;
 
 pub(super) struct Pairs(HashMap<(usize, usize), Pair>);
 
@@ -18,6 +22,16 @@ impl std::fmt::Debug for Pairs {
 pub(super) struct Pair {
     slabs: Vec<Slab>,
     pub(super) solids: Option<[Arc<Solid>; 2]>,
+    /// The last looks at the surfaces, the newest one first.
+    looks: Mutex<Vec<Look>>,
+}
+
+/// Where the surfaces touched when the bodies were at a place. Sweeps often come back
+/// to bodies that have not moved since.
+struct Look {
+    places: [([f64; 3], [f64; 4]); 2],
+    reach: [f64; 2],
+    points: Vec<Point>,
 }
 
 struct Slab {
@@ -155,6 +169,7 @@ impl Pairs {
                     Pair {
                         slabs: Vec::new(),
                         solids: Some(solids),
+                        looks: Mutex::default(),
                     },
                 );
             }
@@ -193,7 +208,41 @@ impl Pair {
         Ok(Some(Self {
             slabs,
             solids: None,
+            looks: Mutex::default(),
         }))
+    }
+
+    /// Where the surfaces touch, or nothing for a pair without them. See
+    /// [`surface::contacts`], which this only asks if the bodies have moved.
+    pub(super) fn contacts(
+        &self,
+        a: &Body,
+        b: &Body,
+        reach: f64,
+        graze: f64,
+    ) -> Result<Vec<Point>, String> {
+        let Some(solids) = &self.solids else {
+            return Ok(Vec::new());
+        };
+        let places = [a, b].map(|body| (body.position, body.orientation));
+        // A look is stored whole, so a thread that failed left nothing half done.
+        let looks = || self.looks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(look) = looks()
+            .iter()
+            .find(|look| look.places == places && look.reach == [reach, graze])
+        {
+            return Ok(look.points.clone());
+        }
+        let points = surface::contacts(solids, a, b, reach, graze)?;
+        let mut looks = looks();
+        looks.truncate(LOOKS - 1);
+        let look = Look {
+            places,
+            reach: [reach, graze],
+            points: points.clone(),
+        };
+        looks.insert(0, look);
+        Ok(points)
     }
 
     /// For delta = position_a - position_b, all low <= delta·axis <= high

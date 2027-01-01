@@ -133,17 +133,17 @@ Every other builtin property is temperature independent within its
 range. There is no pressure-dependence model at all beyond range
 checking.
 
-## Builtin catalog (20 materials, all 13 classes)
+## Builtin catalog (21 materials, all 13 classes)
 
-`concrete_c30`, `clay_brick`, `pmma` and `polycarbonate` are revision 3, the other
-12 records with strength or toughness values are revision 2, and `dry_soil`,
-`water_liquid`, `dry_air` and `cfrp_quasi_isotropic` are revision 1. All
+`concrete_c30`, `clay_brick`, `pmma`, `polycarbonate` and `hdpe` are revision 3, the
+other 11 records with strength or toughness values are revision 2, and `dry_soil`,
+`water_liquid`, `dry_air`, `cfrp_quasi_isotropic` and `epoxy_adhesive` are revision 1. All
 validate and are applicable at reference
 conditions (293.15 K, 101325 Pa) — tests assert each of these facts.
-The original 14 records (through `silicon`) were joined by six more:
+The original 14 records (through `silicon`) were joined by seven more:
 `stainless_steel_304`, `titanium_ti6al4v` and `copper_c110` (metal),
-`hdpe` and `polycarbonate` (polymer), and `basalt` (rock) — metals now
-appear five times, polymers three times, rock twice, every other class
+`hdpe`, `polycarbonate` and `epoxy_adhesive` (polymer), and `basalt` (rock) — metals
+now appear five times, polymers four times, rock twice, every other class
 once.
 
 | Id | Name | Class | Constitutive | T range (K) | P range (Pa) |
@@ -167,6 +167,7 @@ once.
 | `copper_c110` | Copper C110 | Metal | `linear_elastic_isotropic` | 200 - 600 | 0 - 5e8 |
 | `hdpe` | HDPE | Polymer | `linear_elastic_isotropic` | 233 - 350 | 0 - 1e8 |
 | `polycarbonate` | Polycarbonate | Polymer | `linear_elastic_isotropic` | 233 - 390 | 0 - 1e8 |
+| `epoxy_adhesive` | Epoxy adhesive | Polymer | `linear_elastic_isotropic` | 233 - 323 | 0 - 1e8 |
 | `basalt` | Basalt | Rock | `linear_elastic_isotropic` | 233 - 800 | 0 - 5e8 |
 
 Representative values (nominal at 293.15 K): structural steel density
@@ -210,11 +211,14 @@ materials show <id>` prints the source of each value.
 | `silicon` | | | | | 1.0 ± 0.2 |
 | `pmma` | | 75 ± 5 | | | 1.28 ± 0.48 |
 | `polycarbonate` | | 65 ± 10 | | | 3.0 ± 0.3 |
-| `hdpe` | | 27.5 ± 12.5 | | | |
+| `hdpe` | | 27.5 ± 12.5 | | | ³ |
+| `epoxy_adhesive` | | 26.3 ± 4.7 | | | ³ |
 
 ¹ Valid up to 773 K, where the source also gives values.
 ² Concrete has a fracture energy instead, 100 ± 30 J/m²: the energy that a crack
 needs per area.
+³ A fracture energy as well: 13.5 ± 6.5 kJ/m² for HDPE and 430 ± 20 J/m² for the
+adhesive.
 
 The property names are `yield_strength`, `tensile_strength`,
 `compressive_strength`, `flexural_strength`, `fracture_toughness` and
@@ -227,6 +231,10 @@ strength: larger pieces, and pieces with deeper scratches, break at lower stress
 The bricks tested for toughness were stronger than those tested for bending, and
 the energy that follows, about 16 J/m², is probably on the low side.
 
+`epoxy_adhesive` is one product, Araldite 2015, and stands for a toughened two-part
+epoxy. Its strength is that of the adhesive itself: a joint on a dirty or smooth
+surface lets go earlier. Its heat values are those of epoxies in general.
+
 ### Missing values
 
 | Missing | Why |
@@ -234,8 +242,8 @@ the energy that follows, about 16 J/m², is probably on the low side.
 | Toughness of structural steel, 304 and copper | They yield before they crack, so a valid plane-strain value needs very thick specimens; none was found |
 | Toughness of aluminium | Published as a single 29 MPa·m^½ for 6061-T6, without a range |
 | Toughness of concrete | It depends on the size of the sample, so the library has the fracture energy |
-| Toughness of oak | The published 0.41 MPa·m^½ is for splitting between fibres, not for the along-grain loading of this record. Across the fibres, values were found for teak and spruce (about 18 and 32 kJ/m²), but not for oak |
-| Toughness of HDPE | Published as a single 8.4 kJ/m² to start a crack, without a range, and it depends on the method |
+| Toughness of oak | Published values, about 0.4 MPa·m^½ or 0.3 to 0.6 kJ/m², are for splitting between fibres, not for the along-grain loading of this record. Across the fibres, values were found for teak and spruce (18 and 32 kJ/m²: twice the work per crack face in Jeronimidis, Leiden Botanical Series 3, 253, 1976), but not for oak. A scene can assume one of them |
+| Thermal expansion of the adhesive | Only a single value for epoxies in general was found |
 | Strength of glass and silicon | Set by surface flaws. Two faces of the same float glass can differ by a factor of two; use the toughness with a flaw size |
 | Yield strength of copper | 69 MPa when soft and 255 MPa when half hard, and the record does not fix which |
 | Tensile strength of titanium | Two sources both give 1000 MPa, without a range |
@@ -424,7 +432,7 @@ cargo run --locked -p physis-cli -- materials show structural_steel
 
 Unit tests plus doctests live in `materials.rs`, `pairs.rs`, `registry.rs` and
 `assignment.rs`: a spread and source for every value, the exact list of missing
-strengths and toughnesses, class coverage over all 20 builtin records,
+strengths and toughnesses, class coverage over all 21 builtin records,
 validation, the quadratic temperature model (with the linear special
 case at its two modelled properties), range inclusivity, JSON
 round-trip/rejection including pre-quadratic files, revision bumping

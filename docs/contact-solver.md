@@ -190,7 +190,12 @@ limits. A body that does not turn can be pinned only at its centre.
   `World::parted_pairs` names the pairs that it found, and those that it moved apart
   although they no longer pushed each other. It costs one more search for
   pairs in each internal step, and is off by default, so existing trajectories stay
-  unchanged. It has no effect in worlds with links, sliders or pins.
+  unchanged. Worlds with pins need `set_direct_solve` for it too, and it has no effect in worlds
+  with links or sliders.
+- **Bodies that nearly touch:** moving bodies apart leaves a gap of rounding errors. With
+  `set_overlap_recheck(true)`, bodies less than 1 nm apart count as touching. Otherwise a heavy
+  body that rests on a light one could miss the push that stops both, and gain energy when it is
+  lifted back. Bodies that start farther apart still meet at exactly zero distance.
 
 ## Reproduce the sparse-scene benchmark
 

@@ -73,6 +73,13 @@ impl Bounds {
         Ok(Self { index, lo, hi })
     }
 
+    pub fn widen(&mut self, by: f64) {
+        for k in 0..3 {
+            self.lo[k] -= by;
+            self.hi[k] += by;
+        }
+    }
+
     pub fn overlaps(&self, other: &Self) -> bool {
         (0..3).all(|k| self.lo[k] <= other.hi[k] && other.lo[k] <= self.hi[k])
     }

@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Glue, Joint, Library, Object, Piece, Shape, Side, Spot};
+use crate::{Glue, Joint, Library, Object, Piece, Shape, Side, Spot, Swivel};
 use physis_syntax::Span;
 use physis_syntax::ast::blocks::{self as ast, ObjectEntry};
 use physis_syntax::ast::{Binding, Expr, ExprKind};
 
-use super::value::{ANGLE, Fault, LENGTH, Names, Value, arguments, evaluate, fault, listed};
+use super::value::{ANGLE, Fault, LENGTH, Names, PLAIN, Value, arguments, evaluate, fault, listed};
 use super::{Module, Problem};
 
 pub(super) struct Builder<'a> {
@@ -90,6 +90,9 @@ impl<'a> Builder<'a> {
                 }
                 ObjectEntry::Connect(entry) => {
                     (assembly.connect(entry, &names, &module.library)).map_err(here)?;
+                }
+                ObjectEntry::Hinge(entry) => {
+                    (assembly.hinge(entry, &names, &module.library)).map_err(here)?;
                 }
             }
         }
@@ -174,6 +177,29 @@ pub(super) fn needed<'a>(
     span: Span,
 ) -> Result<&'a Expr, Fault> {
     value.ok_or_else(|| fault(span, format!("`{what}` is missing")))
+}
+
+/// Move a spot, if the file says by how much.
+fn shifted(
+    spot: Spot,
+    what: &str,
+    by: Option<&Expr>,
+    names: &Names,
+    library: &Library,
+) -> Result<Spot, Fault> {
+    let Some(by) = by else {
+        return Ok(spot);
+    };
+    let value = work_out(by, names, library)?;
+    Ok(spot.shifted(value.numbers(what, LENGTH, by.span)?))
+}
+
+/// An angle, or zero if none is given.
+fn angle(what: &str, value: Option<&Expr>, names: &Names, library: &Library) -> Result<f64, Fault> {
+    match value {
+        Some(value) => work_out(value, names, library)?.number(what, ANGLE, value.span),
+        None => Ok(0.0),
+    }
 }
 
 fn piece(entry: &ast::PieceDecl, names: &Names, library: &Library) -> Result<Piece, Fault> {
@@ -268,6 +294,72 @@ impl<'a> Assembly<'a> {
             bindings(&entry.entries),
         )?;
 
+        let (base, part, block) = self.ends(entry)?;
+        let glue = needed("glue", glue, entry.span)?;
+        let thickness = needed("thickness", thickness, entry.span)?;
+        let material = work_out(glue, names, library)?;
+        let glue = Glue {
+            material: material.word("glue", glue.span)?.to_string(),
+            thickness: work_out(thickness, names, library)?.number(
+                "thickness",
+                LENGTH,
+                thickness.span,
+            )?,
+        };
+        let base = shifted(base, "shift", shift, names, library)?;
+        let joint = Joint::new(base, part, glue).turned(angle("turn", turn, names, library)?);
+        let Some(object) = &mut self.object else {
+            return Err(wrong("there is nothing to connect to yet".to_string()));
+        };
+        (object.glue(&entry.part[0], block, &joint, library))
+            .map_err(|error| wrong(error.to_string()))
+    }
+
+    fn hinge(
+        &mut self,
+        entry: &ast::Connect,
+        names: &Names,
+        library: &Library,
+    ) -> Result<(), Fault> {
+        let wrong = |message: String| fault(entry.span, message);
+        let [gap, axis, length, shift, part_shift, turn, open] = settings(
+            "a hinge in an object",
+            [
+                "gap",
+                "axis",
+                "length",
+                "shift",
+                "part_shift",
+                "turn",
+                "open",
+            ],
+            bindings(&entry.entries),
+        )?;
+        let (base, part, block) = self.ends(entry)?;
+        let size = |what, value| -> Result<f64, Fault> {
+            let value = needed(what, value, entry.span)?;
+            work_out(value, names, library)?.number(what, LENGTH, value.span)
+        };
+        let axis = needed("axis", axis, entry.span)?;
+        let swivel = Swivel {
+            base: shifted(base, "shift", shift, names, library)?,
+            part: shifted(part, "part_shift", part_shift, names, library)?,
+            gap: size("gap", gap)?,
+            turn: angle("turn", turn, names, library)?,
+            axis: work_out(axis, names, library)?.numbers("axis", PLAIN, axis.span)?,
+            length: size("length", length)?,
+            open: angle("open", open, names, library)?,
+        };
+        let Some(object) = &mut self.object else {
+            return Err(wrong("there is nothing to hang it on yet".to_string()));
+        };
+        (object.hang(&entry.part[0], block, &swivel)).map_err(|error| wrong(error.to_string()))
+    }
+
+    /// Where the base and the new part meet, and the part, which is no longer
+    /// loose.
+    fn ends(&mut self, entry: &ast::Connect) -> Result<(Spot, Spot, Object), Fault> {
+        let wrong = |message: String| fault(entry.span, message);
         let (base, side) = split(&entry.base);
         let side = side.ok_or_else(|| {
             let base = entry.base.join(".");
@@ -292,36 +384,12 @@ impl<'a> Assembly<'a> {
             return Err(wrong(message));
         };
 
-        let glue = needed("glue", glue, entry.span)?;
-        let thickness = needed("thickness", thickness, entry.span)?;
-        let material = work_out(glue, names, library)?;
-        let glue = Glue {
-            material: material.word("glue", glue.span)?.to_string(),
-            thickness: work_out(thickness, names, library)?.number(
-                "thickness",
-                LENGTH,
-                thickness.span,
-            )?,
-        };
-        let mut base = Spot::of(&base.join("/"), side);
-        if let Some(shift) = shift {
-            let by = work_out(shift, names, library)?;
-            base = base.shifted(by.numbers("shift", LENGTH, shift.span)?);
-        }
         let part_side = part_side.unwrap_or(opposite(side));
         let spot = match &part[1..] {
             [] => Spot::on(part_side),
             inner => Spot::of(&inner.join("/"), part_side),
         };
-        let mut joint = Joint::new(base, spot, glue);
-        if let Some(turn) = turn {
-            let angle = work_out(turn, names, library)?;
-            joint = joint.turned(angle.number("turn", ANGLE, turn.span)?);
-        }
-        let Some(object) = &mut self.object else {
-            return Err(wrong("there is nothing to connect to yet".to_string()));
-        };
-        (object.glue(&part[0], block, &joint, library)).map_err(|error| wrong(error.to_string()))
+        Ok((Spot::of(&base.join("/"), side), spot, block))
     }
 
     /// Whether a path names one piece of a part.

@@ -259,6 +259,8 @@ fn json(name: &str, scene: &Scene, elapsed: f64) -> String {
                 ("lost_in_hits", number(energy.lost_in_hits)),
                 ("lost_in_contact", number(energy.lost_in_contact)),
                 ("lost_in_breaks", number(energy.lost_in_breaks)),
+                ("lost_in_bends", number(energy.lost_in_bends)),
+                ("lost_to_air", number(energy.lost_to_air)),
                 ("unexplained_motion", number(energy.unexplained_motion())),
                 ("heat_to_air", number(energy.heat_to_air)),
                 ("heat_stored", number(energy.heat_stored)),
@@ -278,6 +280,7 @@ fn json(name: &str, scene: &Scene, elapsed: f64) -> String {
                     ("force", maybe(hit.force)),
                     ("duration", maybe(hit.duration)),
                     ("dented", hit.dented.to_string()),
+                    ("dent", maybe(hit.dent)),
                     ("energy_lost", number(hit.energy_lost)),
                 ])
             }),
@@ -296,6 +299,20 @@ fn json(name: &str, scene: &Scene, elapsed: f64) -> String {
                     ("into", names(&broken.into)),
                     ("energy_lost", number(broken.energy_lost)),
                     ("crack_energy", maybe(broken.crack_energy)),
+                ]);
+                object(&fields)
+            }),
+        ),
+        (
+            "bends",
+            list(&report.bends, |bend| {
+                let null = || "null".to_string();
+                let mut fields = load_fields(&bend.load);
+                fields.extend([
+                    ("at", bend.at.map_or_else(null, |at| numbers(&at))),
+                    ("angle", number(bend.angle)),
+                    ("hit", bend.hit.as_ref().map_or_else(null, |hit| names(hit))),
+                    ("energy", number(bend.energy)),
                 ]);
                 object(&fields)
             }),

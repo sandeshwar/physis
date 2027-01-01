@@ -3,8 +3,9 @@
 **Status:** Accepted on 2026-12-31 with the [decisions](#decisions) below.
 Stage 1, [material data](../materials.md#strength-and-toughness), stage 2, one
 piece, stage 3, connections and objects, stage 4, [breaking](../blocks.md#how-breaking-works),
-stage 5, [`.phys` files](../blocks.md#in-a-phys-file), and stage 6,
-[hinges](../blocks.md#how-hinges-work), are done. Stage 6 was not in the accepted design.
+stage 5, [`.phys` files](../blocks.md#in-a-phys-file), stage 6,
+[hinges](../blocks.md#how-hinges-work), and stage 7, bending, air and heat between
+objects, are done. Stages 6 and 7 were not in the accepted design.
 
 ## Goal
 
@@ -63,11 +64,11 @@ large deformation. The material properties stand in for everything smaller.
 
 | Need | Exists | Missing |
 |---|---|---|
-| Materials | 20 records with density, heat and mostly stiffness values; strength for 14 solids, toughness for 9, fracture energy for concrete; friction or bounce for 11 *pairs* of materials; units, spread and source | The [listed gaps](../materials.md#missing-values); glue |
+| Materials | 21 records with density, heat and mostly stiffness values; strength for 15 solids, toughness for 9, fracture energy for concrete, HDPE and an epoxy adhesive; friction or bounce for 11 *pairs* of materials; units, spread and source | The [listed gaps](../materials.md#missing-values) |
 | Shapes | Sphere, box, cylinder and tube as [pieces](../blocks.md); combinations of them and imported surfaces in other crates | A link from combinations and imported surfaces to collision bodies; a round cylinder in the contact solver |
 | Motion | [Contact solver](../contact-solver.md) for many rigid bodies; friction and bounce chosen, and impulse and loss reported, for each contact; [peak force](../blocks.md#how-breaking-works) of a hit, estimated from materials and shapes | A force that includes how much the whole object gives way |
-| Connections | Centre-to-centre rods and sliders; a [static frame solver](../truss.md); [glue](../blocks.md) that conducts heat and fails; [hinges](../blocks.md#how-hinges-work) between objects | Glue that peels off, bolts, hinges that rub or break, and heat between objects that touch |
-| Deformation | [Material points](0013-material-point-method.md) with yielding and damage | More than one body in `physis run` |
+| Connections | Centre-to-centre rods and sliders; a [static frame solver](../truss.md); [glue](../blocks.md) that conducts heat and fails; [hinges](../blocks.md#how-hinges-work) between and inside objects; heat between objects that touch, if its contact conductance is given | Glue that peels off, bolts, hinges that rub or break |
+| Deformation | Metal bars that [bend for good](../blocks.md#how-bending-works); [material points](0013-material-point-method.md) with yielding and damage | More than one body in `physis run` |
 | Several solvers together | An exchange interface with rollback in `physis-runtime` | Pieces that take part in it |
 | Reuse | Pure functions in `.phys`; [objects with parameters, and imports](../language-reference.md#building-blocks) | Repeating a part without writing it out |
 
@@ -84,8 +85,8 @@ object Hammer(length: 30<cm>) {
 }
 ```
 
-`epoxy` is not in the material library yet. By rule 6, using it stops and says
-so.
+Naming a material that the library does not have stops and says so, by rule 6. Since
+stage 7 the library has an epoxy, `epoxy_adhesive`.
 
 ## Order of work
 
@@ -128,8 +129,15 @@ Each stage ends with a check that can fail.
    object turns on a pin that another object or the ground holds. *Check:* a swinging
    bar keeps its energy and pulls with 5/2 of its weight at the lowest point, and a
    toppling chimney breaks at a third of its height, as the textbook says. *Result:*
-   both hold. A hinge has no friction and never breaks. It joins objects in a scene, so
-   a folding chair cannot be one object yet.
+   both hold. A hinge has no friction and never breaks. Since stage 7 a hinge can also
+   belong to an object, such as the lid of a chest, which then moves exactly like two
+   objects hinged by hand.
+7. **Bending, air and heat between objects (done, added later).** Metal bars bend for good,
+   air slows solid pieces, and heat passes between flat sides that touch. *Check:* a loaded
+   bar bends above the load at which a whole section yields and not below, a falling ball
+   reaches the speed that the measured drag of balls gives, and two bodies in contact take the
+   textbook temperatures. *Result:* all hold. This stage also compared objects with
+   [published experiments](../blocks.md#compared-with-experiments) for the first time.
 
 All stages are a Rust library, in a new crate above the solvers. Existing
 modules and results do not change.
@@ -139,7 +147,7 @@ modules and results do not change.
 - **Several pieces need more from the contact solver (solved in stage 3).** The
   solver now asks for the values of each contact and reports what it did. Results
   of existing programs do not change. Objects wedged between others remain the
-  hardest case: they are slow, and up to 0.04 % of the energy stayed
+  hardest case: they are slow, and up to 0.013 % of the energy stayed
   unexplained in random scenes.
 - **Force of a hit (estimated in stage 4).** Stress needs a force and a duration,
   and the contact solver has neither. Both now come from the stiffness and strength

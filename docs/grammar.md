@@ -125,7 +125,8 @@ parameter       = ident, ":", expression ;
 object-entry    = let-entry
                 | "piece", ident, "{", bindings, "}"
                 | "part", instance
-                | "connect", path, "to", path, "{", bindings, "}" ;
+                | "connect", path, "to", path, "{", bindings, "}"
+                | "hinge", path, "to", path, "{", bindings, "}" ;
 
 scene-decl      = "scene", ident, "for", expression,
                   "{", { scene-entry, binding-separator }, "}" ;

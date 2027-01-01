@@ -403,10 +403,16 @@ impl VtiFrame {
     /// is not `Float64`, or an offset/length falls outside the appended block.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, VtiError> {
         let (head, body) = split_file(bytes)?;
-        let origin = parse_triple(attr(head, "Origin")?)?;
+        let mut origin = parse_triple(attr(head, "Origin")?)?;
         let spacing = parse_triple(attr(head, "Spacing")?)?;
         let extent = attr(head, "WholeExtent")?;
-        let whole = parse_extent(extent)?;
+        let (first, whole) = parse_extent(extent)?;
+        // `Origin` is where index 0 is, which need not be a point of the file.
+        for axis in 0..3 {
+            if first[axis] != 0 {
+                origin[axis] += first[axis] as f64 * spacing[axis];
+            }
+        }
         if extent
             .split_whitespace()
             .ne(attr(head, "Extent")?.split_whitespace())
@@ -726,7 +732,8 @@ fn parse_triple(text: &str) -> Result<[f64; 3], VtiError> {
     Ok(out)
 }
 
-fn parse_extent(text: &str) -> Result<[usize; 3], VtiError> {
+/// First index and number of points along each axis.
+fn parse_extent(text: &str) -> Result<([usize; 3], [usize; 3]), VtiError> {
     let mut bounds = [0usize; 6];
     let mut parts = text.split_whitespace();
     for slot in &mut bounds {
@@ -754,7 +761,7 @@ fn parse_extent(text: &str) -> Result<[usize; 3], VtiError> {
             .checked_add(1)
             .ok_or_else(|| VtiError::Malformed("extent too large".into()))?;
     }
-    Ok(counts)
+    Ok(([bounds[0], bounds[2], bounds[4]], counts))
 }
 
 fn numbers(values: &[f64; 3]) -> String {
@@ -1093,5 +1100,25 @@ mod tests {
             VtiImage::from_bytes(&broken),
             Err(VtiError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn a_lattice_that_does_not_start_at_index_zero_keeps_its_place() {
+        let image = VtiImage {
+            name: "u".into(),
+            extent: [2, 3, 1],
+            origin: [1.0, 2.0, 3.0],
+            spacing: [0.5, 0.25, 1.0],
+            values: (0..6).map(f64::from).collect(),
+        };
+        let from = b"0 1 0 2 0 0";
+        let to = b"4 5 2 4 0 0";
+        let mut bytes = image.to_bytes();
+        while let Some(at) = bytes.windows(from.len()).position(|part| part == from) {
+            bytes[at..at + from.len()].copy_from_slice(to);
+        }
+        let read = VtiImage::from_bytes(&bytes).unwrap();
+        assert_eq!(read.origin, [3.0, 2.5, 3.0]);
+        assert_eq!((read.extent, read.values), (image.extent, image.values));
     }
 }

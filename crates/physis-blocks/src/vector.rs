@@ -107,6 +107,23 @@ pub(crate) fn multiply(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     unit([a[0] * b[0] - dot(p, q), x, y, z])
 }
 
+/// The turn around the direction of a vector by its length in rad.
+pub(crate) fn turned(by: Vector) -> [f64; 4] {
+    let half = 0.5 * norm(by);
+    let part = if half > 0.0 { half.sin() / half } else { 1.0 };
+    let [x, y, z] = scale(by, 0.5 * part);
+    [half.cos(), x, y, z]
+}
+
+/// The vector that [`turned`] makes into this turn.
+pub(crate) fn turn_of([w, x, y, z]: [f64; 4]) -> Vector {
+    let sign = if w < 0.0 { -1.0 } else { 1.0 };
+    let axis = [sign * x, sign * y, sign * z];
+    let sin = norm(axis);
+    let angle = 2.0 * sin.atan2(sign * w);
+    scale(axis, if sin > 0.0 { angle / sin } else { 2.0 })
+}
+
 fn unit(q: [f64; 4]) -> [f64; 4] {
     let length = q.iter().map(|part| part * part).sum::<f64>().sqrt();
     q.map(|part| part / length)
@@ -171,6 +188,21 @@ mod tests {
         let x = solve([xx, yy, zz, xy, xz, yz], [1.0, -2.0, 0.5]);
         let back = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]].map(|row| dot(row, x));
         assert!(norm(sub(back, [1.0, -2.0, 0.5])) < 1e-14);
+    }
+
+    #[test]
+    fn a_turn_vector_comes_back() {
+        for by in [
+            [0.0; 3],
+            [1e-9, 0.0, 0.0],
+            [0.3, -0.4, 1.2],
+            [0.0, 3.1, 0.0],
+        ] {
+            assert!(norm(sub(turn_of(turned(by)), by)) < 1e-14);
+        }
+        // A quarter turn around z takes x to y.
+        let quarter = turned([0.0, 0.0, 0.5 * std::f64::consts::PI]);
+        assert!(norm(sub(rotate(quarter, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0])) < 1e-15);
     }
 
     #[test]

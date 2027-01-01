@@ -281,7 +281,7 @@ system solved by Jacobi-PCG (relative tolerance `1e-12`, at most
 crate does not depend on `physis-discir`). At least one Dirichlet node
 is required: a problem with none is pure Neumann with a singular
 stiffness matrix (rigid-body null modes) and is rejected, as are
-invalid Lamé parameters (`mu <= 0` or `lambda < -mu`) and
+invalid Lamé parameters (`mu <= 0` or `lambda <= -2/3 mu`) and
 degenerate elements.
 
 Limits: vector P1 elasticity only — no weak-form compiler layer, no

@@ -60,7 +60,9 @@ scene Drop for 0.4<s> {
 
 #[test]
 fn the_starter_files_check_compile_and_keep_their_format() {
-    for name in ["hammer", "table", "cup", "kitchen", "pendulum"] {
+    for name in [
+        "hammer", "table", "cup", "kitchen", "pendulum", "chest", "bend", "warm",
+    ] {
         let path = format!("examples/blocks/{name}.phys");
         assert!(output(&["check", &path]).starts_with("ok: "), "{name}");
         // `fmt` prints the file again with the same meaning; it drops comments.
@@ -78,6 +80,32 @@ fn the_starter_files_check_compile_and_keep_their_format() {
     );
     assert!(table.ends_with("scene Stand: 1 s, table\n"), "{table}");
     assert!(output(&["verify", "examples/blocks/table.phys"]).contains("kind: building blocks"));
+}
+
+#[test]
+fn a_bent_bar_is_in_the_report() {
+    let file = "examples/blocks/bend.phys";
+    let text = output(&["run", file]);
+    assert!(text.contains("bent for good:\n"), "{text}");
+    assert!(text.contains("dented by 0."), "{text}");
+    assert!(
+        text.contains("bending of metal for good: computed"),
+        "{text}"
+    );
+    // A bend is no glue.
+    assert!(!text.contains("glue between"), "{text}");
+    assert!(!text.contains("breaking of the glue"), "{text}");
+
+    let json = output(&["run", file, "--json"]);
+    for part in [
+        "\"bends\":[{\"of\":\"bar\",",
+        "\"angle\":0.2",
+        "\"dent\":0.000",
+        "\"lost_in_bends\":4",
+        "\"lost_to_air\":0",
+    ] {
+        assert!(json.contains(part), "{part}: {json}");
+    }
 }
 
 #[test]

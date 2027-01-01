@@ -60,14 +60,15 @@ pub struct ElasticityParams {
 impl ElasticityParams {
     /// Validate the parameters for a stable, positive-definite material.
     ///
-    /// Requires mu > 0 (positive shear modulus) and lambda >= -mu,
-    /// which keeps the bulk response positive in the sense used here;
-    /// both values must be finite.
+    /// Requires mu > 0 (positive shear modulus) and lambda > -2/3 mu,
+    /// that is a positive bulk modulus lambda + 2/3 mu: with a smaller
+    /// lambda the material would give off energy when squeezed. Both values
+    /// must be finite.
     ///
     /// # Errors
     ///
     /// Returns FemElasticError::InvalidInput when the parameters are
-    /// non-finite, mu <= 0, or lambda < -mu.
+    /// non-finite, mu <= 0, or lambda <= -2/3 mu.
     pub fn validate(&self) -> Result<(), FemElasticError> {
         if !self.mu.is_finite() || self.mu <= 0.0 {
             return Err(FemElasticError::InvalidInput(format!(
@@ -75,10 +76,11 @@ impl ElasticityParams {
                 self.mu
             )));
         }
-        if !self.lambda.is_finite() || self.lambda < -self.mu {
+        let least = -2.0 / 3.0 * self.mu;
+        if !self.lambda.is_finite() || self.lambda <= least {
             return Err(FemElasticError::InvalidInput(format!(
-                "lambda must be finite and at least -mu ({}), got {}",
-                -self.mu, self.lambda
+                "lambda must be finite and above -2/3 mu ({least}), got {}",
+                self.lambda
             )));
         }
         Ok(())
@@ -802,15 +804,13 @@ mod tests {
             let result = solve_elasticity(&mesh, &params, |_| [0.0; 3], |_| Some([0.0; 3]));
             assert!(matches!(result, Err(FemElasticError::InvalidInput(_))));
         }
-        // The boundary lambda = -mu is accepted.
-        assert!(
-            ElasticityParams {
-                lambda: -1.0,
-                mu: 1.0,
-            }
-            .validate()
-            .is_ok()
-        );
+        // The bulk modulus lambda + 2/3 mu decides: a material that gets
+        // thicker when stretched is allowed, one that gives off energy when
+        // squeezed is not.
+        let valid = |lambda: f64| ElasticityParams { lambda, mu: 1.0 }.validate().is_ok();
+        assert!(valid(-0.66));
+        assert!(!valid(-0.67));
+        assert!(!valid(-1.0));
     }
 
     #[test]

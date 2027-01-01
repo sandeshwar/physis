@@ -62,6 +62,18 @@ pub(super) fn build(module: &Module, declared: &ast::Scene) -> Result<Run, Probl
     Ok(Run { scene, duration })
 }
 
+/// Which object holds a piece of the one with this number: itself, or one of the
+/// parts on its hinges.
+fn holder(scene: &Scene, index: usize, piece: &str) -> usize {
+    let inside = format!("{}/", scene.object(index).name());
+    let mut parts = index..scene.count();
+    let found = parts.find(|&k| {
+        let object = scene.object(k);
+        (k == index || object.name().starts_with(&inside)) && object.piece(piece).is_some()
+    });
+    found.unwrap_or(index)
+}
+
 /// Reads settings with the names of a scene.
 struct Reader<'a> {
     module: &'a Module,
@@ -281,7 +293,9 @@ impl Reader<'_> {
             }
             warmed.push(piece);
             let kelvin = self.number("temperature", TEMPERATURE, &setting.value)?;
-            (scene.set_temperature(index, &piece.join("/"), kelvin))
+            let piece = piece.join("/");
+            let holder = holder(scene, index, &piece);
+            (scene.set_temperature(holder, &piece, kelvin))
                 .map_err(|error| fault(setting.span, error.to_string()))?;
         }
         Ok(())
@@ -291,10 +305,10 @@ impl Reader<'_> {
         let wrong = |message: String| fault(entry.span, message);
         let known = ["at", "shift", "axis", "length"];
         let [at, shift, axis, length] = settings("a hinge", known, bindings(&entry.entries))?;
-        let find = |name: &str| (0..scene.count()).find(|&k| scene.object(k).name() == name);
+        let find = |name: &str| scene.find(name);
         let missing = |name: &str| wrong(format!("there is no object `{name}` in this scene"));
         let (path, side) = split(&entry.part);
-        let index = find(&path[0]).ok_or_else(|| missing(&path[0]))?;
+        let mut index = find(&path[0]).ok_or_else(|| missing(&path[0]))?;
         let base = match (&*entry.base, find(&entry.base)) {
             ("floor", None) => None,
             ("floor", Some(_)) => {
@@ -309,9 +323,12 @@ impl Reader<'_> {
                 self.vector("at", LENGTH, at)?
             }
             (None, Some(side)) => {
-                let mut spot = match &path[1..] {
-                    [] => Spot::on(side),
-                    piece => Spot::of(&piece.join("/"), side),
+                let piece = path[1..].join("/");
+                let mut spot = if piece.is_empty() {
+                    Spot::on(side)
+                } else {
+                    index = holder(scene, index, &piece);
+                    Spot::of(&piece, side)
                 };
                 if let Some(shift) = shift {
                     let by = work_out(shift, self.names, &self.module.library)?;
@@ -348,7 +365,11 @@ impl Reader<'_> {
         let pairwise = PairProperty::ALL.into_iter().find(|p| p.as_str() == name);
         let result = match (pairwise, &entry.other) {
             (Some(property), Some(other)) => {
-                let value = self.number(name, PLAIN, &entry.value)?;
+                let kind = match property.unit() {
+                    "-" => PLAIN,
+                    unit => Kind { unit, name: "" },
+                };
+                let value = self.number(name, kind, &entry.value)?;
                 scene.assume_between(&entry.material, other, property, value)
             }
             (Some(_), None) => {

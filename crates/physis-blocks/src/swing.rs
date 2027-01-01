@@ -13,6 +13,7 @@
 //! side. What happens once the strength is reached is in [`cracks`].
 
 mod cracks;
+mod flow;
 
 use std::f64::consts::PI;
 
@@ -23,6 +24,7 @@ use crate::report::Failure;
 use crate::solids::Strength;
 use crate::vector::{Place, Vector, add, cross, rotate, scale, sub};
 pub(crate) use cracks::Broken;
+pub(crate) use flow::{Drive, Flow, Press, flow};
 
 /// Segments of a bar, besides those at forces and joints.
 const SEGMENTS: usize = 48;
@@ -730,13 +732,7 @@ pub(crate) fn peaks(
     duration: f64,
     budget: f64,
 ) -> Outcome {
-    let choices = object
-        .parts()
-        .iter()
-        .map(|part| bar_axes(part.piece.shape()).len())
-        .max()
-        .unwrap_or(0)
-        .max(1);
+    let choices = choices(object);
     let mut peaks: Vec<Peak> = Vec::new();
     for choice in 0..choices {
         follow_hit(object, strength, forces, duration, choice, &mut peaks);
@@ -797,11 +793,30 @@ pub(crate) fn peaks(
     Outcome { peaks, broken }
 }
 
+/// In how many ways the pieces can be seen as bars.
+fn choices(object: &Object) -> usize {
+    let parts = object.parts().iter();
+    let axes = parts.map(|part| bar_axes(part.piece.shape()).len());
+    axes.max().unwrap_or(0).max(1)
+}
+
+/// How strong the forces are over time.
+#[derive(Clone, Copy, Debug)]
+enum Course {
+    /// Half a sine wave.
+    Hit,
+    /// Slowly coming on in this time in s, and then steady.
+    Ramp(f64),
+    /// Always the same.
+    Even,
+}
+
 /// A chain on its way through a hit.
 struct Run {
     chain: Chain,
     push: Vec<Six>,
     duration: f64,
+    course: Course,
     /// Of the slowest vibration, in s.
     period: f64,
     time: f64,
@@ -811,9 +826,10 @@ struct Run {
     slack: Vec<Six>,
     /// Force and moment in each spring.
     tension: Vec<Six>,
-    /// Energy in J that has gone into cracks.
+    /// Energy in J that has gone into cracks or bends.
     lost: f64,
-    /// How many times shorter than usual the steps are, if cracks are followed.
+    /// How many times shorter than usual the steps are, if cracks or bends are
+    /// followed.
     finer: Option<f64>,
 }
 
@@ -843,6 +859,7 @@ impl Run {
             chain,
             push,
             duration,
+            course: Course::Hit,
             time: 0.0,
             moved: zero.clone(),
             speed: zero.clone(),
@@ -900,17 +917,34 @@ impl Run {
         true
     }
 
+    /// Mean speed in a step without any push.
+    fn coast(&self, solver: &Solver, step: f64) -> Vec<Six> {
+        let pull = self.chain.pull(&self.tension);
+        let mut right = self.chain.momentum(&self.speed);
+        for (right, pull) in right.iter_mut().zip(pull) {
+            for k in 0..6 {
+                right[k] += 0.5 * step * pull[k];
+            }
+        }
+        solver.solve(&self.chain, right)
+    }
+
+    /// The part of its highest strength that the force has at this time.
+    fn strongest(&self, time: f64) -> f64 {
+        if time >= self.duration {
+            return 0.0;
+        }
+        match self.course {
+            Course::Hit => (PI * time / self.duration).sin(),
+            Course::Ramp(ramp) if time < ramp => 0.5 * (1.0 - (PI * time / ramp).cos()),
+            Course::Ramp(_) | Course::Even => 1.0,
+        }
+    }
+
     /// An average-acceleration step, which neither adds nor removes energy.
     fn step(&mut self, solver: &Solver, step: f64) {
-        let strongest = |time: f64| {
-            if time < self.duration {
-                (PI * time / self.duration).sin()
-            } else {
-                0.0
-            }
-        };
         // Solve for the mean speed of the step.
-        let level = 0.5 * (strongest(self.time) + strongest(self.time + step));
+        let level = 0.5 * (self.strongest(self.time) + self.strongest(self.time + step));
         let pull = self.chain.pull(&self.tension);
         let mut right = self.chain.momentum(&self.speed);
         for (index, right) in right.iter_mut().enumerate() {
@@ -943,6 +977,19 @@ impl Run {
             let tension = self.tension[index][k];
             self.slack[index][k] += (1.0 - keeps) * tension / stiffness;
             self.lost += 0.5 * (1.0 - keeps * keeps) * tension * tension / stiffness;
+            self.tension[index][k] = keeps * tension;
+        }
+    }
+}
+
+impl Run {
+    /// Let a spring bend until it only carries this part of its moment.
+    fn bend(&mut self, index: usize, keeps: f64) {
+        let stiffness = self.stiffness(index);
+        for k in [3, 4] {
+            let tension = self.tension[index][k];
+            self.slack[index][k] += (1.0 - keeps) * tension / stiffness[k];
+            self.lost += 0.5 * (1.0 - keeps * keeps) * tension * tension / stiffness[k];
             self.tension[index][k] = keeps * tension;
         }
     }

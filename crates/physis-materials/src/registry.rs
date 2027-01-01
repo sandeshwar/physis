@@ -901,7 +901,7 @@ mod tests {
     #[test]
     fn builtin_round_trip_is_exact_and_emits_quadratic_coeff() {
         let library = MaterialLibrary::builtin().expect("builtin library constructs");
-        assert_eq!(library.len(), 20);
+        assert_eq!(library.len(), 21);
         let json = library.to_json();
         assert!(
             json.contains("\"temp_coeff2_per_k2\":0"),

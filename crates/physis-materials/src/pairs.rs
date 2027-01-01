@@ -35,14 +35,19 @@ pub enum PairProperty {
     KineticFriction,
     /// Rebound speed divided by impact speed, for a square hit.
     Restitution,
+    /// Heat flow per area and kelvin through the thin gap between two sides that
+    /// lie on each other, in W/(m² K). It depends on how rough they are and how
+    /// hard they are pressed together, so the library has no values for it.
+    ContactConductance,
 }
 
 impl PairProperty {
-    /// All three, in the order they are listed in.
-    pub const ALL: [Self; 3] = [
+    /// All of them, in the order they are listed in.
+    pub const ALL: [Self; 4] = [
         Self::StaticFriction,
         Self::KineticFriction,
         Self::Restitution,
+        Self::ContactConductance,
     ];
 
     /// Lowercase name, for example `static_friction`.
@@ -52,6 +57,16 @@ impl PairProperty {
             Self::StaticFriction => "static_friction",
             Self::KineticFriction => "kinetic_friction",
             Self::Restitution => "restitution",
+            Self::ContactConductance => "contact_conductance",
+        }
+    }
+
+    /// SI unit, or `-` for a plain number.
+    #[must_use]
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::ContactConductance => "W/(m^2*K)",
+            _ => "-",
         }
     }
 }
@@ -95,6 +110,7 @@ impl PairRecord {
             PairProperty::StaticFriction => self.static_friction.as_ref(),
             PairProperty::KineticFriction => self.kinetic_friction.as_ref(),
             PairProperty::Restitution => self.restitution.as_ref(),
+            PairProperty::ContactConductance => None,
         }
     }
 

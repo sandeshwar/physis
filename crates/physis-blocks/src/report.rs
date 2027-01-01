@@ -29,6 +29,9 @@ pub struct Hit {
     /// Whether the pressure was high enough to leave a dent. The dent limits the
     /// force, but the shape stays as it was.
     pub dented: bool,
+    /// How deep the dent is in m, in both surfaces together. The shape stays as it
+    /// was.
+    pub dent: Option<f64>,
     /// Energy of motion lost, in J, friction during the hit included.
     pub energy_lost: f64,
 }
@@ -38,8 +41,8 @@ pub struct Hit {
 pub enum Failure {
     /// It breaks in two.
     Breaks,
-    /// A metal bends for good. The shape stays as it was; only the load is
-    /// reported.
+    /// A metal starts to yield on one side. At about 1.5 times that, a bar of it
+    /// bends for good; see [`Bend`]. Of a wall, only the load is reported.
     Bends,
     /// It is crushed along its length. Only the load is reported.
     Crushes,
@@ -84,6 +87,23 @@ pub struct Break {
     pub crack_energy: Option<f64>,
 }
 
+/// A metal bar that bent for good.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bend {
+    /// The load that would have been reached if the metal did not yield, and when.
+    pub load: Load,
+    /// Where it bent, in m from the middle of the piece, or `None` where it was
+    /// bent already.
+    pub at: Option<[f64; 3]>,
+    /// By how much, in rad.
+    pub angle: f64,
+    /// What hit what, or `None` under a steady load.
+    pub hit: Option<[String; 2]>,
+    /// Energy of motion in J that it took from a hit. Under a steady load the
+    /// weight gives the energy by sinking.
+    pub energy: f64,
+}
+
 /// What a hinge holds and carries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hanging {
@@ -117,6 +137,10 @@ pub struct EnergyRecord {
     pub lost_in_contact: f64,
     /// Lost in hits that broke something, up to the moment it broke.
     pub lost_in_breaks: f64,
+    /// Used to bend metal for good.
+    pub lost_in_bends: f64,
+    /// Lost to the drag of the air.
+    pub lost_to_air: f64,
     /// Heat given to the air. Negative when the air warms the objects.
     pub heat_to_air: f64,
     /// Heat content now minus heat content at the start.
@@ -135,6 +159,8 @@ impl EnergyRecord {
             - self.lost_in_hits
             - self.lost_in_contact
             - self.lost_in_breaks
+            - self.lost_in_bends
+            - self.lost_to_air
     }
 
     /// Heat that the record cannot account for, as above. When every object has
@@ -210,6 +236,8 @@ pub struct Report {
     pub hits: Vec<Hit>,
     /// What broke, in order of time.
     pub breaks: Vec<Break>,
+    /// What bent for good, in order of time.
+    pub bends: Vec<Bend>,
     /// Highest load of each piece and layer of glue that could be checked.
     pub loads: Vec<Load>,
     /// Hinges and the highest force on each.
@@ -231,6 +259,8 @@ impl fmt::Display for Report {
             ("lost in hits", energy.lost_in_hits),
             ("lost to sliding and settling", energy.lost_in_contact),
             ("lost while breaking", energy.lost_in_breaks),
+            ("used to bend metal", energy.lost_in_bends),
+            ("lost to the air", energy.lost_to_air),
             ("unexplained", energy.unexplained_motion()),
             ("heat given to the air", energy.heat_to_air),
             ("change in heat content", energy.heat_stored),
@@ -252,7 +282,11 @@ impl fmt::Display for Report {
                 hit.energy_lost
             )?;
             if let (Some(force), Some(duration)) = (hit.force, hit.duration) {
-                let dent = if hit.dented { ", dented" } else { "" };
+                let dent = match hit.dent {
+                    Some(deep) => format!(", dented by {:.3} mm", 1e3 * deep),
+                    None if hit.dented => ", dented".to_string(),
+                    None => String::new(),
+                };
                 write!(f, ", about {force:.0} N for {:.3} ms{dent}", 1e3 * duration)?;
             }
             writeln!(f)?;
@@ -280,6 +314,20 @@ impl fmt::Display for Report {
             match &broken.into[..] {
                 [whole] => writeln!(f, "but {whole} holds together")?,
                 parts => writeln!(f, "into {}", parts.join(" and "))?,
+            }
+        }
+        if !self.bends.is_empty() {
+            writeln!(f, "bent for good:")?;
+        }
+        for bend in &self.bends {
+            write!(f, "  {:.3} s: {}", bend.load.time, bend.load.of)?;
+            if let Some([x, y, z]) = bend.at {
+                write!(f, " at ({x:.3}, {y:.3}, {z:.3}) m from its middle")?;
+            }
+            write!(f, " by {:.1}°", bend.angle.to_degrees())?;
+            match &bend.hit {
+                Some([a, b]) => writeln!(f, ", when {b} and {a} hit, {:.4} J", bend.energy)?,
+                None => writeln!(f, ", under a steady load")?,
             }
         }
         if !self.loads.is_empty() {

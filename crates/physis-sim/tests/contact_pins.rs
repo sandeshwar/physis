@@ -417,3 +417,36 @@ fn speeds_can_be_matched_after_one_was_set() {
     assert!((up - 2.).abs() < 1e-12);
     assert!(bodies[a].velocity[2] < 1. && bodies[b].velocity[2] > 0.);
 }
+
+/// What is left of a second after many steps can be as short as 4e-16 s. The rounding
+/// error of a position, divided by such a time, is a speed of metres per second, and a
+/// contact would bounce from it.
+#[test]
+fn vanishing_steps_add_no_energy() {
+    for shift in [[0., 0., 1.6e-14], [0., 0., -1.6e-14], [1.6e-14, 0., 0.]] {
+        let mut world = World::new([0., 0., -G]);
+        let hook = [3., -2., 0.02];
+        let post = world.add(Body::sphere(add(hook, [0., 0., 1.]), 0.01, 0.));
+        let mut table = slab([2., 2., 0.1], 1., [3., -2., -0.05]);
+        let mut bar = slab([0.5, 0.03, 0.04], 1., add(hook, [0.25, 0., 0.]));
+        (table.mass, table.restitution, bar.restitution) = (0., 0.4, 0.4);
+        table.mesh_inertia_tensor = None;
+        let table = world.add(table);
+        let bar = world.add(bar);
+        world
+            .add_hinge(post, bar, hook, [0., 1., 0.], 0.02)
+            .unwrap();
+        for _ in 0..200 {
+            world.step(1e-3).unwrap();
+        }
+        // The bar touches the table, and its hinge still counts as closed.
+        world.body_mut(table).unwrap().position[2] += 1e-12;
+        let moved = world.body_mut(bar).unwrap();
+        moved.position = add(moved.position, shift);
+        let before = moved.velocity;
+        let contacts = world.step(4e-16).unwrap().contacts;
+        assert!(contacts > 0);
+        let jump = norm(sub(world.bodies()[bar].velocity, before));
+        assert!(jump < 1e-6, "shift {shift:?}: {jump} m/s");
+    }
+}

@@ -45,6 +45,18 @@ fn parse_f64(token: &str, context: &str) -> Result<f64, MeshError> {
         .map_err(|_| invalid_input(format!("invalid numeric value '{token}' in {context}")))
 }
 
+/// A node coordinate: a number that is finite. Rust reads `nan` and `inf` as
+/// numbers, but no node can be there.
+fn parse_coordinate(token: &str, context: &str) -> Result<f64, MeshError> {
+    let value = parse_f64(token, context)?;
+    if !value.is_finite() {
+        return Err(invalid_input(format!(
+            "coordinate '{token}' in {context} is not finite"
+        )));
+    }
+    Ok(value)
+}
+
 /// Resolve an OBJ face index token (already split at the first slash) to a
 /// 0-based node index. Positive tokens are 1-based; negative tokens count
 /// back from the most recently defined vertex. Zero is not a valid OBJ
@@ -114,7 +126,7 @@ pub fn read_obj(text: &str) -> Result<TriMesh, MeshError> {
                 }
                 let mut point: Point = [0.0; 3];
                 for (slot, token) in tokens.iter().take(3).enumerate() {
-                    point[slot] = parse_f64(token, "OBJ vertex")?;
+                    point[slot] = parse_coordinate(token, "OBJ vertex")?;
                 }
                 if let Some(weight) = tokens.get(3) {
                     let w = parse_f64(weight, "OBJ vertex weight")?;
@@ -125,6 +137,12 @@ pub fn read_obj(text: &str) -> Result<TriMesh, MeshError> {
                         )));
                     }
                     point = point.map(|x| x / w);
+                    if point.iter().any(|x| !x.is_finite()) {
+                        return Err(invalid_input(format!(
+                            "OBJ vertex on line {} overflows when divided by its weight '{weight}'",
+                            line_number + 1
+                        )));
+                    }
                 }
                 nodes.push(point);
             }
@@ -233,6 +251,11 @@ fn parse_binary_stl(bytes: &[u8], triangle_count: usize) -> Result<TriMesh, Mesh
                 read_f32_le(bytes, offset + 4) as f64,
                 read_f32_le(bytes, offset + 8) as f64,
             ];
+            if point.iter().any(|coordinate| !coordinate.is_finite()) {
+                return Err(invalid_input(format!(
+                    "binary STL triangle {triangle} has a non-finite vertex"
+                )));
+            }
             *slot = weld_vertex(&mut nodes, &mut index_by_bits, point);
         }
         tris.push(tri);
@@ -263,9 +286,9 @@ fn parse_ascii_stl(bytes: &[u8]) -> Result<TriMesh, MeshError> {
                 )));
             }
             facet.push([
-                parse_f64(tokens[1], "ASCII STL vertex")?,
-                parse_f64(tokens[2], "ASCII STL vertex")?,
-                parse_f64(tokens[3], "ASCII STL vertex")?,
+                parse_coordinate(tokens[1], "ASCII STL vertex")?,
+                parse_coordinate(tokens[2], "ASCII STL vertex")?,
+                parse_coordinate(tokens[3], "ASCII STL vertex")?,
             ]);
         } else if first.eq_ignore_ascii_case("facet")
             && tokens
@@ -488,9 +511,9 @@ pub fn read_gmsh(text: &str) -> Result<TetMesh, MeshError> {
                     .parse()
                     .map_err(|_| invalid_input(format!("invalid Gmsh node id '{}'", tokens[0])))?;
                 let point: Point = [
-                    parse_f64(tokens[1], "Gmsh node")?,
-                    parse_f64(tokens[2], "Gmsh node")?,
-                    parse_f64(tokens[3], "Gmsh node")?,
+                    parse_coordinate(tokens[1], "Gmsh node")?,
+                    parse_coordinate(tokens[2], "Gmsh node")?,
+                    parse_coordinate(tokens[3], "Gmsh node")?,
                 ];
                 if index_by_id.contains_key(&node_id) {
                     return Err(invalid_input(format!("duplicate Gmsh node id {node_id}")));
@@ -822,37 +845,30 @@ fn parse_gmsh41_nodes(
                 "invalid Gmsh 4.1 Nodes parametric flag {parametric}, expected 0 or 1"
             )));
         }
-        let mut tags: Vec<i64> = Vec::with_capacity(count);
+        if entity_dim > 3 {
+            return Err(invalid_input(format!(
+                "invalid Gmsh 4.1 Nodes entity dimension {entity_dim}, expected 0 to 3"
+            )));
+        }
+        let mut tags: Vec<i64> = Vec::new();
         for _ in 0..count {
             tags.push(gmsh41_i64(&tokens, &mut pos, "Nodes node tag")?);
         }
-        if parametric == 1 {
-            // Parametric coordinates follow the node tags: one coordinate
-            // per entity dimension per node. They are not node positions,
-            // so they are consumed and discarded.
-            let skip = count
-                .checked_mul(entity_dim)
-                .ok_or_else(|| invalid_input("Gmsh 4.1 Nodes block size overflows".to_string()))?;
-            for _ in 0..skip {
-                let token = gmsh41_next(&tokens, &mut pos, "Nodes parametric coordinates")?;
-                parse_f64(token, "Gmsh 4.1 parametric coordinate")?;
-            }
-        }
         for node_id in tags {
-            let point: Point = [
-                parse_f64(
-                    gmsh41_next(&tokens, &mut pos, "Nodes coordinates")?,
-                    "Gmsh 4.1 node",
-                )?,
-                parse_f64(
-                    gmsh41_next(&tokens, &mut pos, "Nodes coordinates")?,
-                    "Gmsh 4.1 node",
-                )?,
-                parse_f64(
-                    gmsh41_next(&tokens, &mut pos, "Nodes coordinates")?,
-                    "Gmsh 4.1 node",
-                )?,
-            ];
+            let mut point: Point = [0.0; 3];
+            for coordinate in &mut point {
+                let token = gmsh41_next(&tokens, &mut pos, "Nodes coordinates")?;
+                *coordinate = parse_coordinate(token, "Gmsh 4.1 node")?;
+            }
+            if parametric == 1 {
+                // A node on a curve, surface or volume carries its one, two
+                // or three parameters there right after its own x, y, z.
+                // They are not positions, so they are read and dropped.
+                for _ in 0..entity_dim {
+                    let token = gmsh41_next(&tokens, &mut pos, "Nodes parametric coordinates")?;
+                    parse_f64(token, "Gmsh 4.1 parametric coordinate")?;
+                }
+            }
             if index_by_id.contains_key(&node_id) {
                 return Err(invalid_input(format!("duplicate Gmsh node id {node_id}")));
             }
@@ -929,12 +945,13 @@ fn parse_gmsh41_elements(
     Ok(())
 }
 
-fn find_keyword(bytes: &[u8], keyword: &[u8], from: usize) -> Option<usize> {
-    if keyword.is_empty() || bytes.len() < keyword.len() || from > bytes.len() - keyword.len() {
-        return None;
-    }
-    (from..=bytes.len() - keyword.len())
-        .find(|&i| bytes[i..i + keyword.len()].eq_ignore_ascii_case(keyword))
+/// Whether a STEP statement that could not be parsed is about a point.
+fn step_names_a_point(statement: &str) -> bool {
+    statement.split_once('=').is_some_and(|(_, rest)| {
+        let rest = rest.trim_start().as_bytes();
+        let keyword = b"CARTESIAN_POINT";
+        rest.len() >= keyword.len() && rest[..keyword.len()].eq_ignore_ascii_case(keyword)
+    })
 }
 
 /// Extract the coordinate triple of every CARTESIAN_POINT entity in STEP
@@ -944,50 +961,31 @@ fn find_keyword(bytes: &[u8], keyword: &[u8], from: usize) -> Option<usize> {
 /// evaluation is unsupported. Surfaces, solids, placements, units and
 /// every other entity are ignored; only the parenthesized coordinate
 /// triple following each CARTESIAN_POINT keyword is read. Coordinates may
-/// be written as integers, decimals, or in exponent form.
+/// be written as integers, decimals, or in exponent form. A point of one or
+/// two coordinates is left out: it lies in the own parameters of a curve or
+/// surface, not in space. Text in comments and strings is not read.
 ///
 /// Errors: UnsupportedFormat when the text contains no CARTESIAN_POINT
-/// entity at all, and InvalidInput when a CARTESIAN_POINT keyword is not
-/// followed by a well-formed three-number coordinate list.
+/// entity in space at all, and InvalidInput when a CARTESIAN_POINT has no
+/// well-formed list of one to three finite numbers.
 pub fn read_step_points(text: &str) -> Result<Vec<Point>, MeshError> {
-    let bytes = text.as_bytes();
-    let keyword: &[u8] = b"CARTESIAN_POINT";
     let mut points: Vec<Point> = Vec::new();
-    let mut cursor = 0;
-    while let Some(found) = find_keyword(bytes, keyword, cursor) {
-        let search_from = found + keyword.len();
-        let Some(outer_relative) = text[search_from..].find('(') else {
-            return Err(invalid_input(format!(
-                "malformed CARTESIAN_POINT near byte {found}: no coordinate list follows the keyword"
-            )));
-        };
-        let outer_open = search_from + outer_relative;
-        let Some(inner_relative) = text[outer_open + 1..].find('(') else {
-            return Err(invalid_input(format!(
-                "malformed CARTESIAN_POINT near byte {found}: coordinate list is missing"
-            )));
-        };
-        let inner_open = outer_open + 1 + inner_relative;
-        let Some(inner_close_relative) = text[inner_open + 1..].find(')') else {
-            return Err(invalid_input(format!(
-                "malformed CARTESIAN_POINT near byte {found}: coordinate list is not closed"
-            )));
-        };
-        let inner_close = inner_open + 1 + inner_close_relative;
-        let inner = &text[inner_open + 1..inner_close];
-        let coords: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if coords.len() != 3 {
-            return Err(invalid_input(format!(
-                "CARTESIAN_POINT near byte {found} has {} coordinate(s) in '{inner}', expected 3",
-                coords.len()
-            )));
+    for statement in step_statements(text) {
+        let statement = statement.trim();
+        if !statement.starts_with('#') {
+            continue;
         }
-        points.push([
-            parse_f64(coords[0], "STEP CARTESIAN_POINT")?,
-            parse_f64(coords[1], "STEP CARTESIAN_POINT")?,
-            parse_f64(coords[2], "STEP CARTESIAN_POINT")?,
-        ]);
-        cursor = inner_close + 1;
+        let Ok((_, entity)) = parse_step_entity(statement) else {
+            if step_names_a_point(statement) {
+                return Err(invalid_input(format!(
+                    "malformed CARTESIAN_POINT: '{statement}'"
+                )));
+            }
+            continue;
+        };
+        if entity.entity_type == "CARTESIAN_POINT" {
+            points.extend(parse_step_cartesian_point(&entity.args)?);
+        }
     }
     if points.is_empty() {
         return Err(MeshError::UnsupportedFormat(
@@ -1070,7 +1068,7 @@ pub fn read_step_brep_points(text: &str) -> Result<StepBrepPoints, MeshError> {
         let mut points = Vec::new();
         for (_, entity) in &entities {
             if entity.entity_type == "CARTESIAN_POINT" {
-                points.push(parse_step_cartesian_point(&entity.args)?);
+                points.extend(parse_step_cartesian_point(&entity.args)?);
             }
         }
         if points.is_empty() {
@@ -1100,7 +1098,7 @@ pub fn read_step_brep_points(text: &str) -> Result<StepBrepPoints, MeshError> {
             unsupported.insert(entity.entity_type.clone());
         }
         if entity.entity_type == "CARTESIAN_POINT" {
-            points.push(parse_step_cartesian_point(&entity.args)?);
+            points.extend(parse_step_cartesian_point(&entity.args)?);
         }
         if depth < STEP_BREP_MAX_DEPTH {
             for reference in step_entity_refs(&entity.args).into_iter().rev() {
@@ -1129,7 +1127,7 @@ struct StepEntityRecord {
 
 /// Split STEP text into statements at semicolons that appear outside
 /// single-quoted strings (a doubled quote inside a string is an escaped
-/// quote and does not end it). Comments are not treated specially.
+/// quote and does not end it). Comments (`/* ... */`) are left out.
 fn step_statements(text: &str) -> Vec<String> {
     const QUOTE: char = '\u{27}';
     let mut statements = Vec::new();
@@ -1146,6 +1144,16 @@ fn step_statements(text: &str) -> Vec<String> {
                     in_quote = false;
                 }
             }
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut previous = ' ';
+            for inside in chars.by_ref() {
+                if previous == '*' && inside == '/' {
+                    break;
+                }
+                previous = inside;
+            }
+            current.push(' ');
         } else if ch == QUOTE {
             in_quote = true;
             current.push(ch);
@@ -1161,6 +1169,9 @@ fn step_statements(text: &str) -> Vec<String> {
     statements
 }
 
+/// Parse one `#id = TYPE(args)` statement. An entity of several types at once,
+/// `#id = (TYPE_A(...) TYPE_B(...))`, which every CAD program writes for its
+/// units, gets their names joined by `+` and the whole list as arguments.
 fn parse_step_entity(statement: &str) -> Result<(u64, StepEntityRecord), MeshError> {
     let malformed = |detail: &str| {
         invalid_input(format!(
@@ -1182,6 +1193,19 @@ fn parse_step_entity(statement: &str) -> Result<(u64, StepEntityRecord), MeshErr
         .strip_prefix('=')
         .ok_or_else(|| malformed("missing '='"))?
         .trim_start();
+    if let Some(list) = after_equals.strip_prefix('(') {
+        let list = list
+            .trim_end()
+            .strip_suffix(')')
+            .ok_or_else(|| malformed("argument list is not closed"))?;
+        return Ok((
+            id,
+            StepEntityRecord {
+                entity_type: step_type_names(list).join("+"),
+                args: list.to_string(),
+            },
+        ));
+    }
     let type_end = after_equals
         .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .unwrap_or(after_equals.len());
@@ -1206,6 +1230,33 @@ fn parse_step_entity(statement: &str) -> Result<(u64, StepEntityRecord), MeshErr
             args: arg_text[open + 1..close].to_string(),
         },
     ))
+}
+
+/// The type names in the list of an entity of several types.
+fn step_type_names(list: &str) -> Vec<String> {
+    const QUOTE: char = '\u{27}';
+    let mut names = Vec::new();
+    let mut name = String::new();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    for ch in list.chars() {
+        // A doubled quote closes the string and opens it again.
+        if ch == QUOTE {
+            in_quote = !in_quote;
+        } else if in_quote {
+            continue;
+        } else if ch == '(' {
+            if depth == 0 && !name.is_empty() {
+                names.push(std::mem::take(&mut name));
+            }
+            depth += 1;
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && !ch.is_whitespace() {
+            name.push(ch.to_ascii_uppercase());
+        }
+    }
+    names
 }
 
 /// Parse every `#id = TYPE(args);` statement in STEP text into an
@@ -1275,32 +1326,34 @@ fn step_entity_refs(args: &str) -> Vec<u64> {
     refs
 }
 
-fn parse_step_cartesian_point(args: &str) -> Result<Point, MeshError> {
+/// The position in the arguments of a CARTESIAN_POINT, which are a name and
+/// a list of numbers, or None if the list has one or two numbers: such a
+/// point lies in the own parameters of a curve or surface.
+fn parse_step_cartesian_point(args: &str) -> Result<Option<Point>, MeshError> {
     let invalid = |detail: &str| {
         invalid_input(format!(
             "malformed STEP CARTESIAN_POINT arguments '{args}': {detail}"
         ))
     };
-    let open = args
-        .find('(')
-        .ok_or_else(|| invalid("coordinate list is missing"))?;
-    let close = args[open + 1..]
-        .find(')')
-        .map(|relative| open + 1 + relative)
+    let parts = step_top_level_args(args);
+    let inner = parts
+        .iter()
+        .find_map(|part| part.strip_prefix('('))
+        .ok_or_else(|| invalid("coordinate list is missing"))?
+        .strip_suffix(')')
         .ok_or_else(|| invalid("coordinate list is not closed"))?;
-    let inner = &args[open + 1..close];
-    let coords: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if coords.len() != 3 {
-        return Err(invalid(&format!(
-            "expected 3 coordinates, found {}",
+    let coords = inner
+        .split(',')
+        .map(|token| parse_coordinate(token.trim(), "STEP CARTESIAN_POINT"))
+        .collect::<Result<Vec<f64>, MeshError>>()?;
+    match coords[..] {
+        [x, y, z] => Ok(Some([x, y, z])),
+        [_] | [_, _] => Ok(None),
+        _ => Err(invalid(&format!(
+            "expected at most 3 coordinates, found {}",
             coords.len()
-        )));
+        ))),
     }
-    Ok([
-        parse_f64(coords[0], "STEP CARTESIAN_POINT")?,
-        parse_f64(coords[1], "STEP CARTESIAN_POINT")?,
-        parse_f64(coords[2], "STEP CARTESIAN_POINT")?,
-    ])
 }
 
 // --- STEP planar-face meshing ---
@@ -1346,21 +1399,22 @@ pub struct StepMeshResult {
 /// - The bound loop is resolved through EDGE_LOOP -> ORIENTED_EDGE ->
 ///   EDGE_CURVE -> VERTEX_POINT -> CARTESIAN_POINT, honouring each
 ///   ORIENTED_EDGE orientation flag (.F. traverses the edge end-to-start).
-///   Edges are treated as straight chords between their endpoint vertices;
-///   curve geometry (LINE direction, CIRCLE arcs, ...) is not sampled.
+///   Every edge must be straight: a face with an edge on a CIRCLE or another
+///   curve that is not a LINE is skipped, since chords would change its shape.
 /// - PLANE places its surface through an AXIS2_PLACEMENT_3D: the CARTESIAN_POINT
 ///   location, the AXIS direction (surface normal) and the REF_DIRECTION
 ///   give the projection basis. The loop's Newell normal must align with
 ///   the plane normal and every loop point must lie in the plane (both
 ///   within a tolerance scaled by the loop size), otherwise the face is
 ///   skipped. When no usable placement axis is present, the Newell normal
-///   itself defines the basis and no alignment check is possible. The
+///   itself, turned round if the orientation flag of the bound is .F.,
+///   defines the basis and no alignment check is possible. The
 ///   loop polygon is triangulated by ear clipping in the plane basis.
 /// - Orientation convention: triangles are counter-clockwise around the
 ///   plane normal when the ADVANCED_FACE same_sense flag is .T. (or absent)
 ///   and clockwise - flipped - when it is .F., so a .F. face built on a
 ///   +Z plane has -Z triangle normals regardless of its loop winding. In
-///   the no-placement fallback the winding simply follows the loop.
+///   the no-placement fallback the winding follows the bound.
 /// - A face that fails any step above contributes no triangles and no
 ///   nodes; it is counted in skipped_faces.
 ///
@@ -1465,7 +1519,10 @@ pub fn read_step_brep_mesh_detailed(text: &str) -> Result<StepMeshResult, MeshEr
             }
             None => {
                 let (x_axis, y_axis) = step_plane_basis(newell_unit, None);
-                (loop_points[0], newell_unit, x_axis, y_axis, false)
+                let along = step_entity_of(&entities, &index_by_id, bound_refs[0])
+                    .and_then(|bound| step_last_bool(&step_top_level_args(&bound.args)))
+                    .unwrap_or(true);
+                (loop_points[0], newell_unit, x_axis, y_axis, !along)
             }
         };
         let diagonal = step_bbox_diagonal(&loop_points);
@@ -1607,9 +1664,7 @@ fn step_arg_point(
 ) -> Option<Point> {
     let reference = step_arg_ref(args, index)?;
     let entity = step_entity_of(entities, index_by_id, reference)?;
-    parse_step_cartesian_point(&entity.args)
-        .ok()
-        .filter(|point| point.iter().all(|coord| coord.is_finite()))
+    parse_step_cartesian_point(&entity.args).ok().flatten()
 }
 
 /// Placement axes of a PLANE surface: origin point (when present), unit
@@ -1641,7 +1696,8 @@ fn step_plane_axes(
 /// Ordered loop points of one face bound, resolved through bound ->
 /// EDGE_LOOP -> ORIENTED_EDGE -> EDGE_CURVE -> VERTEX_POINT ->
 /// CARTESIAN_POINT. Returns None if any link in the chain is missing or
-/// malformed, or results in fewer than 3 distinct corners.
+/// malformed, if an edge is curved, or if there are fewer than 3 distinct
+/// corners.
 fn step_loop_points(
     bound_id: u64,
     entities: &[(u64, StepEntityRecord)],
@@ -1678,6 +1734,9 @@ fn step_loop_points(
             .or_else(|| oriented_refs.first().copied())?;
         let edge = step_entity_of(entities, index_by_id, edge_ref)?;
         let edge_refs = step_entity_refs(&edge.args);
+        if step_edge_is_curved(&edge_refs, entities, index_by_id) {
+            return None;
+        }
         let vertex_refs: Vec<u64> = edge_refs
             .iter()
             .copied()
@@ -1713,6 +1772,33 @@ fn step_loop_points(
     Some(points)
 }
 
+/// Whether the curve of an edge is known and is not a straight LINE. A curve
+/// that also lies on a surface (SURFACE_CURVE and the like) names the curve
+/// in space first.
+fn step_edge_is_curved(
+    edge_refs: &[u64],
+    entities: &[(u64, StepEntityRecord)],
+    index_by_id: &HashMap<u64, usize>,
+) -> bool {
+    let of = |id: u64| step_entity_of(entities, index_by_id, id);
+    let Some(mut curve) = edge_refs.iter().filter_map(|&id| of(id)).find(|entity| {
+        !matches!(
+            entity.entity_type.as_str(),
+            "VERTEX_POINT" | "CARTESIAN_POINT"
+        )
+    }) else {
+        return false;
+    };
+    if matches!(
+        curve.entity_type.as_str(),
+        "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE"
+    ) && let Some(in_space) = step_entity_refs(&curve.args).first().and_then(|&id| of(id))
+    {
+        curve = in_space;
+    }
+    curve.entity_type != "LINE"
+}
+
 fn step_vertex_point(
     vertex_ref: u64,
     entities: &[(u64, StepEntityRecord)],
@@ -1720,11 +1806,11 @@ fn step_vertex_point(
 ) -> Option<Point> {
     let vertex = step_entity_of(entities, index_by_id, vertex_ref)?;
     if vertex.entity_type == "CARTESIAN_POINT" {
-        return parse_step_cartesian_point(&vertex.args).ok();
+        return parse_step_cartesian_point(&vertex.args).ok().flatten();
     }
     let point_ref = step_entity_refs(&vertex.args).into_iter().next()?;
     let point = step_entity_of(entities, index_by_id, point_ref)?;
-    parse_step_cartesian_point(&point.args).ok()
+    parse_step_cartesian_point(&point.args).ok().flatten()
 }
 
 fn step_sub(a: Point, b: Point) -> Point {
@@ -1836,8 +1922,10 @@ fn step_point_in_triangle(
 /// polygon. Returned triangles are counter-clockwise in the polygon's own
 /// 2D coordinates and index into the input polygon. Returns None for
 /// degenerate polygons and when no ear can be found (self-intersecting
-/// input). Collinear points on a straight run of the boundary are dropped
-/// from the working polygon; they cannot be needed as triangle corners.
+/// input). Collinear points on a straight run of the boundary are left out
+/// while ears are cut and then put back by splitting the triangle on that
+/// edge: a neighbouring face may have a corner there, and without the point
+/// the two faces would not share their edge.
 fn step_ear_clip(polygon: &[[f64; 2]]) -> Option<Vec<[usize; 3]>> {
     let count = polygon.len();
     if count < 3 {
@@ -1869,7 +1957,8 @@ fn step_ear_clip(polygon: &[[f64; 2]]) -> Option<Vec<[usize; 3]>> {
     if area2 < 0.0 {
         remaining.reverse();
     }
-    // Drop collinear points lying between their neighbours.
+    let boundary = remaining.clone();
+    // Leave out collinear points lying between their neighbours.
     let mut removed = true;
     while removed && remaining.len() > 3 {
         removed = false;
@@ -1887,7 +1976,8 @@ fn step_ear_clip(polygon: &[[f64; 2]]) -> Option<Vec<[usize; 3]>> {
             }
         }
     }
-    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(remaining.len().saturating_sub(2));
+    let corners = remaining.clone();
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(count - 2);
     while remaining.len() > 3 {
         let len = remaining.len();
         let mut ear_position: Option<usize> = None;
@@ -1932,7 +2022,44 @@ fn step_ear_clip(polygon: &[[f64; 2]]) -> Option<Vec<[usize; 3]>> {
         return None;
     }
     tris.push([a, b, c]);
-    if tris.is_empty() { None } else { Some(tris) }
+    split_at_left_out(&boundary, &corners, &mut tris);
+    Some(tris)
+}
+
+/// Puts the points of `boundary` that are not among `corners` back into the
+/// triangles. Both lists run round the polygon the same way, and each side
+/// from one corner to the next belongs to exactly one triangle.
+fn split_at_left_out(boundary: &[usize], corners: &[usize], tris: &mut Vec<[usize; 3]>) {
+    let count = boundary.len();
+    let Some(start) = boundary.iter().position(|point| *point == corners[0]) else {
+        return;
+    };
+    let mut run: Vec<usize> = vec![corners[0]];
+    let mut next = 1;
+    for step in 1..=count {
+        let point = boundary[(start + step) % count];
+        run.push(point);
+        if point != corners[next % corners.len()] {
+            continue;
+        }
+        next += 1;
+        if run.len() > 2 {
+            let (from, to) = (run[0], point);
+            let on_side = tris
+                .iter()
+                .position(|tri| (0..3).any(|side| tri[side] == from && tri[(side + 1) % 3] == to));
+            if let Some(index) = on_side {
+                let tri = tris.swap_remove(index);
+                let apex = tri
+                    .into_iter()
+                    .find(|&corner| corner != from && corner != to);
+                if let Some(apex) = apex {
+                    tris.extend(run.windows(2).map(|pair| [pair[0], pair[1], apex]));
+                }
+            }
+        }
+        run = vec![point];
+    }
 }
 
 /// Axis-aligned bounding box of a point set, as (minimum, maximum) corners.
@@ -2052,6 +2179,26 @@ f 1 2 3 # inline comment after a face
                 "weight {weight}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn no_reader_accepts_a_node_at_infinity() {
+        let invalid = |error: MeshError| assert!(matches!(error, MeshError::InvalidInput(_)));
+        for bad in ["nan", "inf", "-inf", "1e999"] {
+            invalid(read_obj(&format!("v {bad} 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")).unwrap_err());
+            let stl = format!(
+                "solid a\nfacet normal 0 0 1\nouter loop\nvertex 0 0 {bad}\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid a\n"
+            );
+            invalid(read_stl(stl.as_bytes()).unwrap_err());
+            let gmsh = GMSH_41_SINGLE_TET.replace("0 1 0\n0 0 1", &format!("0 1 0\n0 0 {bad}"));
+            invalid(read_gmsh41(&gmsh).unwrap_err());
+            invalid(
+                read_step_points(&format!("#1=CARTESIAN_POINT('',(0.,{bad},0.));")).unwrap_err(),
+            );
+        }
+        let mut binary = binary_stl_one_triangle();
+        binary[84 + 12..84 + 16].copy_from_slice(&f32::NAN.to_le_bytes());
+        invalid(read_stl(&binary).unwrap_err());
     }
 
     #[test]
@@ -2329,6 +2476,28 @@ ENDSEC;
         assert!(matches!(error, MeshError::UnsupportedFormat(_)));
     }
 
+    #[test]
+    fn step_points_are_read_as_cad_programs_write_them() {
+        // Units in an entity of several types, comments, a bracket in a name
+        // and a point in the parameters of a surface.
+        let text = "ISO-10303-21;\nDATA;\n/* CARTESIAN_POINT('no',(9.,9.,9.)); it's a comment */\n#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n/* first */ #2=CARTESIAN_POINT('p(1)',(1.,2.,3.E0));\n#3=CARTESIAN_POINT('uv',(0.5,0.25));\n#4=CARTESIAN_POINT('CARTESIAN_POINT; #9',(4.,5.,6.));\nENDSEC;\n";
+        let expected = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        assert_eq!(read_step_points(text).unwrap(), expected);
+        assert_eq!(read_step_brep_points(text).unwrap().points, expected);
+        for bad in [
+            "#1=CARTESIAN_POINT('',(1.,2.,3.,4.));",
+            "#1=CARTESIAN_POINT('');",
+            "#1=CARTESIAN_POINT;",
+            "#1=CARTESIAN_POINT('',(1.,x,3.));",
+        ] {
+            let error = read_step_points(bad).unwrap_err();
+            assert!(
+                matches!(error, MeshError::InvalidInput(_)),
+                "{bad}: {error}"
+            );
+        }
+    }
+
     // --- Gmsh 4.1 ---
 
     const GMSH_41_SINGLE_TET: &str = r#"$MeshFormat
@@ -2375,6 +2544,28 @@ $EndElements
             ]
         );
         assert_eq!(mesh.tets, [[0, 1, 2, 3]]);
+    }
+
+    #[test]
+    fn gmsh_41_parameters_stand_behind_each_position() {
+        // Two nodes on a surface, each with x y z u v on its own line, as
+        // the format says, and one on a curve with x y z u.
+        let text = "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n3 4 1 4\n2 1 1 2\n1\n2\n0 0 0 0.1 0.2\n1 0 0 0.3 0.4\n1 1 1 1\n3\n0 1 0 0.5\n0 1 1 1\n4\n0 0 1\n$EndNodes\n$Elements\n1 1 1 1\n3 1 4 1\n1 1 2 3 4\n$EndElements\n";
+        let mesh = read_gmsh41(text).expect("parametric nodes should parse");
+        assert_eq!(
+            mesh.nodes,
+            [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+        );
+    }
+
+    #[test]
+    fn gmsh_41_with_a_huge_node_count_is_an_error() {
+        let count = usize::MAX;
+        let text = format!(
+            "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n1 {count} 1 {count}\n3 1 0 {count}\n1\n$EndNodes\n"
+        );
+        let error = read_gmsh41(&text).unwrap_err();
+        assert!(matches!(error, MeshError::InvalidInput(_)), "{error}");
     }
 
     #[test]
@@ -2860,6 +3051,106 @@ $EndElements
             .map(|&tri| step_fixture_tri_area(&result.mesh, tri))
             .sum();
         assert!((area - 3.0).abs() < 1e-12, "area {area}");
+    }
+
+    #[test]
+    fn step_brep_mesh_with_units_and_comments_is_the_same() {
+        let text = step_fixture_square(true);
+        let plain = read_step_brep_mesh(&text).unwrap();
+        let with_units = text.replace(
+            "DATA;\n",
+            "DATA;\n/* it's in mm; really */\n#900=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#901=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#900))REPRESENTATION_CONTEXT('a (b','3D'));\n",
+        );
+        assert_ne!(text, with_units);
+        assert_eq!(read_step_brep_mesh(&with_units).unwrap(), plain);
+    }
+
+    #[test]
+    fn step_brep_mesh_skips_a_face_with_a_curved_edge() {
+        let straight = step_fixture_square(true);
+        let first = straight.find("= LINE(").unwrap();
+        let mut curved = straight.clone();
+        curved.replace_range(first..first + 7, "= CIRCLE(");
+        let result = read_step_brep_mesh_detailed(&curved).unwrap();
+        assert_eq!((result.skipped_faces, result.mesh.tris.len()), (1, 0));
+        // A line that also lies on a surface is still a line.
+        let id = straight[..first].rfind('#').unwrap();
+        let line = straight[id..first].trim();
+        let wrapped = straight
+            .replace(&format!("{line},.T."), "#950,.T.")
+            .replace(
+                "ENDSEC;",
+                &format!("#950=SURFACE_CURVE('',{line},(),.CURVE_3D.);\nENDSEC;"),
+            );
+        assert!(wrapped.contains("#950,.T."));
+        assert_eq!(
+            read_step_brep_mesh_detailed(&wrapped)
+                .unwrap()
+                .skipped_faces,
+            0
+        );
+    }
+
+    #[test]
+    fn step_brep_mesh_without_a_normal_follows_the_bound() {
+        let text = step_fixture_square(true);
+        let up = |text: &str| {
+            let mesh = read_step_brep_mesh(text).unwrap();
+            let [a, b, c] = mesh.tris[0].map(|node| mesh.nodes[node]);
+            step_cross(step_sub(b, a), step_sub(c, a))[2] > 0.0
+        };
+        let start = text.find("AXIS2_PLACEMENT_3D('',").unwrap();
+        let end = start + text[start..].find(';').unwrap();
+        let first = text[start..end].split(',').nth(1).unwrap();
+        let mut bare = text.clone();
+        bare.replace_range(start..end, &format!("AXIS2_PLACEMENT_3D('',{first},$,$)"));
+        assert!(up(&bare));
+        let bound = bare.find("FACE_OUTER_BOUND").unwrap();
+        let sense = bound + bare[bound..].find(".T.").unwrap();
+        bare.replace_range(sense..sense + 3, ".F.");
+        assert!(!up(&bare));
+    }
+
+    #[test]
+    fn step_brep_mesh_keeps_a_corner_on_a_straight_side() {
+        // The neighbour below has a corner in the middle of the shared side.
+        let mut builder = StepFixtureBuilder::new();
+        let plane = builder.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let loops: [&[Point]; 3] = [
+            &[
+                [0., 0., 0.],
+                [1., 0., 0.],
+                [2., 0., 0.],
+                [2., 1., 0.],
+                [0., 1., 0.],
+            ],
+            &[[0., -1., 0.], [1., -1., 0.], [1., 0., 0.], [0., 0., 0.]],
+            &[[1., -1., 0.], [2., -1., 0.], [2., 0., 0.], [1., 0., 0.]],
+        ];
+        for corners in loops {
+            let loop_id = builder.edge_loop(corners);
+            let bound = builder.bound(loop_id, true);
+            builder.face(plane, &[bound], true);
+        }
+        let mesh = read_step_brep_mesh(&builder.finish()).unwrap();
+        let area: f64 = mesh
+            .tris
+            .iter()
+            .map(|&t| step_fixture_tri_area(&mesh, t))
+            .sum();
+        assert!((area - 4.0).abs() < 1e-12, "area {area}");
+        // Only the seven outer sides belong to one triangle; the inner ones
+        // are run through once each way.
+        let sides: Vec<[usize; 2]> = mesh
+            .tris
+            .iter()
+            .flat_map(|t| (0..3).map(|i| [t[i], t[(i + 1) % 3]]))
+            .collect();
+        let open = sides
+            .iter()
+            .filter(|[a, b]| !sides.contains(&[*b, *a]))
+            .count();
+        assert_eq!(open, 7);
     }
 
     #[test]

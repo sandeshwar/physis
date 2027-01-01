@@ -19,6 +19,15 @@ impl Point {
         norm(sub(self.position, other.position)) <= tol
             && dot(self.normal, other.normal) > 1. - 1e-12
     }
+
+    // Whether this part of one solid stays in the other one after they move apart at
+    // another point, and by `tol` more.
+    fn still_inside(&self, way: &Self, tol: f64, a: &Pose, b: &Pose) -> Result<bool, String> {
+        let shift = scale(way.normal, way.depth + tol);
+        let half = scale(self.normal, 0.5 * self.depth);
+        Ok(b.contains(add(sub(self.position, half), shift))?
+            || a.contains(sub(add(self.position, half), shift))?)
+    }
 }
 
 struct Face {
@@ -217,6 +226,14 @@ impl<'a> Pose<'a> {
         })
     }
 
+    fn contains(&self, point: V) -> Result<bool, String> {
+        if (0..3).any(|k| point[k] < self.low[k] || self.high[k] < point[k]) {
+            return Ok(false);
+        }
+        let inside = unrotate(self.body.orientation, sub(point, self.body.position));
+        self.solid.mesh.contains(inside)
+    }
+
     // The triangles that come closer than `near` to a box, from left to right.
     fn triangles(&self, [from, to]: [V; 2], near: f64) -> Vec<Triangle> {
         let mut triangles = Vec::new();
@@ -413,8 +430,13 @@ impl Patch<'_> {
 // Keep simultaneous contacts on the nearest separating features. A corner
 // can have several independent normals, and a flat support can have several
 // lever arms. Repeated triangles must not weight one corner more heavily.
+//
+// Out of a convex solid, the shortest way frees the other one completely. In a hollow it
+// need not: one corner can just touch one side of it while another one is deep in the
+// next side. So deeper features are kept there until `free` has looked at them.
 struct Manifold {
     tol: f64,
+    convex: bool,
     minimum: f64,
     // With the number of the triangle pair that found it.
     hits: Vec<(usize, Point)>,
@@ -423,18 +445,45 @@ struct Manifold {
 
 impl Manifold {
     fn accepts(&self, depth: f64) -> bool {
-        depth >= -self.tol && depth <= self.minimum + self.tol
+        depth >= -self.tol && (!self.convex || depth <= self.minimum + self.tol)
     }
     fn push(&mut self, mut p: Point) {
         p.depth = p.depth.max(0.);
         if p.depth < self.minimum {
             self.minimum = p.depth;
-            self.hits
-                .retain(|(_, q)| q.depth <= self.minimum + self.tol);
+            if self.convex {
+                self.hits
+                    .retain(|(_, q)| q.depth <= self.minimum + self.tol);
+            }
         }
         if !self.hits.iter().any(|(_, q)| q.repeats(&p, self.tol)) {
             self.hits.push((self.pair, p));
         }
+    }
+
+    // Keep the nearest features, and those that are still inside after the solids have
+    // moved apart at any of the nearer ones.
+    fn free(self, a: &Pose, b: &Pose) -> Result<Vec<(usize, Point)>, String> {
+        let mut left = self.hits;
+        let mut kept: Vec<(usize, Point)> = Vec::new();
+        while !left.is_empty() {
+            let nearest = left.iter().map(|(_, p)| p.depth).fold(f64::MAX, f64::min);
+            let (next, deeper): (Vec<_>, Vec<_>) = left
+                .into_iter()
+                .partition(|(_, p)| p.depth <= nearest + self.tol);
+            left = Vec::new();
+            for hit in deeper {
+                let mut held = true;
+                for (_, way) in &next {
+                    held = held && hit.1.still_inside(way, self.tol, a, b)?;
+                }
+                if held {
+                    left.push(hit);
+                }
+            }
+            kept.extend(next);
+        }
+        Ok(kept)
     }
 }
 
@@ -487,21 +536,25 @@ fn around(triangles: &[Triangle]) -> [V; 2] {
     [low, high]
 }
 
-// Features that are up to `reach` apart also count once the solids touch.
+// Features that are up to `reach` apart also count once the solids touch. They touch
+// if they are not more than `graze` apart.
 pub(super) fn contacts(
     solids: &[Arc<Solid>; 2],
     a: &Body,
     b: &Body,
     reach: f64,
+    graze: f64,
 ) -> Result<Vec<Point>, String> {
     let a = Pose::new(&solids[0], a)?;
     let b = Pose::new(&solids[1], b)?;
-    let tol = 128. * f64::EPSILON * a.solid.span.max(b.solid.span);
+    let tol = (128. * f64::EPSILON * a.solid.span.max(b.solid.span)).max(graze);
     // Bracket the hit to machine precision. Group nearby witnesses only
     // after establishing a true boundary intersection. Otherwise a tiny
     // residual tilt from a previous impact can select just one end of a
     // line of simultaneous contacts on the next bounce.
-    let near = (tol * 1024.).max(reach);
+    let near = (128. * 1024. * f64::EPSILON * a.solid.span.max(b.solid.span))
+        .max(tol)
+        .max(reach);
     let mut intersecting = false;
     let mut first = 0;
     // Only triangles near the other solid can touch it, and of those only the ones
@@ -545,6 +598,7 @@ pub(super) fn contacts(
         let (u, v) = (a.patch(&ours[i]), b.patch(&others[j]));
         let set = sets.entry(place).or_insert_with(|| Manifold {
             tol: near,
+            convex: a.solid.convex[u.face.shell] && b.solid.convex[v.face.shell],
             minimum: f64::INFINITY,
             hits: Vec::new(),
             pair,
@@ -554,7 +608,14 @@ pub(super) fn contacts(
         v.vertices_against(&u, -1., set);
         u.edges_against(&v, set);
     }
-    let mut hits: Vec<_> = sets.into_values().flat_map(|set| set.hits).collect();
+    let mut hits = Vec::new();
+    for set in sets.into_values() {
+        hits.extend(if set.convex {
+            set.hits
+        } else {
+            set.free(&a, &b)?
+        });
+    }
     hits.sort_by_key(|(pair, _)| *pair);
     let mut points: Vec<Point> = Vec::with_capacity(hits.len());
     for (_, point) in hits {

@@ -1205,7 +1205,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "hdpe".to_string(),
             name: "HDPE".to_string(),
             class: MaterialClass::Polymer,
-            revision: 2,
+            revision: 3,
             source: "Typical high-density polyethylene values from polymer handbooks such as Callister and Rethwisch typical polymer data and Ashby and Jones, Engineering Materials".to_string(),
             properties: vec![
                 prop("density", 950.0, "kg/m^3", 20.0, 0.0),
@@ -1214,6 +1214,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 0.45, "W/(m*K)", 0.05, 0.0),
                 prop("specific_heat", 1900.0, "J/(kg*K)", 100.0, 0.0),
                 measured("tensile_strength", 27.5e6, "Pa", 12.5e6, "15 to 40 MPa across grades (Professional Plastics, Mechanical Properties of Plastic Materials); 24 MPa for unfilled HDPE (MakeItFrom) lies inside"),
+                measured("fracture_energy", 13.5e3, "J/m^2", 6.5e3, "Critical J-integral, which is the energy to start a crack: 7 to above 20 kJ/m^2 in earlier studies and 8.4 kJ/m^2 for PE100 pipe (Dallali and others, Engineering Failure Analysis 131, 105834, 2022); about 30 kJ/m^2 was found for a tough grade"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 350.0,
@@ -1221,6 +1222,28 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             max_pressure_pa: 1.0e8,
             constitutive: "linear_elastic_isotropic".to_string(),
             notes: "Short-term room-temperature stiffness only; HDPE is viscoelastic, creeps under sustained load, and softens well below its melting range around 400 K, which sets the conservative upper bound. Molecular weight and crystallinity shift the modulus noticeably.".to_string(),
+        },
+        MaterialRecord {
+            id: "epoxy_adhesive".to_string(),
+            name: "Epoxy adhesive".to_string(),
+            class: MaterialClass::Polymer,
+            revision: 1,
+            source: "Araldite 2015, a toughened two-part epoxy paste: Viana and others, Frattura ed Integrita Strutturale 48, 286 (2019), Table 1, and the Huntsman datasheet of Araldite 2015-1 (July 2018)".to_string(),
+            properties: vec![
+                measured("density", 1400.0, "kg/m^3", 50.0, "Huntsman datasheet of Araldite 2015-1, specific gravity 1.4 when mixed; spread is the rounding"),
+                measured("youngs_modulus", 1.85e9, "Pa", 0.25e9, "Viana and others 2019, Table 1, 1.85 GPa with a deviation of 0.21 GPa; the spread also covers the 1.6 GPa of the Huntsman datasheet"),
+                measured("poisson_ratio", 0.33, "-", 0.03, "Viana and others 2019, Table 1, from the manufacturer without a spread; the spread here is an estimate"),
+                measured_over("thermal_conductivity", 0.345, "W/(m*K)", 0.175, "Epoxy resins in general, 0.17 to 0.52 W/(m K) (NETZSCH, thermal properties of polymers); not measured for this adhesive", (233.0, 323.0)),
+                measured_over("specific_heat", 1885.0, "J/(kg*K)", 215.0, "Epoxy resins in general, 1670 to 2100 J/(kg K) (NETZSCH, thermal properties of polymers); not measured for this adhesive", (233.0, 323.0)),
+                measured("tensile_strength", 26.3e6, "Pa", 4.7e6, "21.6 MPa (Viana and others 2019, Table 1) to 31 MPa (Huntsman datasheet, ISO 527, cured 16 h at 40 C)"),
+                measured("fracture_energy", 430.0, "J/m^2", 20.0, "Viana and others 2019, Table 1, opening mode, double cantilever beams with a layer of 0.2 mm; thicker layers of a toughened adhesive usually take more"),
+            ],
+            min_temp_k: 233.0,
+            max_temp_k: 323.0,
+            min_pressure_pa: 0.0,
+            max_pressure_pa: 1.0e8,
+            constitutive: "linear_elastic_isotropic".to_string(),
+            notes: "One product stands for its class; epoxies differ widely. Strength is that of the adhesive itself. A joint can let go earlier where the surfaces were not cleaned and roughened, above all on plastics. It starts to yield at about 13 MPa, and loses half of its shear strength by 333 to 353 K, hence the upper bound.".to_string(),
         },
         MaterialRecord {
             id: "polycarbonate".to_string(),
@@ -1292,7 +1315,13 @@ mod tests {
     ];
 
     /// Records that got their toughness or fracture energy later.
-    const TOUGHNESS_ADDED: [&str; 4] = ["concrete_c30", "clay_brick", "pmma", "polycarbonate"];
+    const TOUGHNESS_ADDED: [&str; 5] = [
+        "concrete_c30",
+        "clay_brick",
+        "pmma",
+        "polycarbonate",
+        "hdpe",
+    ];
 
     #[test]
     fn every_builtin_value_has_a_spread_and_a_source() {
@@ -1330,12 +1359,13 @@ mod tests {
             "stainless_steel_304",
             "copper_c110",
             "hdpe",
+            "epoxy_adhesive",
         ];
         for record in builtin_library() {
-            // Concrete is described by the energy of a crack instead.
+            // These are described by the energy of a crack instead.
             assert_eq!(
                 record.property("fracture_energy").is_some(),
-                record.id == "concrete_c30"
+                ["concrete_c30", "hdpe", "epoxy_adhesive"].contains(&record.id.as_str())
             );
             if matches!(record.class, MaterialClass::Liquid | MaterialClass::Gas) {
                 continue;
@@ -1434,7 +1464,7 @@ mod tests {
     #[test]
     fn every_class_is_present_in_builtin_library() {
         let library = builtin_library();
-        assert_eq!(library.len(), 20);
+        assert_eq!(library.len(), 21);
         let all_classes = [
             MaterialClass::Metal,
             MaterialClass::Concrete,
@@ -1473,6 +1503,8 @@ mod tests {
                 .any(|property| MECHANICAL_LIMITS.contains(&property.name.as_str()));
             let expected = match extended {
                 _ if TOUGHNESS_ADDED.contains(&record.id.as_str()) => 3,
+                // It came with its strength.
+                _ if record.id == "epoxy_adhesive" => 1,
                 true => 2,
                 false => 1,
             };
@@ -1484,9 +1516,9 @@ mod tests {
     }
 
     #[test]
-    fn builtin_library_has_twenty_records_including_new_additions() {
+    fn builtin_library_has_all_records_including_later_additions() {
         let library = builtin_library();
-        assert_eq!(library.len(), 20);
+        assert_eq!(library.len(), 21);
         for id in [
             "stainless_steel_304",
             "titanium_ti6al4v",

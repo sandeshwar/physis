@@ -425,7 +425,7 @@ pub fn parse_npy(bytes: &[u8]) -> Result<(Vec<usize>, Vec<f64>), FormatError> {
             data.len(),
             header.shape,
             expected,
-            expected * 8
+            expected.saturating_mul(8)
         )));
     }
     let mut values = Vec::with_capacity(expected);
@@ -783,7 +783,7 @@ pub fn read_netcdf_classic(path: &Path) -> Result<Vec<FieldData>, FormatError> {
                         "variable {name:?} ndims {ndims_raw} exceeds the supported range"
                     ))
                 })?;
-                let mut dim_ids = Vec::with_capacity(ndims);
+                let mut dim_ids = Vec::new();
                 for _ in 0..ndims {
                     let id_raw = cur.read_i32_be("variable dimid")?;
                     if id_raw < 0 {
@@ -1884,5 +1884,20 @@ mod tests {
         assert!(text.contains("x_dim_4"), "{text}");
         assert!(text.contains("y_dim_3"), "{text}");
         assert!(text.contains("z_dim_5"), "{text}");
+    }
+
+    #[test]
+    fn a_numpy_shape_too_large_for_memory_is_an_error() {
+        let dict = format!(
+            "{{'descr': '<f8', 'fortran_order': False, 'shape': ({},), }}",
+            usize::MAX
+        );
+        let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+        bytes.extend_from_slice(&(dict.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(dict.as_bytes());
+        assert!(matches!(
+            parse_npy(&bytes),
+            Err(FormatError::InvalidInput(_))
+        ));
     }
 }

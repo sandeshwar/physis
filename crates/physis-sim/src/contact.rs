@@ -56,6 +56,11 @@ mod slider;
 mod solver;
 mod surface;
 
+/// In less than this, in seconds, what holds rods and pins together on the way is left to
+/// the end of a step. To close a gap it would divide by the time, and turn the rounding
+/// error of a position into a speed.
+const SHORTEST_FLIGHT: f64 = 1e-8;
+
 pub use event::{ContactEvent, ContactPoint, SurfaceLaw};
 pub use inertia::InertiaTensor;
 pub use link::DistanceLink;
@@ -447,8 +452,14 @@ impl World {
     /// solver otherwise moves only pairs that touched before, so a heavy body can
     /// push a light one into the floor or a third body, where it is found only in
     /// the next step. This costs one more search for pairs in each internal step.
-    /// It has no effect in worlds with links, sliders or pins, where sweeps alone
-    /// often cannot undo what it finds.
+    ///
+    /// Bodies less than 1 nm apart then count as touching, because those that were
+    /// just moved apart are left with a gap of rounding errors. A heavy body that
+    /// rests on a light one could otherwise miss the push that stops both.
+    ///
+    /// Worlds with pins also need [`World::set_direct_solve`] for this, since sweeps
+    /// alone often cannot undo what it finds there. It has no effect in worlds with
+    /// links or sliders.
     pub fn set_overlap_recheck(&mut self, enabled: bool) {
         self.recheck = enabled;
     }

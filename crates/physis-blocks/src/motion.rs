@@ -6,6 +6,7 @@
 //! reports what each contact did, which gives the list of hits and the energy
 //! record.
 
+mod bending;
 mod breaking;
 mod hinges;
 
@@ -18,10 +19,12 @@ use physis_sim::contact::{
     Body, ContactEvent, ContactPoint, InertiaTensor, PairMaterial, SolverSettings, World,
 };
 
+use self::bending::Verdict;
 pub(crate) use self::breaking::Split;
 use self::breaking::Window;
+use crate::drag::{Drag, Flow};
 use crate::overlap::overlap;
-use crate::report::{Break, Hit, Load, UsedValue};
+use crate::report::{Bend, Break, Hit, Load, UsedValue};
 use crate::solids::{Solids, Strength};
 use crate::surfaces::Surfaces;
 use crate::vector::{
@@ -84,6 +87,8 @@ pub(crate) struct Ledger {
     pub lost_in_hits: f64,
     pub lost_in_contact: f64,
     pub lost_in_breaks: f64,
+    pub lost_in_bends: f64,
+    pub lost_to_air: f64,
 }
 
 /// An object as the solver sees it.
@@ -100,6 +105,8 @@ struct Mover {
     /// Corners of the collision surface around the balance point; `None` for a
     /// ball.
     corners: Option<Vec<Vector>>,
+    /// `None` if the drag of the air is not known.
+    drag: Option<Drag>,
     top_speed: f64,
     touched: bool,
     at_rest: bool,
@@ -120,7 +127,7 @@ struct Mover {
 }
 
 impl Mover {
-    fn new(object: Object) -> Result<(Self, Body), BlockError> {
+    fn new(object: Object, air: Option<Flow>) -> Result<(Self, Body), BlockError> {
         let mass = object.mass();
         let inertia = object.inertia();
         let (tensor, corners, reach, body) = match object.collision_mesh()? {
@@ -144,6 +151,7 @@ impl Mover {
             ball_inertia: inertia[0],
             reach,
             corners,
+            drag: air.and_then(|flow| Drag::new(&object, flow)),
             top_speed: 0.0,
             touched: false,
             at_rest: false,
@@ -153,6 +161,7 @@ impl Mover {
             strength: Strength {
                 pieces: Vec::new(),
                 layers: Vec::new(),
+                kinks: Vec::new(),
                 moduli: Vec::new(),
                 poissons: Vec::new(),
                 glue_moduli: Vec::new(),
@@ -211,12 +220,16 @@ pub(crate) struct Motion {
     /// Speed at which a perfect bounce would rise that high.
     rest_speed: f64,
     pub time: f64,
+    air: Option<Flow>,
+    /// The time up to which the air has slowed the objects.
+    slowed: f64,
     pub ledger: Ledger,
     pub hits: Vec<Hit>,
     pub breaks: Vec<Break>,
+    pub bends: Vec<Bend>,
     pub loads: Vec<Load>,
-    /// The object that broke in the last step.
-    broke: Option<Split>,
+    /// What broke or bent in the last step.
+    broke: Vec<Split>,
     /// What hangs from what.
     hinges: Vec<hinges::Swivel>,
     /// When two bodies last touched.
@@ -232,6 +245,7 @@ impl Motion {
         ground: Option<MaterialRecord>,
         surfaces: Surfaces,
         rebound_height: f64,
+        air: Option<Flow>,
     ) -> Self {
         let mut world = World::new(gravity);
         world.set_mesh_plane_corners(true);
@@ -256,11 +270,14 @@ impl Motion {
             rebound_height,
             rest_speed: (2.0 * pull * rebound_height).sqrt(),
             time: 0.0,
+            air,
+            slowed: 0.0,
             ledger: Ledger::default(),
             hits: Vec::new(),
             breaks: Vec::new(),
+            bends: Vec::new(),
             loads: Vec::new(),
-            broke: None,
+            broke: Vec::new(),
             hinges: Vec::new(),
             touching: BTreeMap::new(),
             hurried: 0,
@@ -270,7 +287,7 @@ impl Motion {
     /// Put an object at its starting state, whose position is that of its
     /// balance point.
     pub fn add(&mut self, object: &Object, state: &State) -> Result<(), BlockError> {
-        let (mut mover, mut body) = Mover::new(object.clone())?;
+        let (mut mover, mut body) = Mover::new(object.clone(), self.air)?;
         body.position = state.position;
         body.velocity = state.velocity;
         body.angular_velocity = state.spin;
@@ -323,6 +340,11 @@ impl Motion {
         &self.world.bodies()[self.first_body() + index]
     }
 
+    /// Where an object's own coordinates are now.
+    pub fn place(&self, index: usize) -> Place {
+        frame(self.body(index), self.movers[index].balance)
+    }
+
     /// The object of this body, or `None` for the floor.
     fn mover_of(&self, body: usize) -> Option<usize> {
         body.checked_sub(self.first_body())
@@ -361,15 +383,22 @@ impl Motion {
         self.kinetic() + self.potential()
     }
 
-    /// Move on until `end`, or until something breaks. On an error everything
+    /// Move on until `end`, or until something breaks or bends. On an error everything
     /// stays where it was when the missing value was needed.
     pub fn advance(&mut self, end: f64) -> Result<Option<Split>, BlockError> {
+        if let Some(split) = self.broke.pop() {
+            return Ok(Some(split));
+        }
         while self.time < end {
             if self.all_at_rest() {
                 break;
             }
             let left = end - self.time;
-            let step = match self.step(self.step_length().min(left), false) {
+            let step = self.step_length().min(left);
+            // Half before and half after a step makes the error of taking turns
+            // with the solver shrink with the square of the step.
+            self.slow_down(self.time + 0.5 * step);
+            let step = match self.step(step, false) {
                 Err(BlockError::Solver(_)) if left <= CRUMB => break,
                 result => result?,
             };
@@ -377,12 +406,41 @@ impl Motion {
             // The last few steps of a long run may be too short to register.
             let stuck = step > 0.0 && next <= self.time;
             self.time = if stuck { end } else { next };
-            if let Some(split) = self.broke.take() {
+            self.slow_down(self.time);
+            if let Some(split) = self.broke.pop() {
                 return Ok(Some(split));
             }
         }
         self.time = end;
         Ok(None)
+    }
+
+    /// Whether the drag of the air on an object is worked out.
+    pub fn drag(&self, index: usize) -> Option<&Drag> {
+        let free = self.hinges_on(index) == 0;
+        self.movers[index].drag.as_ref().filter(|_| free)
+    }
+
+    /// Let the air slow the objects until this time, if it has not already.
+    fn slow_down(&mut self, until: f64) {
+        let seconds = until - self.slowed;
+        if seconds <= 0.0 {
+            return;
+        }
+        self.slowed = until;
+        for index in 0..self.movers.len() {
+            let Some(drag) = self.drag(index).filter(|_| !self.movers[index].at_rest) else {
+                continue;
+            };
+            let velocity = self.body(index).velocity;
+            let left = drag.slowed(norm(velocity), seconds);
+            let body = self.first_body() + index;
+            if let Some(body) = self.world.body_mut(body) {
+                body.velocity = scale(velocity, left);
+            }
+            self.ledger.lost_to_air +=
+                0.5 * self.movers[index].mass * dot(velocity, velocity) * (1.0 - left * left);
+        }
     }
 
     fn step_length(&self) -> f64 {
@@ -457,7 +515,7 @@ impl Motion {
                 }
             };
             let touched = events.len();
-            events.extend(world.pin_pushes().iter().map(hinges::as_contact));
+            events.extend(world.pin_pushes().iter().filter_map(hinges::as_contact));
             let stats = world.solver_stats();
             let fastest = events
                 .iter()
@@ -564,6 +622,7 @@ impl Motion {
                     force: None,
                     duration: None,
                     dented: false,
+                    dent: None,
                     energy_lost: event.energy_lost,
                 };
                 hits.push((index, hit));
@@ -573,14 +632,17 @@ impl Motion {
             }
         }
 
-        if let Some(failed) = self.judge_hits(&world, &events, touched, &mut hits, step) {
-            if let Some(wait) = self.approach(&failed) {
+        if let Some(verdict) = self.judge_hits(&world, &events, touched, &mut hits, step) {
+            if let Some(wait) = self.approach(verdict.time()) {
                 // What touches already is hit at the end of every step, however
                 // short. So each further try is at most half as long.
                 let wait = if again { wait.min(0.5 * step) } else { wait };
                 return self.step(wait, true);
             }
-            self.break_in_hit(&failed, &events, hits);
+            match verdict {
+                Verdict::Breaks(failed) => self.break_in_hit(&failed, &events, hits),
+                Verdict::Bends(bends) => self.bend_in_hit(bends, &events, hits),
+            }
             return Ok(0.0);
         }
         let places: Vec<Place> = (0..self.movers.len())
@@ -614,9 +676,18 @@ impl Motion {
         for value in used {
             self.surfaces.note(value);
         }
-        if let Some(failed) = failed {
-            self.split(&failed, None, 0.0);
-            return Ok(step);
+        match failed {
+            Some(Verdict::Breaks(failed)) => {
+                self.split(&failed, None, 0.0);
+                return Ok(step);
+            }
+            Some(Verdict::Bends(bends)) => {
+                for bend in &bends {
+                    self.bend(bend, None);
+                }
+                return Ok(step);
+            }
+            None => {}
         }
         for index in 0..self.movers.len() {
             if !self.movers[index].at_rest
@@ -1202,7 +1273,7 @@ mod tests {
         let surfaces = Surfaces::new(library.pairs.clone());
         let ground = library.materials.get(&floor.material).unwrap().clone();
         let gravity = [0.0, 0.0, -9.81];
-        let mut motion = Motion::new(gravity, Some(floor), Some(ground), surfaces, 1e-3);
+        let mut motion = Motion::new(gravity, Some(floor), Some(ground), surfaces, 1e-3, None);
         for k in 0..3 {
             let ball = Shape::Sphere { radius: 0.1 };
             let ball = Piece::new(ball, "structural_steel", &library).unwrap();

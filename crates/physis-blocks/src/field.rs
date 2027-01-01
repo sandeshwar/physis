@@ -9,6 +9,8 @@
 //! side carries half of the heat that the layer holds. Its narrow edge does not
 //! touch the air.
 
+pub(crate) mod touching;
+
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
@@ -218,6 +220,34 @@ impl Grid {
         axes.iter().copied().filter(on_edge).collect()
     }
 
+    /// Split a face of a cell into spots of equal area: that area, and the middle
+    /// of each in the coordinates of the piece.
+    fn spots(
+        &self,
+        cell: [usize; 3],
+        axis: usize,
+        upper: bool,
+    ) -> (f64, impl Iterator<Item = Vector>) {
+        let area = self.area(cell, axis, upper) / (SPLIT * SPLIT) as f64;
+        let spots = (0..SPLIT * SPLIT).map(move |part| {
+            let mut at = [0.0; 3];
+            at[axis] = self.edges[axis][cell[axis] + usize::from(upper)];
+            let others = (0..3).filter(|&other| other != axis);
+            for (other, index) in others.zip([part / SPLIT, part % SPLIT]) {
+                let share = (index as f64 + 0.5) / SPLIT as f64;
+                let [low, high] = [0, 1].map(|end| self.edges[other][cell[other] + end]);
+                at[other] = if self.round && other == 0 {
+                    // Rings of equal area.
+                    (low * low + share * (high * high - low * low)).sqrt()
+                } else {
+                    low + share * (high - low)
+                };
+            }
+            self.point(at)
+        });
+        (area, spots)
+    }
+
     /// From the piece's own coordinates to those of the grid.
     fn coordinates(&self, point: Vector) -> Vector {
         if self.round {
@@ -291,6 +321,9 @@ pub(crate) struct Field {
     reference_k: f64,
     /// Heat per kelvin of each cell.
     capacities: Vec<f64>,
+    /// Conductivity of each piece, and the heat transfer to the air.
+    conductivities: Vec<f64>,
+    transfer: Option<f64>,
     /// Pairs of cells and the heat flow between them per kelvin.
     links: Vec<(usize, usize, f64)>,
     /// Heat flow per kelvin from each cell to the air.
@@ -312,21 +345,35 @@ pub(crate) struct Setup<'a> {
     pub air: Option<(f64, f64)>,
 }
 
-impl Field {
-    pub fn new(setup: &Setup<'_>) -> Self {
-        let mut grids = Vec::new();
-        let mut count = 0;
-        for part in setup.object.parts() {
+/// The cells of each piece.
+fn grids(object: &Object) -> Vec<Grid> {
+    let mut count = 0;
+    let parts = object.parts().iter();
+    parts
+        .map(|part| {
             let grid = Grid::new(part.piece.shape(), count);
             count += grid.len();
-            grids.push(grid);
-        }
+            grid
+        })
+        .collect()
+}
+
+impl Field {
+    pub fn new(setup: &Setup<'_>) -> Self {
+        let grids = grids(setup.object);
+        let count = grids.iter().map(Grid::len).sum();
         let reference_k = setup.air.map_or(setup.start_k[0], |(kelvin, _)| kelvin);
         let mut field = Self {
             cells: Vec::with_capacity(count),
             start: Vec::new(),
             reference_k,
             capacities: Vec::with_capacity(count),
+            conductivities: setup
+                .pieces
+                .iter()
+                .map(|values| values.conductivity)
+                .collect(),
+            transfer: setup.air.map(|(_, transfer)| transfer),
             links: Vec::new(),
             exposed: vec![0.0; count],
             time: 0.0,
@@ -473,23 +520,9 @@ impl Field {
             *covered
                 .entry((near, inner_axis, inner_upper))
                 .or_insert(0.0) += whole;
-            let others: Vec<usize> = (0..3).filter(|&axis| axis != inner_axis).collect();
-            let area = whole / (SPLIT * SPLIT) as f64;
-            for part in 0..SPLIT * SPLIT {
-                let mut at = [0.0; 3];
-                at[inner_axis] =
-                    grid.edges[inner_axis][cell[inner_axis] + usize::from(inner_upper)];
-                for (&axis, index) in others.iter().zip([part / SPLIT, part % SPLIT]) {
-                    let share = (index as f64 + 0.5) / SPLIT as f64;
-                    let [low, high] = [0, 1].map(|end| grid.edges[axis][cell[axis] + end]);
-                    at[axis] = if grid.round && axis == 0 {
-                        // Rings of equal area.
-                        (low * low + share * (high * high - low * low)).sqrt()
-                    } else {
-                        low + share * (high - low)
-                    };
-                }
-                let there = opposite(grid.point(at));
+            let (area, spots) = grid.spots(cell, inner_axis, inner_upper);
+            for spot in spots {
+                let there = opposite(spot);
                 let far = self.grids[outer].number(there);
                 let total = resistance(inner, cell, inner_axis)
                     + layer.thickness / glue.conductivity

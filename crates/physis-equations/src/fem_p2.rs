@@ -932,4 +932,39 @@ mod tests {
             Err(FemP2Error::DimensionMismatch)
         );
     }
+
+    #[test]
+    fn a_quadratic_field_is_exact_on_a_crooked_mesh() {
+        // Each node is pushed off its place, so no element is a copy of
+        // another and no error can cancel between them.
+        let mut mesh = unit_cube_tet_mesh(3);
+        for (index, node) in mesh.nodes.iter_mut().enumerate() {
+            for (axis, x) in node.iter_mut().enumerate() {
+                *x += 0.04 * ((7 * index + 3 * axis) as f64).sin();
+            }
+        }
+        let exact = |p: [f64; 3]| {
+            1.0 + p[0] - 2.0 * p[1] + 3.0 * p[0] * p[0] - p[1] * p[2] + 0.5 * p[2] * p[2]
+        };
+        // -div(2 grad u) = -2 (6 + 1)
+        let count = mesh.nodes.len();
+        let outer = |index: usize| {
+            let (i, j, k) = (index % 4, index / 4 % 4, index / 16);
+            [i, j, k].iter().any(|&n| n == 0 || n == 3)
+        };
+        let inner: Vec<[f64; 3]> = (0..count)
+            .filter(|&index| !outer(index))
+            .map(|index| mesh.nodes[index])
+            .collect();
+        let (solution, p2_mesh) = solve_poisson_p2(
+            &mesh,
+            |_| 2.0,
+            |_| -14.0,
+            |p| (!inner.contains(&p)).then(|| exact(p)),
+        )
+        .unwrap();
+        for (&p, &u) in p2_mesh.nodes.iter().zip(&solution) {
+            assert!((u - exact(p)).abs() < 1e-10, "{p:?}: {u} {}", exact(p));
+        }
+    }
 }

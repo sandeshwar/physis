@@ -23,6 +23,12 @@ const SWEEPS_BEFORE_SETTLING: usize = 1_024;
 /// Pairs that are moved apart by less than this, in metres, are not reported.
 const UNNOTICED: f64 = 1e-9;
 
+/// Bodies this close, in metres, touch if the solver looks for new overlaps. What was
+/// just moved apart is left with a gap of rounding errors. Without this, a body that
+/// rests on another one could miss the push that stops both, fall on while it is lifted
+/// back, and so gain energy.
+const GRAZE: f64 = 1e-9;
+
 /// Restitution formulation used when resolving impacts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RestitutionMode {
@@ -333,7 +339,7 @@ fn lowest(mesh: &crate::geometry::Mesh, body: &Body, n: V) -> V {
 }
 
 fn overlap(a: &Body, b: &Body, pair: Option<&Pair>) -> Result<Overlap, String> {
-    detect(a, b, pair, &mut Vec::new())
+    detect(a, b, pair, 0., &mut Vec::new())
 }
 
 // Where the bodies overlap most, in world coordinates, if at least one is a mesh.
@@ -354,10 +360,27 @@ fn touching(a: &Body, b: &Body, found: &Overlap, points: &[surface::Point]) -> O
     }
 }
 
+// Takes an overlap with a pinned body apart at the place where they touch. A shift alone
+// would tear the body from its pins, which then turn it back into the other one, and so on.
+// Returns whether it did.
+fn part_pinned(
+    bodies: &mut [Body],
+    pins: &pin::System<'_>,
+    [i, j]: [usize; 2],
+    found: &Overlap,
+    points: &[surface::Point],
+) -> bool {
+    found.depth > 0.
+        && (pins.holds(i) || pins.holds(j))
+        && touching(&bodies[i], &bodies[j], found, points)
+            .is_some_and(|at| pins.part(bodies, [i, j], at, found.normal, found.depth))
+}
+
 fn detect(
     a: &Body,
     b: &Body,
     pair: Option<&Pair>,
+    graze: f64,
     points: &mut Vec<surface::Point>,
 ) -> Result<Overlap, String> {
     use Shape::*;
@@ -418,10 +441,11 @@ fn detect(
         }
         _ => {
             let pair = pair.ok_or("unsupported contact pair")?;
-            if let Some(solids) = &pair.solids {
+            if pair.solids.is_some() {
+                points.clear();
                 let ((a0, a1), (b0, b1)) = (bounds_x(a)?, bounds_x(b)?);
-                if a1 >= b0 && b1 >= a0 {
-                    *points = surface::contacts(solids, a, b, 0.)?;
+                if a1 + graze >= b0 && b1 + graze >= a0 {
+                    *points = pair.contacts(a, b, 0., graze)?;
                 }
                 match points.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)) {
                     Some(p) => Overlap {
@@ -1112,6 +1136,10 @@ fn candidates<'p>(
     state: &mut State<'_>,
 ) -> Result<Vec<Contact<'p>>, String> {
     let axis = super::broad::sweep(bodies, &mut state.bounds)?;
+    let graze = if state.recheck { GRAZE } else { 0. };
+    for bounds in &mut state.bounds {
+        bounds.widen(0.5 * graze);
+    }
     let intervals = &state.bounds;
     let mut contacts = Vec::new();
     for (index, x) in intervals.iter().enumerate() {
@@ -1129,8 +1157,8 @@ fn candidates<'p>(
             let pair = pairs.get(i, j);
             let material = state.material(i, j, a, b);
             let mut points = Vec::new();
-            let Overlap { normal, depth } = detect(a, b, pair, &mut points)?;
-            if depth < 0.
+            let Overlap { normal, depth } = detect(a, b, pair, graze, &mut points)?;
+            if depth < -graze
                 && (depth < -support_slop(a, b)
                     || dot(sub(a.velocity, b.velocity), normal).abs() > 1.5 * norm(dv))
             {
@@ -1142,10 +1170,10 @@ fn candidates<'p>(
             if state.mesh_corners {
                 let reach = 0.5 * norm(dv) * h;
                 mesh_plane_corners(a, b, normal, reach, &mut points);
-                if let Some(solids) = pair.and_then(|p| p.solids.as_ref())
+                if let Some(pair) = pair.filter(|p| p.solids.is_some())
                     && !points.is_empty()
                 {
-                    points = surface::contacts(solids, a, b, reach)?;
+                    points = pair.contacts(a, b, reach, graze)?;
                     spread(&mut points, normal);
                 }
             }
@@ -1307,26 +1335,32 @@ pub(super) fn advance(
     let mut contacts = candidates(predicted, dv, h, pairs, state)?;
     let mut elapsed = h;
     let locate = state.locate_impacts;
+    let graze = if state.recheck { GRAZE } else { 0. };
+    let mut points = Vec::new();
+    let mut meet = |a: &Body, b: &Body, pair| detect(a, b, pair, graze, &mut points);
     for pair in contacts.iter().filter(|p| p.leader && locate) {
         let (a, b) = (&current[pair.i], &current[pair.j]);
         let mut upper = h;
         let mut lower = 0.;
-        let (mut x, mut y) = (a.clone(), b.clone());
-        let mut probe = |t: f64| -> Result<bool, String> {
-            if linked {
-                predict_all(predicted, t, state)?;
-                Ok(overlap(&predicted[pair.i], &predicted[pair.j], pair.pair)?.depth >= 0.)
-            } else {
-                predict(a, &mut x, gravity, t)?;
-                predict(b, &mut y, gravity, t)?;
-                Ok(overlap(&x, &y, pair.pair)?.depth >= 0.)
-            }
-        };
         // On a faceted slope, a sphere rolling under gravity can sit one
         // ulp above the triangle after projection. Bisecting that gap
         // repeatedly creates vanishing steps. Treat a slow, near-tangent
         // gap as sustained contact without warm-starting a changing normal.
-        let initial = overlap(a, b, pair.pair)?;
+        let initial = meet(a, b, pair.pair)?;
+        // Those that are left with a gap of rounding errors touch already. Waiting for
+        // them to close it would cut one step short after another.
+        let close = if initial.depth >= -graze { -graze } else { 0. };
+        let (mut x, mut y) = (a.clone(), b.clone());
+        let mut probe = |t: f64| -> Result<bool, String> {
+            if linked {
+                predict_all(predicted, t, state)?;
+                Ok(meet(&predicted[pair.i], &predicted[pair.j], pair.pair)?.depth >= close)
+            } else {
+                predict(a, &mut x, gravity, t)?;
+                predict(b, &mut y, gravity, t)?;
+                Ok(meet(&x, &y, pair.pair)?.depth >= close)
+            }
+        };
         // Use the initial normal. Rolling over an edge can rotate the end
         // normal enough to classify tangential travel as a new impact.
         let slow = dot(sub(a.velocity, b.velocity), initial.normal).abs() <= 1.5 * norm(dv);
@@ -1336,7 +1370,7 @@ pub(super) fn advance(
             _ if pair.support || slow => support_slop(a, b),
             _ => 0.,
         };
-        if initial.depth >= -slop {
+        if initial.depth >= -slop.max(graze) {
             if pair.pair.is_none_or(|p| p.solids.is_none()) {
                 continue;
             }
@@ -1613,6 +1647,8 @@ fn resolve(
     let mut pushed_into = Vec::new();
     let plain = state.links.is_empty() && state.sliders.is_empty() && pins.is_none();
     let direct = state.direct && plain;
+    // Shifts alone often cannot undo what the second look finds at a pinned body.
+    let recheck = state.recheck && (plain || (state.direct && pins.is_some()));
     let mut met = Met::default();
     // How far each pair of contacts was moved apart.
     let mut moved: HashMap<(usize, usize), f64> = HashMap::new();
@@ -1638,15 +1674,10 @@ fn resolve(
         for contact in contacts.iter_mut().filter(|p| p.leader) {
             let (i, j) = (contact.i, contact.j);
             let mut points = Vec::new();
-            let found = detect(&bodies[i], &bodies[j], contact.pair, &mut points)?;
-            // A shift alone would tear a pinned body from its pins, which then turn it
-            // back into the other one, and so on.
+            let found = detect(&bodies[i], &bodies[j], contact.pair, 0., &mut points)?;
             if state.direct
-                && found.depth > 0.
                 && let Some(pins) = &pins
-                && (pins.holds(i) || pins.holds(j))
-                && let Some(at) = touching(&bodies[i], &bodies[j], &found, &points)
-                && pins.part(bodies, [i, j], at, found.normal, found.depth)
+                && part_pinned(bodies, pins, [i, j], &found, &points)
             {
                 if state.recheck {
                     *moved.entry((i, j)).or_default() += found.depth;
@@ -1694,7 +1725,17 @@ fn resolve(
             }
         }
         for &(i, j) in &pushed_into {
-            let found = overlap(&bodies[i], &bodies[j], pairs.get(i, j))?;
+            let mut points = Vec::new();
+            let found = detect(&bodies[i], &bodies[j], pairs.get(i, j), 0., &mut points)?;
+            if state.direct
+                && let Some(pins) = &pins
+                && part_pinned(bodies, pins, [i, j], &found, &points)
+            {
+                changed |= found.depth > 1e-12;
+                sweep_correction = sweep_correction.max(found.depth);
+                penetration = penetration.max(found.depth);
+                continue;
+            }
             if direct {
                 met.note((i, j), &found, bodies);
             }
@@ -1722,7 +1763,7 @@ fn resolve(
         last_penetration = penetration;
         if !changed {
             let known = pushed_into.len();
-            if state.recheck && plain {
+            if recheck {
                 let listed: Vec<_> = contacts.iter().map(|c| (c.i, c.j)).collect();
                 overlaps(bodies, pairs, &mut state.bounds, &listed, &mut pushed_into)?;
             }

@@ -44,7 +44,10 @@ impl Parser<'_> {
                 "piece" => parser.parse_piece().map(ObjectEntry::Piece),
                 "part" => parser.parse_part("part").map(ObjectEntry::Part),
                 "connect" => parser.parse_connect().map(ObjectEntry::Connect),
-                _ => Err(parser.error_here("expected `piece`, `part`, `connect` or `let`")),
+                "hinge" => parser.parse_connect().map(ObjectEntry::Hinge),
+                _ => {
+                    Err(parser.error_here("expected `piece`, `part`, `connect`, `hinge` or `let`"))
+                }
             }
         })?;
         Ok(Block::Object(Object {
@@ -164,6 +167,7 @@ impl Parser<'_> {
         Ok(path)
     }
 
+    /// `connect A to B { ... }`; a `hinge` in an object reads the same.
     fn parse_connect(&mut self) -> Result<Connect, ParseError> {
         let start = self.bump().span.start;
         let part = self.parse_path("a piece or side")?;

@@ -1,0 +1,26 @@
+// A steel ball falls on a steel bar that lies on two blocks, and bends it for good.
+object Bar(length: 65<cm>, width: 2<cm>, thickness: 1<cm>) {
+    piece bar { shape: box(length, width, thickness), material: structural_steel }
+}
+
+object Support(size: 10<cm>) {
+    piece block { shape: box(size, size, size), material: structural_steel }
+}
+
+object Ball(radius: 5<cm>) {
+    piece ball { shape: sphere(radius), material: structural_steel }
+}
+
+scene Drop for 0.1<s> {
+    floor: concrete_c30
+    temperature: 293.15<K>
+    place left = Support { stands_at: (-30, 0, 0)<cm> }
+    place right = Support { stands_at: (30, 0, 0)<cm> }
+    place bar = Bar { stands_at: (0, 0, 10)<cm> }
+    place ball = Ball { stands_at: (0, 0, 11.1)<cm>, velocity: (0, 0, -5)<m/s> }
+    // The library has no bounce for these pairs.
+    assume restitution of structural_steel and structural_steel: 0.4
+    assume restitution of structural_steel and concrete_c30: 0.3
+    assume static_friction of structural_steel and concrete_c30: 0.5
+    assume kinetic_friction of structural_steel and concrete_c30: 0.4
+}

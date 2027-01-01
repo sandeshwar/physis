@@ -959,4 +959,42 @@ mod tests {
             Err(FemElasticP2Error::InvalidInput(_))
         ));
     }
+
+    #[test]
+    fn a_quadratic_displacement_is_exact_on_a_crooked_mesh() {
+        let mut mesh = unit_cube_tet_mesh(3);
+        for (index, node) in mesh.nodes.iter_mut().enumerate() {
+            for (axis, x) in node.iter_mut().enumerate() {
+                *x += 0.04 * ((7 * index + 3 * axis) as f64).sin();
+            }
+        }
+        let inner: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                [index % 4, index / 4 % 4, index / 16]
+                    .iter()
+                    .all(|&n| n == 1 || n == 2)
+            })
+            .map(|(_, &node)| node)
+            .collect();
+        let (lambda, mu) = (1.3, 0.7);
+        let exact = |[x, y, z]: [f64; 3]| [x * x + y * z, x * y - z * z, 2.0 * y * y + x * z];
+        // div u = 2x + x + x = 4x; laplace u = (2, -2, 4);
+        // f = -(lambda + mu) grad div u - mu laplace u.
+        let force = [-(lambda + mu) * 4.0 - 2.0 * mu, 2.0 * mu, -4.0 * mu];
+        let (solution, p2_mesh) = solve_elasticity_p2(
+            &mesh,
+            &ElasticityParams { lambda, mu },
+            |_| force,
+            |p| (!inner.contains(&p)).then(|| exact(p)),
+        )
+        .unwrap();
+        for (&p, u) in p2_mesh.nodes.iter().zip(&solution) {
+            for (a, b) in u.iter().zip(exact(p)) {
+                assert!((a - b).abs() < 1e-10, "{p:?}: {a} {b}");
+            }
+        }
+    }
 }

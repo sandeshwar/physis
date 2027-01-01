@@ -373,7 +373,7 @@
       "area": "Vector elasticity FEM",
       "evidence_level": "E2",
       "review_status": "provisional",
-      "level_scope": "E2 (bounded): P1 tetrahedral vector elasticity (-div sigma(u)=f, Voigt K_e=V_e*B^T*C*B, lumped nodal load, Dirichlet by elimination, Jacobi-PCG tol 1e-12) with manufactured-solution L2 errors 0.118/0.0644/0.0275 at n=3/4/6 (strictly decreasing), rigid translation preserved, strain energy positive under deformation and zero for rigid modes, no-Dirichlet-node singular case and invalid Lame parameters (mu<=0, lambda<-mu) rejected (fem_elastic in-module tests)",
+      "level_scope": "E2 (bounded): P1 tetrahedral vector elasticity (-div sigma(u)=f, Voigt K_e=V_e*B^T*C*B, lumped nodal load, Dirichlet by elimination, Jacobi-PCG tol 1e-12) with manufactured-solution L2 errors 0.118/0.0644/0.0275 at n=3/4/6 (strictly decreasing), rigid translation preserved, strain energy positive under deformation and zero for rigid modes, no-Dirichlet-node singular case and invalid Lame parameters (mu<=0, lambda<=-2/3 mu) rejected (fem_elastic in-module tests)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-equations/src/fem_elastic.rs"
@@ -388,7 +388,7 @@
       "area": "Quadratic (P2) finite elements",
       "evidence_level": "E2",
       "review_status": "provisional",
-      "level_scope": "E2 (bounded): P2 (10-node quadratic tetrahedral) Poisson -div(k grad u)=f by lift of a P1 TetMesh (vertices + deduplicated edge midpoints in fixed local order), barycentric shape functions Ni=Li(2Li-1), Nij=4LiLj, exact degree-2 four-point tetrahedron quadrature for the stiffness integrand, Dirichlet elimination on all P2 nodes, Jacobi-PCG tol 1e-12; manufactured L2 strictly decreasing with err2/err4=7.38 over one h halving (measured order ~3, asserted >5), P1/P2 same-quadrature error ratio 7.06 at n=4 (asserted >3), quadrature exactness to degree 2 and partition of unity asserted (fem_p2 in-module tests)",
+      "level_scope": "E2 (bounded): P2 (10-node quadratic tetrahedral) Poisson -div(k grad u)=f by lift of a P1 TetMesh (vertices + deduplicated edge midpoints in fixed local order), barycentric shape functions Ni=Li(2Li-1), Nij=4LiLj, exact degree-2 four-point tetrahedron quadrature for the stiffness integrand, Dirichlet elimination on all P2 nodes, Jacobi-PCG tol 1e-12; manufactured L2 strictly decreasing with err2/err4=7.38 over one h halving (measured order ~3, asserted >5), P1/P2 same-quadrature error ratio 7.06 at n=4 (asserted >3), quadrature exactness to degree 2 and partition of unity asserted, and a quadratic field reproduced to 1e-10 on a mesh of crooked elements (fem_p2 in-module tests)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-equations/src/fem_p2.rs"
@@ -448,7 +448,7 @@
       "area": "P2 vector elasticity FEM",
       "evidence_level": "E2",
       "review_status": "provisional",
-      "level_scope": "E2 (bounded): P2 (10-node quadratic tet) vector elasticity -div sigma(u)=f on the P1 lift (fem_elastic_p2: barycentric P2 shapes, degree-2 quadrature exact for stiffness, 30x30 Ke, Dirichlet per component on all P2 nodes, Jacobi-PCG 1e-12); manufactured L2 0.0954/0.0275/0.0120 at n=2/3/4 (ratio 7.95), P1-lifted comparison 6.63, rigid translation/rotation preserved (fem_elastic_p2 in-module tests)",
+      "level_scope": "E2 (bounded): P2 (10-node quadratic tet) vector elasticity -div sigma(u)=f on the P1 lift (fem_elastic_p2: barycentric P2 shapes, degree-2 quadrature exact for stiffness, 30x30 Ke, Dirichlet per component on all P2 nodes, Jacobi-PCG 1e-12); manufactured L2 0.0954/0.0275/0.0120 at n=2/3/4 (ratio 7.95), P1-lifted comparison 6.63, rigid translation/rotation preserved, and a quadratic field reproduced to 1e-10 on a mesh of crooked elements (fem_elastic_p2 in-module tests)",
       "formulation_doc": "docs/numerics.md",
       "tests": [
         "crates/physis-equations/src/fem_elastic_p2.rs"

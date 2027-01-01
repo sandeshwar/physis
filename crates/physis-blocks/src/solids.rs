@@ -3,6 +3,7 @@
 
 use physis_materials::{MaterialClass, MaterialRecord};
 
+use crate::object::Layer;
 use crate::press::Resistance;
 use crate::report::{Origin, UsedValue};
 use crate::{BlockError, invalid};
@@ -51,6 +52,8 @@ pub(crate) struct Strength {
     pub pieces: Vec<Result<Limits, BlockError>>,
     /// Tensile strength of each layer of glue, or why it is not known.
     pub layers: Vec<Result<UsedValue, BlockError>>,
+    /// Whether the layer is a place where a metal is bent, and not glue.
+    pub kinks: Vec<bool>,
     /// Young's modulus of each piece in Pa, if known.
     pub moduli: Vec<Option<f64>>,
     /// Poisson's ratio of each piece, if known.
@@ -215,8 +218,18 @@ impl Solids {
         })
     }
 
+    /// What a layer carries: glue until it breaks, and a kink until it bends on.
+    pub fn layer(&self, layer: &Layer, kelvin: f64) -> Result<UsedValue, BlockError> {
+        let material = layer.piece.material();
+        if layer.kink {
+            self.limits(material, kelvin).map(|limits| limits.bending)
+        } else {
+            self.glue(material, kelvin)
+        }
+    }
+
     /// What a layer of glue carries when it is pulled.
-    pub fn glue(&self, material: &MaterialRecord, kelvin: f64) -> Result<UsedValue, BlockError> {
+    fn glue(&self, material: &MaterialRecord, kelvin: f64) -> Result<UsedValue, BlockError> {
         self.value(material, "tensile_strength", Some(kelvin))
     }
 

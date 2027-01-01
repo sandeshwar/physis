@@ -379,15 +379,19 @@ fn effects_are_left_out_only_when_they_are_small() {
         ball
     };
     let heavy = ball(0.05, STEEL);
-    let drag = "drag and lift of the air";
+    let lift = "lift and buoyancy of the air";
     assert!(matches!(
-        treatment(&heavy, drag),
+        treatment(&heavy, lift),
         Treatment::Negligible { .. }
     ));
     let light = ball(0.005, "hdpe");
     assert!(matches!(
-        treatment(&light, drag),
+        treatment(&light, lift),
         Treatment::NotAvailable(_)
+    ));
+    assert!(matches!(
+        treatment(&light, "drag of the air"),
+        Treatment::Computed(_)
     ));
     assert!(matches!(
         treatment(&heavy, "heat exchange with the air"),

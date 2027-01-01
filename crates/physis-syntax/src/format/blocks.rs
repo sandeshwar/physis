@@ -2,7 +2,7 @@
 
 use super::{INDENT, write_argument, write_expr, write_string};
 use crate::ast::Binding;
-use crate::ast::blocks::{Block, Let, ObjectEntry, PartDecl, SceneEntry};
+use crate::ast::blocks::{Block, Connect, Let, ObjectEntry, PartDecl, SceneEntry};
 
 pub(super) fn format_block(out: &mut String, block: &Block) {
     match block {
@@ -26,13 +26,8 @@ pub(super) fn format_block(out: &mut String, block: &Block) {
                     write_braces(out, &piece.entries);
                 }
                 ObjectEntry::Part(part) => write_part(out, "part ", part),
-                ObjectEntry::Connect(connect) => {
-                    out.push_str("connect ");
-                    out.push_str(&connect.part.join("."));
-                    out.push_str(" to ");
-                    out.push_str(&connect.base.join("."));
-                    write_braces(out, &connect.entries);
-                }
+                ObjectEntry::Connect(connect) => write_connect(out, "connect ", connect),
+                ObjectEntry::Hinge(hinge) => write_connect(out, "hinge ", hinge),
             });
         }
         Block::Scene(scene) => {
@@ -107,6 +102,14 @@ fn write_braces(out: &mut String, entries: &[Binding]) {
     out.push_str(" { ");
     write_list(out, entries, write_binding);
     out.push_str(" }");
+}
+
+fn write_connect(out: &mut String, word: &str, connect: &Connect) {
+    out.push_str(word);
+    out.push_str(&connect.part.join("."));
+    out.push_str(" to ");
+    out.push_str(&connect.base.join("."));
+    write_braces(out, &connect.entries);
 }
 
 fn write_let(out: &mut String, entry: &Let) {

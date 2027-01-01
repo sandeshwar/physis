@@ -51,7 +51,7 @@ box of the nodes, or `None` for an empty buffer.
 | Wavefront OBJ | `io::read_obj` | `TriMesh` (surface) | `v` vertices and `f` faces only; face tokens may be plain or slash forms (`v`, `v/vt`, `v/vt/vn`, `v//vn`) and only the vertex part is used; polygons are fan-triangulated; indices are 1-based with negative relative indices understood; every other line (comments, `vt`, `vn`, groups, materials) is ignored. Extra vertex components (e.g. a homogeneous `w`) are ignored. |
 | STL | `io::read_stl` | `TriMesh` (surface) | ASCII and binary forms are auto-detected (binary: 80-byte header, little-endian `u32` triangle count at offset 80, 50 bytes per triangle; a size-matching binary file wins even if the header starts with `solid`). Vertices are welded by exact coordinate bits in both forms, so shared corners become shared nodes. Surface only — no volume is inferred. |
 | Gmsh 2.2 and 4.1 ASCII | `io::read_gmsh`, `io::read_gmsh41`, routed by `io::read_gmsh_any` | `TetMesh` (volume) | **Type-4 tetrahedra only.** 2.2 keeps type-4 elements and ignores type 15 (point); the 4.1 reader takes the entity-blocked Nodes/Elements sections, ASCII only (file type 0) — binary 4.1 (file type 1) is `UnsupportedFormat`. Any other version, a missing `$MeshFormat` section, or any non-4/15 element type is `UnsupportedFormat`. Arbitrary node ids are remapped to 0-based positions in listed order and every element reference is validated. |
-| STEP (ISO 10303-21 text) | `io::read_step_points` (all points); `io::read_step_brep_points` (brep walker) | `Vec<Point>`; `StepBrepPoints` | **Point collection only, not a STEP geometry kernel.** `read_step_points` reads every `CARTESIAN_POINT` coordinate triple in file order. `read_step_brep_points` walks MANIFOLD_SOLID_BREP entities and collects the `CARTESIAN_POINT`s reachable from them, listing entity types outside its known walker set. Neither evaluates surfaces, curves, placements or units; planar-face meshing of `PLANE` `ADVANCED_FACE` entities is a separate library API (`read_step_brep_mesh*`, below), while curved faces/holes are skipped-and-counted. A file with no `CARTESIAN_POINT` at all is `UnsupportedFormat` with a message stating that full STEP brep evaluation is unsupported. |
+| STEP (ISO 10303-21 text) | `io::read_step_points` (all points); `io::read_step_brep_points` (brep walker) | `Vec<Point>`; `StepBrepPoints` | **Point collection only, not a STEP geometry kernel.** `read_step_points` reads every `CARTESIAN_POINT` in space in file order (points of one or two coordinates lie in the parameters of a curve or surface and are left out). `read_step_brep_points` walks MANIFOLD_SOLID_BREP entities and collects the `CARTESIAN_POINT`s reachable from them, listing entity types outside its known walker set. Neither evaluates surfaces, curves, placements or units; planar-face meshing of `PLANE` `ADVANCED_FACE` entities is a separate library API (`read_step_brep_mesh*`, below), while curved faces/holes are skipped-and-counted. A file with no `CARTESIAN_POINT` at all is `UnsupportedFormat` with a message stating that full STEP brep evaluation is unsupported. |
 
 Crucially, OBJ and STL readers produce *surfaces*. Turning a surface
 into a volume mesh (closing it, tetrahedralising its interior) is not
@@ -385,9 +385,10 @@ usable outer bound are triangulated (ear-clipping handles concave planar
 loops; shared `CARTESIAN_POINT` coordinates deduplicate to one node;      
 face sense flips normals as recorded). **Skip accounting:** every other    
 face is skipped and counted in `skipped_faces` — faces with holes         
-(more than one bound) are skipped, never meshed wrong; curved and other   
+(more than one bound) or with an edge that is not a `LINE` are skipped,
+never meshed wrong; curved and other
 non-planar surface faces are skipped and their surface entity type names  
-are recorded sorted-unique in `unsupported_surfaces` (hole/misalignment/  
+are recorded sorted-unique in `unsupported_surfaces` (hole/edge/misalignment/
 resolution skips are counted in `skipped_faces` only). This is brep      
 **subset** meshing over the existing entity walker, not STEP geometry      
 evaluation: no trimming curves, holes, curved-surface triangulation or    

@@ -1004,6 +1004,80 @@ fn a_foot_does_not_sink_in_while_another_one_stands() {
 }
 
 #[test]
+fn a_shallow_contact_in_a_hollow_does_not_hide_a_deep_one() {
+    // The sides of a flat trough rise by 1 in 5. One lower edge of a box just touches the
+    // left side, and the other one is 0.5 mm deep in the right side.
+    const SLOPE: f64 = 0.2;
+    let trough = [[-1., -0.2], [1., -0.2], [1., SLOPE], [0., 0.], [-1., SLOPE]];
+    let (corners, faces) = prism(&trough, &[[0, 1, 3], [1, 2, 3], [0, 3, 4]]);
+    let longer = corners
+        .into_iter()
+        .map(|[x, y, z]| [x, 4. * y, z])
+        .collect();
+    let outline = [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]];
+    let (corners, box_faces) = prism(&outline, &[[0, 1, 2], [0, 2, 3]]);
+    let mut world = World::new([0.; 3]);
+    world.add(Body::mesh(Mesh::new(longer, faces).unwrap()));
+    let mut body = Body::moving_mesh(Mesh::new(corners, box_faces).unwrap(), 1.);
+    let aside = 5e-4 / (2. * SLOPE);
+    body.position = [aside, 0., 0.1 + SLOPE * (0.1 - aside) - 1e-10];
+    world.add(body);
+    world.step(1e-6).unwrap();
+    assert!(world.solver_stats().position_converged);
+    for x in [-0.1, 0.1] {
+        let [x, _, z] = world.bodies()[1].world_point([x, 0., -0.1]);
+        let gap = z - SLOPE * x.abs();
+        assert!(gap > -1e-9, "{gap} m at {x}");
+    }
+}
+
+/// Balls on a floor, each a little above the last one.
+fn stacked(masses: &[f64], gap: f64) -> World {
+    let mut world = World::new([0., 0., -9.81]);
+    world.set_overlap_recheck(true);
+    // A heavy ball on a light one takes many sweeps.
+    let settings = SolverSettings {
+        velocity_sweeps: Some(10_000),
+        ..Default::default()
+    };
+    world.set_solver_settings(settings).unwrap();
+    world.add(Body::plane([0., 0., 1.], 0.));
+    for (k, &mass) in masses.iter().enumerate() {
+        let height = 0.1 + k as f64 * (0.2 + gap);
+        world.add(Body::sphere([0., 0., height], 0.1, mass));
+    }
+    world
+}
+
+#[test]
+fn a_gap_of_rounding_errors_does_not_hide_a_support() {
+    // All balls fall alike, so the gap between them stays during the step. Only the
+    // push of the floor tells that the heavy one rests as well.
+    let mut world = stacked(&[1., 100.], 3e-13);
+    world.step(1e-3).unwrap();
+    for body in &world.bodies()[1..] {
+        assert!(body.velocity[2].abs() < 1e-9, "{:?}", body.velocity);
+    }
+    // One that is clearly above goes on falling.
+    let mut world = stacked(&[1., 100.], 1e-4);
+    world.step(1e-3).unwrap();
+    let speed = world.bodies()[2].velocity[2];
+    assert!((speed + 9.81e-3).abs() < 1e-12, "{speed}");
+}
+
+#[test]
+fn a_gap_of_rounding_errors_does_not_cut_a_step_short() {
+    let steps = |gap: f64| {
+        let mut world = stacked(&[1.], 0.);
+        world.body_mut(1).unwrap().position[2] += gap;
+        world.step(1e-3).unwrap().substeps
+    };
+    assert_eq!(steps(5e-10), 1);
+    // From here it lands on the way.
+    assert!(steps(1e-6) > 1);
+}
+
+#[test]
 fn pairs_that_move_apart_by_themselves_are_reported_when_they_are_parted() {
     for (recheck, speed) in [(true, 1.), (true, -1.), (false, 1.)] {
         let mut world = World::new([0.; 3]);
@@ -1063,4 +1137,62 @@ fn a_hinged_body_is_turned_out_of_another_one_at_once() {
     assert!((-1e-11..1e-6).contains(&height), "{height}");
     assert!(stats.position_converged);
     assert!(stats.position_sweeps < 10, "{}", stats.position_sweeps);
+}
+
+#[test]
+fn a_hinged_body_does_not_end_up_in_a_third_one() {
+    // A bar on a hinge lies 1 mm deep in a fixed ball under its far end. The ball above
+    // that end is free, and only 0.2 mm away.
+    const RADIUS: f64 = 0.02;
+    let half = [0.5, 0.02, 0.02];
+    let outline = [
+        [-half[0], -half[2]],
+        [half[0], -half[2]],
+        [half[0], half[2]],
+        [-half[0], half[2]],
+    ];
+    let (corners, faces) = prism(&outline, &[[0, 1, 2], [0, 2, 3]]);
+    let bar = Mesh::new(corners, faces).unwrap();
+    let depths = |recheck: bool| {
+        let mut world = World::new([0.; 3]);
+        let bar = world.add(Body::uniform_mesh(bar.clone(), 1.).unwrap());
+        let far = 0.45;
+        let low = world.add(Body::sphere(
+            [far, 0., -half[2] - RADIUS + 1e-3],
+            RADIUS,
+            0.,
+        ));
+        let high = world.add(Body::sphere(
+            [far, 0., half[2] + RADIUS + 2e-4],
+            RADIUS,
+            0.1,
+        ));
+        let hinge = [-half[0], 0., 0.];
+        let post = world.add(Body::sphere([-1., 0., 0.], RADIUS, 0.));
+        world
+            .add_hinge(post, bar, hinge, [0., 1., 0.], 0.02)
+            .unwrap();
+        world.set_direct_solve(true);
+        world.set_overlap_recheck(recheck);
+        world.step(1e-6).unwrap();
+        // The balls touch the flat sides of the bar.
+        [low, high].map(|ball| {
+            let bodies = world.bodies();
+            let [w, x, y, z] = bodies[bar].orientation;
+            let up = [
+                2. * (x * z + w * y),
+                2. * (y * z - w * x),
+                1. - 2. * (x * x + y * y),
+            ];
+            let away: f64 = (0..3)
+                .map(|k| (bodies[ball].position[k] - bodies[bar].position[k]) * up[k])
+                .sum();
+            half[2] + RADIUS - away.abs()
+        })
+    };
+    // Moved out of one ball, it ends up in the other.
+    let [low, high] = depths(false);
+    assert!(low.max(high) > 1e-4, "{low}, {high}");
+    let [low, high] = depths(true);
+    assert!(low < 1e-9 && high < 1e-9, "{low}, {high}");
 }

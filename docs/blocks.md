@@ -1,11 +1,11 @@
 # Building blocks
 
 You say what a thing is made of and its shape. How it falls, bounces, slides,
-tumbles, cools and breaks follows from that. The plan is in
+tumbles, cools, bends and breaks follows from that. The plan is in
 [ADR 0017](adr/0017-building-blocks.md). This page covers what works today:
 pieces glued into objects, and several objects that hit each other and one floor,
-in still surroundings. Objects can turn on hinges, and glue and long pieces can
-break. You can write them in
+in still surroundings. Objects and parts of them can turn on hinges, air slows what
+flies, metal bars bend for good, and glue and long pieces can break. You can write them in
 [`.phys` files](#in-a-phys-file) or use the Rust library, `physis-blocks`. Both
 give the same result.
 
@@ -57,8 +57,8 @@ the glue. An object can be glued into a larger one, and its pieces are then call
 `hammer/head` and `hammer/handle`. `Spot::shifted` and `Joint::turned` move and
 turn a part.
 
-The library has no epoxy. The example uses the record for acrylic (PMMA), which
-is what acrylic glue sets to.
+The example uses the record for acrylic (PMMA), which is what acrylic glue sets to.
+The library also has an epoxy, `epoxy_adhesive`.
 
 A hammer with a warm head that falls onto a steel block, with a full report, and
 then a cold one from greater heights until its glue gives way:
@@ -98,6 +98,9 @@ The starter set is in [`examples/blocks`](../examples/blocks):
 | `hammer.phys` | `Hammer`, `Block`; a warm hammer falls onto a block, the same as in the Rust example below |
 | `table.phys` | `Table` with four legs; it stands |
 | `cup.phys` | `Cup` with a handle; it falls 1 m and breaks |
+| `chest.phys` | `Chest` with a lid on a hinge; the lid falls shut |
+| `bend.phys` | A steel ball bends a steel bar that lies on two blocks |
+| `warm.phys` | A warm steel block cools on a wooden coaster, in air |
 | `pendulum.phys` | `Bar`; the hammer swings on a hinge and breaks a standing concrete bar |
 | `kitchen.phys` | Imports the cup and the table; `Rest` puts one on the other, and in `Slide` the cup slides off and breaks |
 
@@ -119,10 +122,11 @@ bounce are assumed.
 | `Piece` | A shape filled with one solid material from the `Library`; its mass and inertia |
 | `Glue`, `Spot`, `Joint` | A layer with a material and thickness, a place on a flat side, and how two of them meet |
 | `Object` | One or more pieces that move as one; its mass, balance point and inertia |
+| `Swivel` | How a part hangs on a hinge inside an object: two spots, the gap between them, a pin and how far it is open |
 | `State` | Position, velocity, spin, orientation and temperature |
 | `Surroundings` | Gravity, one flat `Floor` with a material and any slope, and `Air` |
 | `Hinge` | Place, direction and length of a pin that an object turns on |
-| `Scene` | Objects in their surroundings; `add`, `hinge`, `advance`, `state_of`, `temperature_in`, `energy`, `breaks`, `loads`, `report` |
+| `Scene` | Objects in their surroundings; `add`, `hinge`, `advance`, `state_of`, `temperature_in`, `energy`, `breaks`, `bends`, `loads`, `report` |
 | `Tolerances` | How large an effect may be and still be left out: 1 mm of bounce, 0.1 K, 1 % |
 
 All quantities are in SI units.
@@ -176,6 +180,38 @@ its end would have to slide back against the friction. The bar then stops dead, 
 the report lists the hit with a restitution of 0. The same is done where shards wedge
 each other so that no motion has the measured bounce, even in the shortest step.
 
+A hinge can also belong to an object. `Object::hang`, or `hinge` inside an `object` in a
+`.phys` file, hangs a part on it, such as the lid of a chest. Mass, balance point and
+inertia are those of the whole, as it is built. In a scene each hinged part moves as an
+object of its own, called `chest/lid`. It gives exactly the same motion as two objects
+that you hinge by hand.
+
+## How drag works
+
+If the scene has air, it slows every solid ball, box and cylinder that flies freely. The
+drag follows from speed, size and shape, by a formula that was fitted to measurements on
+balls, disks and regular solids (Haider and Levenspiel 1989, as given by
+[El Hasadi and Padding](https://arxiv.org/abs/2308.05272)). It is an average over the ways in
+which the object can face, so a plate that falls edge first is slowed too much, and a flat
+one too little. Density and viscosity are those of `dry_air` in the library. The energy is
+listed as `lost to the air`.
+
+Tubes, shards, objects of several pieces and everything on a hinge are not slowed. The
+report then says whether drag could have passed 1 % of the weight. Above a Reynolds number
+of 200,000, such as a 10 cm ball at 30 m/s, the drag of a smooth ball can suddenly drop,
+which the formula does not know. The report points that out.
+
+## How bending works
+
+A metal bar bends for good where the load on a whole section passes what it carries when
+all of it yields: 1.5 times the load at which a flat bar starts to yield, and 1.7 times for
+a round one. It goes on bending there until the load falls below that again. The bend is a
+sharp kink in an otherwise straight bar, and `lost_in_bends` is the energy that it took.
+Everything after that uses the bent shape: contacts, mass, heat and later loads.
+
+A dent limits the force of a hit, and the report gives its depth, which is what stays after the
+elastic part has sprung back. The shape itself keeps no dent.
+
 ## How breaking works
 
 **Force of a hit.** The solver gives an impulse, not a force. Both shapes are
@@ -197,7 +233,7 @@ hit. Contacts that last are averaged over 0.05 s and treated as a steady load.
 | Glue | Pull, bending, shear and twist of the layer | The combined stress (von Mises) reaches its tensile strength |
 | Concrete, wood, plastic, glass | Bars: pieces at least twice as long as thick, tubes too | Pull and bending together, or twist, reach the strength |
 | The same materials | Walls of tubes and shards, where something hits them | Stretching and bending of the wall together reach the strength |
-| Metal | Bars and walls | It never breaks. The report gives its load as a part of the yield strength |
+| Metal | Bars and walls | It never breaks. Bars [bend](#how-bending-works), and for walls the report gives the load as a part of the yield strength |
 
 **Energy of a crack.** Reaching the strength only starts a crack. To go through, it
 needs energy: the area times the material's `fracture_energy`, or `K²(1 − ν²)/E`
@@ -250,14 +286,23 @@ the cells, to the air, and through the glue, which is a resistance between the t
 sides. The pieces can start at different temperatures (`Scene::set_temperature`),
 and then exchange heat without any air too.
 
+Heat also passes between objects whose flat sides lie on each other, if you give a
+`contact_conductance` for the two materials, in W/(m² K). It depends on how rough the
+sides are and how hard they are pressed together, so the library has no values. Where the
+sides overlap, heat flows through half of each of the two cells that face each other and
+through the gap, and no air reaches them. All objects that touch are solved together, so
+what one loses the others gain. While anything moves, the touching area is found anew
+every 0.02 s. The floor has no temperature and takes no heat.
+
 Conductivity and specific heat are taken halfway between the lowest and highest
 temperature at the start, air included.
 
 ## The report
 
-- **Energy:** motion and height, what each hit took, what sliding and breaking
-  took, and heat given to the air. Anything that does not add up is printed as `unexplained`.
-- **Hits:** speed, impulse, estimated peak force and duration.
+- **Energy:** motion and height, what each hit took, what sliding, breaking, bending and
+  the air took, and heat given to the air. Anything that does not add up is printed as `unexplained`.
+- **Hits:** speed, impulse, estimated peak force and duration, and the depth of a dent.
+- **Bends:** which bar, when, where, by what angle, and the energy.
 - **Breaks and loads:** what broke, when and where, and the highest load of
   everything that did not.
 - **Hinges:** the highest force on each, averaged over 0.05 s and without hits.
@@ -320,29 +365,47 @@ large. The tests below cover that by comparing with formulas.
 | A bar that hits the floor beside its lowest point | wedges if the friction is above the tangent of its angle, and bounces otherwise |
 | A door on a heavy frame that hits a stop | comes back with the measured part of its speed, to 1 % |
 | The hammer, the breaking cup and the swinging hammer from `.phys` files, against the same objects in Rust | identical |
+| A bar on two legs under a weight, near the load at which a whole section yields | bends above it, not below |
+| A bar that bends in flight | momentum and spin kept to rounding |
+| A lid hinged inside an object, against two objects hinged by hand | identical |
+| Terminal speed of a plastic ball, against the standard drag curve | 10 % in drag |
+| A cube that falls through air, against `V tanh(g t / V)` | 1 % |
+| Steel against plastic without a gap: temperature in both, against the series for thick bodies | 1 K of 40 K |
+| Two well-conducting blocks with a gap: exponential exchange | 0.5 K of 100 K |
 
-These are checks against theory, not against experiments.
+### Compared with experiments
 
-Beyond the tests, 180 random scenes with two to four boxes, balls and hammers ran
-for 3 s each. All finished, and at most 0.005 % of the energy was unexplained. In 500
-more it was at most 0.02 %.
+These use published measurements that were not used to build the model:
 
-Of 64 random scenes with one or two falling objects of concrete, wood, plastic and
-steel, 39 broke something, 264 times in all. All finished, mass was kept to rounding,
-no break added energy, and at most 0.01 % of the energy was unexplained.
+| Experiment | Measured | Here |
+| --- | --- | --- |
+| How fast a row of dominoes falls, as a multiple of √(gH), at a gap of 0.54 of the height | 1.1 (McLachlan and others 1983) and 1.5 ([Larham 2008](https://arxiv.org/abs/0803.2898)) | 1.2 |
+| Load at which a plain concrete beam breaks | [Yilmaz and others 2014](https://ijce.iust.ac.ir/article-1-917-en.pdf) | about three quarters of it |
+| Glass balls that graze each other and slide | [Foerster and others 1994](https://grainflowresearch.mae.cornell.edu/impact/data/Impact%20Results.html) | agrees |
+| Glass balls that hit each other steeply | they come back sideways with 0.44 of their sliding speed | they only stop sliding |
 
-Another 64 scenes with two or three falling objects had tubes in them: hollow bars,
-rings and open cups. 60 finished their 1.5 s, half of them in 2.1 s or less and the slowest
-in 87 s. Four were too slow and were stopped after two and a half minutes or more, and
-none stopped by itself. In the 63 that gave numbers, 43 broke something, 550 times in
-all, mass was kept to rounding, and at most 0.01 % of the energy was unexplained.
+The friction of the dominoes is the one that
+[van Leeuwen](https://arxiv.org/abs/physics/0401018) gives. The two measured speeds differ more
+from each other than from this model. The
+beam breaks too early because the library's strength is for concrete pulled apart, and a
+bent beam holds more. Rigid balls cannot bounce sideways. No break after a hit has been
+compared with an experiment yet.
 
-In 2,400 scenes a steel ball of 2 or 7 kg fell on a small oak board that leaned on the
-floor like a strut. All finished, and at most 0.003 % of the energy was unexplained.
+### Random scenes
 
-Of 64 scenes with chains of up to three hinged bars and a flying ball, 62 finished 2 s,
-and two were stopped after 50 s. 29 broke something, 192 times in all. No hinge was
-lost, mass was kept to rounding, and at most 0.04 % of the energy was unexplained.
+286 random scenes ran with the current version: 62 with up to four boxes, balls and bars, 112
+with tubes, rings and cups, and 112 with chains of hinged bars and a flying ball. Objects
+break in many of them. Each one was checked all through for objects that overlap:
+
+| Scenes | Deepest overlap | Unexplained energy, at most | Stopped as too slow |
+| --- | --- | --- | --- |
+| Boxes, balls and bars | 0.04 mm | 0.01 % | none of 62 |
+| Tubes, rings and cups | 0.15 mm, between shards | 0.003 % | 19 of 112 |
+| Hinged bars | none found | 0.013 % | 4 of 112 |
+
+Each was to cover 1.5 or 2 s and was stopped after 30 to 50 s of computing. None failed, and mass was
+kept to rounding. Earlier versions of the solver also passed 2,400 scenes in which a steel ball falls
+on a small board that leans on the floor; the tests repeat the hardest of them.
 
 Half the time step and half the segment length change the force that breaks a
 concrete or brick bar by at most 4 %.
@@ -357,10 +420,17 @@ concrete or brick bar by at most 4 %.
   crack energies are uncertain by 20 to 90 %, and the report does not show what that
   changes. A concrete bar of 60 × 2 × 2 cm dropped from half a metre breaks 7 to 12
   times, depending on how far it leans.
-- **Oak and HDPE have no crack energy** in the library, so they still break too
-  easily and into too many parts, unless you assume a value.
-- Metals bend for good instead of breaking, and neither that nor a dent changes the
-  shape. Pieces less than twice as long as thick, and balls, never break.
+- **Oak has no crack energy** in the library, so it still breaks too easily and into
+  too many parts, unless you assume a value. Published values are for cracks along the
+  grain, and a bar breaks across it. Across the grain,
+  [18 kJ/m² was measured for teak and 32 for spruce](https://repository.naturalis.nl/document/551094).
+- **Bending is simple.** Metal does not get harder as it bends, nor stronger in fast hits. It
+  does not tear, stretch or stay twisted, and walls of tubes keep their shape. An object on
+  several hinges does not bend. A steady load that is too high lets a bar sink in steps, more
+  slowly than in reality, though it ends in the right place. The angle
+  depends on the order of the contacts by about 5 %.
+- A dent does not change the shape. Pieces less than twice as long as thick, and balls, never
+  break.
 - **Cracks in walls are simple.** They run straight along or around the wall and
   through all of it. Real ones branch and turn, so the shape and number of the shards
   is rough. Whether a wall cracks at all is more certain. Parts less than four
@@ -381,8 +451,7 @@ concrete or brick bar by at most 4 %.
   cannot be glued, and a chain of pieces cannot close into a ring.
 - **Hinges are ideal.** They turn without friction, weigh nothing, never break and
   have no end stop of their own. The report gives the force, so you can compare it with
-  what a real one carries. They join objects in a scene, not pieces inside one
-  object, and cannot hold balls. A swing that moves an object by less than 1 mm in half
+  what a real one carries. They cannot hold balls. A swing that moves an object by less than 1 mm in half
   a second counts as stopped.
 - One endless flat floor.
 - **How a table's weight divides over its legs is not known.** Rigid pieces cannot
@@ -392,19 +461,22 @@ concrete or brick bar by at most 4 %.
   and the slowest 6 s, for 3 s of motion. An object that shatters into 10 to 40
   parts mostly takes 5 to 40 s for 1.5 s. Shards of a tube that fall into 80 or more
   parts take many minutes, because there are many contacts, and the smallest shard,
-  which spins fastest, sets the time step for all. The cup that falls 1 m takes 1 s, and
-  the one that slides off the table 7 s, because it falls into 7 parts.
+  which spins fastest, sets the time step for all. How long it takes is a matter of luck: the
+  cup that slides off the table mostly takes 4 to 15 s, but the example 42 s, and one start
+  in twenty more than 200 s. The cup that falls 1 m takes 1 s.
 - **Pushing objects apart can add a little energy.** In a heap the solver can find an
-  overlap of a few tenths of a millimetre late, and undoing it lifts something. The run
-  lists what it has not taken back yet as `unexplained`. That was at most 0.04 % in the
+  overlap of up to 0.15 mm late, and undoing it lifts something. The run
+  lists what it has not taken back yet as `unexplained`. That was at most 0.013 % in the
   scenes above.
 - A heavy object on a very light one, or a heap of fragments, is hard to solve. It can
   be slow, and would stop the run if the solver could not settle it. That did not happen
   in the scenes above.
-- No drag or lift from the air. The report says when they pass 1 % of the weight.
-- Heat flows through glue, but not between objects that touch, nor into the floor
-  or from the narrow edge of the glue to the air. Hits do not warm anything; the
-  report estimates by how much they would.
+- **Drag is an average** over all directions, for single solid pieces only. It does not turn
+  them, and there is no lift, no buoyancy and no wind. The report says when those that are
+  left out may pass 1 % of the weight.
+- Heat between objects needs flat sides and a value from you. None flows into the floor, through
+  the line on which a cylinder lies, or from the narrow edge of glue to the air. Hits do not
+  warm anything; the report estimates by how much they would.
 - A cylinder or tube touches the floor with 64 flat faces. It therefore slows down too
   soon when it rolls: at 1 m/s, a cylinder of 3 cm radius loses more than half its energy of
   motion in 2 s. Balls roll exactly, and never stop on a level floor, because there is no

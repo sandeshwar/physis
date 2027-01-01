@@ -71,6 +71,8 @@ pub enum ObjectEntry {
     Piece(PieceDecl),
     Part(PartDecl),
     Connect(Connect),
+    /// `hinge lid.bottom to back.top { gap: 1<mm>, axis: (1, 0, 0), length: 30<cm> }`
+    Hinge(Connect),
 }
 
 /// `piece head { shape: box(10<cm>, 3<cm>, 3<cm>), material: structural_steel }`
@@ -102,7 +104,8 @@ impl PartialEq for PartDecl {
     }
 }
 
-/// `connect head.bottom to handle.top { glue: pmma, thickness: 0.2<mm> }`
+/// `connect head.bottom to handle.top { glue: pmma, thickness: 0.2<mm> }`, or a
+/// hinge between two parts of an object.
 #[derive(Debug, Clone)]
 pub struct Connect {
     /// The new part, with its side last.

@@ -1,4 +1,4 @@
-//! Friction and bounce between two materials: published values first, then
+//! Friction, bounce and heat flow between two materials: published values first, then
 //! those the user assumed, and otherwise an error.
 
 use physis_materials::MaterialError;
@@ -89,6 +89,19 @@ impl Surfaces {
         self.choose(a, b, PairProperty::Restitution, known)
     }
 
+    /// Whether heat can pass between any two materials.
+    pub fn conducts(&self) -> bool {
+        let property = PairProperty::ContactConductance;
+        self.assumed.iter().any(|known| known.property == property)
+    }
+
+    /// How well heat gets from one material into the other, if that is known.
+    pub fn conductance(&self, a: &str, b: &str) -> Option<UsedValue> {
+        let property = PairProperty::ContactConductance;
+        let known = self.choose(a, b, property, self.pairs.require(a, b, property));
+        known.ok().filter(|known| known.value > 0.0)
+    }
+
     fn choose(
         &self,
         a: &str,
@@ -117,7 +130,7 @@ impl Surfaces {
             name: property.as_str().to_string(),
             value,
             spread,
-            unit: "-".to_string(),
+            unit: property.unit().to_string(),
             origin,
         })
     }

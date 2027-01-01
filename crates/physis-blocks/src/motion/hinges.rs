@@ -34,10 +34,11 @@ pub(super) struct Swivel {
     most: (f64, f64),
 }
 
-/// What a pin did, written as a contact that neither slides nor bounces.
-pub(super) fn as_contact(push: &PinPush) -> ContactEvent {
+/// What a pin did, written as a contact that neither slides nor bounces. `None` for
+/// a push so weak that its square vanishes: it has no direction, and does nothing.
+pub(super) fn as_contact(push: &PinPush) -> Option<ContactEvent> {
     let size = norm(push.impulse);
-    ContactEvent {
+    (size > f64::MIN_POSITIVE.sqrt()).then(|| ContactEvent {
         point: ContactPoint {
             bodies: push.bodies,
             position: push.position,
@@ -50,7 +51,7 @@ pub(super) fn as_contact(push: &PinPush) -> ContactEvent {
         impulse: push.impulse,
         velocity_after: [0.0; 3],
         energy_lost: 0.0,
-    }
+    })
 }
 
 /// Distance from a point in an object's coordinates to its nearest piece.
@@ -133,14 +134,19 @@ impl Motion {
 
     /// Whether a hinge holds this object.
     pub fn hangs(&self, index: usize) -> bool {
-        let own = |hinge: &Swivel| hinge.sides.contains(&Some(index));
-        self.hinges.iter().any(own)
+        self.hinges_on(index) > 0
+    }
+
+    /// How many hinges hold this object.
+    pub fn hinges_on(&self, index: usize) -> usize {
+        let own = |hinge: &&Swivel| hinge.sides.contains(&Some(index));
+        self.hinges.iter().filter(own).count()
     }
 
     /// Where the second side of a hinge is, which is always an object.
     fn holder(&self, sides: [Option<usize>; 2]) -> Place {
         let index = sides[1].expect("the ground comes first");
-        frame(self.body(index), self.movers[index].balance)
+        self.place(index)
     }
 
     /// Give the solver all hinges anew.
@@ -277,7 +283,7 @@ impl Motion {
                 continue;
             }
             if let Some((position, force)) = self.support(index, &pulls, step) {
-                events.push(as_contact(&PinPush {
+                events.extend(as_contact(&PinPush {
                     pin: 0,
                     bodies: [0, number],
                     position,
@@ -345,5 +351,28 @@ impl Motion {
                 time: hinge.most.1,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_push_that_has_died_out_is_no_contact() {
+        let push = |impulse: Vector| {
+            as_contact(&PinPush {
+                pin: 0,
+                bodies: [0, 1],
+                position: [0.0; 3],
+                impulse,
+                time: 0.0,
+            })
+        };
+        let contact = push([0.0, 3e-9, 4e-9]).unwrap();
+        assert!((contact.point.normal[1] - 0.6).abs() < 1e-15);
+        assert!(push([5e-324, 0.0, 1e-323]).is_none());
+        let weak = push([1e-153, 0.0, 0.0]).unwrap();
+        assert!((weak.point.normal[0] - 1.0).abs() < 1e-9);
     }
 }
