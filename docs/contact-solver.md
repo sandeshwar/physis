@@ -144,6 +144,10 @@ limits. A body that does not turn can be pinned only at its centre.
   with its time, impulse, the velocity afterwards and the energy it took. The
   losses of all contacts add up to the kinetic energy that the solve removed.
   Used with constant values it gives the same trajectories, bit for bit.
+- **Limit on internal steps:** `World::set_most_substeps(count)` makes a step fail
+  sooner when bodies hit each other too often to follow every hit. The world then stays
+  as it was, and you can repeat the step with `set_impact_location(false)`. The
+  default is 65,536.
 - **Several corners on a plane:** `World::set_mesh_plane_corners(true)` holds a
   turning mesh at up to four corners that touch a plane, instead of at the middle
   of its lowest feature. A body that stands on several corners then stays still
@@ -156,9 +160,9 @@ limits. A body that does not turn can be pinned only at its centre.
   get anywhere here, and can go around in circles where friction nearly holds a light
   body like a strut. `World::set_direct_solve(true)` then solves each group of up to
   96 contact points at once, with Newton's method on contacts that start out a little
-  soft and are made harder step by step. For velocities it starts when the sweeps have
-  used up their budget, and its result is kept only if it leaves less uncorrected. For
-  positions it starts after 64 sweeps. Velocities need the corners on a plane from
+  soft and are made harder step by step. For velocities it starts after 1,024 sweeps,
+  and again after twice as many each time, and its result is kept only if it leaves
+  less uncorrected. For positions it starts after 16 sweeps. Velocities need the corners on a plane from
   above and the default restitution mode; rolling and torsional friction, links,
   sliders and pins are not covered. It is off by default.
 - **New overlaps:** moving two overlapping bodies apart can push a light one into a

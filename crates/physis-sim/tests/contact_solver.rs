@@ -752,3 +752,71 @@ fn bodies_are_not_pushed_into_others_unnoticed() {
     assert!(sunk(&solved).abs() < 1e-11, "{}", sunk(&solved));
     assert!(overlap(&solved) < 1e-11, "{}", overlap(&solved));
 }
+
+/// Boxes in a row, in turn light and a million times heavier, between two walls.
+/// The first two overlap, and all of the gap that this needs is further along.
+#[test]
+fn a_row_of_boxes_is_moved_apart_at_once() {
+    const HALF: f64 = 0.01;
+    let corner = |k: usize| std::array::from_fn(|i| if k & (1 << i) == 0 { -HALF } else { HALF });
+    let faces = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ];
+    let triangles = faces
+        .iter()
+        .flat_map(|&[a, b, c, d]| [[a, b, c], [c, d, a]]);
+    let cube = Mesh::new((0..8).map(corner).collect(), triangles.collect()).unwrap();
+    let mut world = World::new([0.; 3]);
+    world.add(Body::plane([1., 0., 0.], 0.));
+    let mut end = 0.;
+    for (k, gap) in [0., -1e-3, 1e-5, 1e-5, 1e-5, 1e-5].into_iter().enumerate() {
+        let mass = if k % 2 == 0 { 1e-5 } else { 10. };
+        let mut body = Body::uniform_mesh(cube.clone(), mass).unwrap();
+        body.position = [end + gap + HALF, 0., 0.];
+        end += gap + 2. * HALF;
+        world.add(body);
+    }
+    world.add(Body::plane([-1., 0., 0.], -(end + 1.1e-3)));
+    world.set_overlap_recheck(true);
+    world.set_direct_solve(true);
+    world
+        .set_solver_settings(SolverSettings {
+            velocity_sweeps: None,
+            position_sweeps: Some(4_096),
+        })
+        .unwrap();
+    world.step(1e-6).unwrap();
+    let stats = world.solver_stats();
+    assert!(stats.position_converged);
+    assert!(stats.position_sweeps < 200, "{}", stats.position_sweeps);
+    for pair in world.bodies()[1..7].windows(2) {
+        let between = pair[1].position[0] - pair[0].position[0] - 2. * HALF;
+        assert!(between > -1e-11, "{between}");
+    }
+}
+
+#[test]
+fn a_step_with_too_many_parts_is_refused() {
+    // A ball that bounces between two plates, a thousand times in the step.
+    let mut world = World::new([0.; 3]);
+    world.add(Body::plane([0., 0., 1.], 0.));
+    world.add(Body::plane([0., 0., -1.], -0.022));
+    let mut ball = Body::sphere([0., 0., 0.011], 0.01, 1.);
+    ball.velocity = [0., 0., 2.];
+    ball.restitution = 1.;
+    world.add(ball);
+    for plate in 0..2 {
+        world.body_mut(plate).unwrap().restitution = 1.;
+    }
+    world.set_most_substeps(100);
+    assert!(world.step(1.).is_err());
+    assert_eq!(world.bodies()[2].position, [0., 0., 0.011]);
+    assert_eq!(world.time(), 0.);
+    world.set_most_substeps(65_536);
+    assert!(world.step(1.).unwrap().substeps > 1_000);
+}

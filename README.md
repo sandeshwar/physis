@@ -352,9 +352,9 @@ water mean temperature: 293.1622655395616 K
   bridge. `physis run` uses its Michaelis–Menten network for the 2D tissue
   example, with a finite-permeability wall coupled to the reservoir
   concentration.
-- `cargo test --workspace -- --list` lists **2994 tests** at 2027-01-01
-  (2936 library/integration plus 58 doctests; two ignored cylinder
-  refinements), so 2992 non-ignored tests run. `cargo fmt --all --check` and
+- `cargo test --workspace -- --list` lists **2996 tests** at 2027-01-01
+  (2938 library/integration plus 58 doctests; two ignored cylinder
+  refinements), so 2994 non-ignored tests run. `cargo fmt --all --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` are clean, and
   `cargo run -p xtask -- bench --check` reports every metric inside its band.
   The [reproducibility page](docs/reproducibility.md) records clean-checkout

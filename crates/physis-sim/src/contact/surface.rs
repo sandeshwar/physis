@@ -149,7 +149,8 @@ struct Pose<'a> {
     solid: &'a Solid,
     body: &'a Body,
     vertices: Vec<V>,
-    triangles: Vec<Triangle>,
+    low: V,
+    high: V,
 }
 
 impl<'a> Pose<'a> {
@@ -160,28 +161,45 @@ impl<'a> Pose<'a> {
             .iter()
             .map(|&v| body.world_point(v))
             .collect();
-        let mut triangles = Vec::with_capacity(solid.faces.len());
-        for (id, face) in solid.faces.iter().enumerate() {
-            let [a, b, c] = face.ids.map(|i| vertices[i]);
-            let low: V = std::array::from_fn(|k| a[k].min(b[k]).min(c[k]));
-            let high: V = std::array::from_fn(|k| a[k].max(b[k]).max(c[k]));
-            if !low.iter().chain(&high).all(|v| v.is_finite()) {
+        let mut low = [f64::INFINITY; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
+        for vertex in &vertices {
+            if !vertex.iter().all(|v| v.is_finite()) {
                 return Err("non-finite mesh contact bounds".into());
             }
-            triangles.push(Triangle {
-                id,
-                normal: rotate(body.orientation, face.normal),
-                low,
-                high,
-            });
+            for k in 0..3 {
+                low[k] = low[k].min(vertex[k]);
+                high[k] = high[k].max(vertex[k]);
+            }
         }
-        triangles.sort_unstable_by(|a, b| a.low[0].total_cmp(&b.low[0]));
         Ok(Self {
             solid,
             body,
             vertices,
-            triangles,
+            low,
+            high,
         })
+    }
+
+    // The triangles that come closer than `near` to a box, from left to right.
+    fn triangles(&self, [from, to]: [V; 2], near: f64) -> Vec<Triangle> {
+        let mut triangles = Vec::new();
+        for (id, face) in self.solid.faces.iter().enumerate() {
+            let [a, b, c] = face.ids.map(|i| self.vertices[i]);
+            let low: V = std::array::from_fn(|k| a[k].min(b[k]).min(c[k]));
+            let high: V = std::array::from_fn(|k| a[k].max(b[k]).max(c[k]));
+            if (0..3).any(|k| high[k] + near < from[k] || to[k] + near < low[k]) {
+                continue;
+            }
+            triangles.push(Triangle {
+                id,
+                normal: rotate(self.body.orientation, face.normal),
+                low,
+                high,
+            });
+        }
+        triangles.sort_unstable_by(|a, b| a.low[0].total_cmp(&b.low[0]).then(a.id.cmp(&b.id)));
+        triangles
     }
 
     // After ruling out boundary intersections a single vertex per connected
@@ -189,6 +207,9 @@ impl<'a> Pose<'a> {
     fn contained(&self, other: &Pose, sign: f64) -> Result<Option<Point>, String> {
         for &root in &self.solid.roots {
             let position = self.vertices[root];
+            if (0..3).any(|k| position[k] < other.low[k] || other.high[k] < position[k]) {
+                continue;
+            }
             let q = unrotate(other.body.orientation, sub(position, other.body.position));
             if other.solid.mesh.contains(q)? {
                 let hit = other
@@ -381,6 +402,18 @@ impl Manifold {
     }
 }
 
+fn around(triangles: &[Triangle]) -> [V; 2] {
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for t in triangles {
+        for k in 0..3 {
+            low[k] = low[k].min(t.low[k]);
+            high[k] = high[k].max(t.high[k]);
+        }
+    }
+    [low, high]
+}
+
 // Features that are up to `reach` apart also count once the solids touch.
 pub(super) fn contacts(
     solids: &[Arc<Solid>; 2],
@@ -404,12 +437,15 @@ pub(super) fn contacts(
     let mut fallback: Option<Point> = None;
     let mut intersecting = false;
     let mut first = 0;
-    for x in &a.triangles {
-        while first < b.triangles.len() && b.triangles[first].high[0] + near < x.low[0] {
+    // Only triangles near the other solid can touch it, and of those only the ones
+    // near what is left of it.
+    let others = b.triangles([a.low, a.high], near);
+    for x in &a.triangles(around(&others), near) {
+        while first < others.len() && others[first].high[0] + near < x.low[0] {
             first += 1;
         }
         let u = a.patch(x);
-        for y in &b.triangles[first..] {
+        for y in &others[first..] {
             if y.low[0] > x.high[0] + near {
                 break;
             }

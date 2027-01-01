@@ -11,8 +11,13 @@ use std::collections::HashMap;
 
 mod direct;
 
-/// Position sweeps between two attempts to move all bodies apart at once.
-const SWEEPS_BEFORE_DIRECT: usize = 64;
+/// Position sweeps before the first attempt to move all bodies apart at once, and
+/// between two attempts.
+const SWEEPS_BEFORE_DIRECT: usize = 16;
+const SWEEPS_BETWEEN_DIRECT: usize = 8;
+/// Velocity sweeps before the first attempt to solve all contacts at once. The next
+/// ones follow after twice as many each time, and when the budget is used up.
+const SWEEPS_BEFORE_SETTLING: usize = 1_024;
 
 /// Restitution formulation used when resolving impacts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -543,8 +548,8 @@ struct Contact<'p> {
     tangent_impulse: V,
     rolling_impulse: V,
     torsion_impulse: f64,
-    // Solve friction in one go; see Contact::exact_friction.
-    exact_friction: bool,
+    // Set to solve friction in one go; see Contact::exact_friction.
+    grip: Option<Grip>,
     // Only set when the caller chooses the surface values.
     point: Option<ContactPoint>,
 }
@@ -559,43 +564,83 @@ fn tangents(n: V) -> (V, V) {
     (u, cross(n, u))
 }
 
-// Friction impulse for a sliding velocity `free + response * impulse`, where
-// `response` holds the entries xx, xy and yy of a positive definite matrix. It
-// stops the sliding, or has the size `limit` and points against what is left.
-fn friction_in_plane(response: [f64; 3], free: [f64; 2], limit: f64) -> [f64; 2] {
-    if limit <= 0. {
-        return [0.; 2];
-    }
-    let [a, b, d] = response;
-    // Turn to the two directions that do not influence each other.
-    let (sin, cos) = (0.5 * (2. * b).atan2(a - d)).sin_cos();
-    let mean = 0.5 * (a + d);
-    let half = (0.5 * (a - d)).hypot(b);
-    let response = [mean + half, mean - half];
-    let free = [cos * free[0] + sin * free[1], cos * free[1] - sin * free[0]];
-    // The impulse is -free / (response + extra). Zero `extra` stops the
-    // sliding; otherwise it is the ratio of sliding to impulse.
-    let size =
-        |extra: f64| (free[0] / (response[0] + extra)).hypot(free[1] / (response[1] + extra));
-    let mut extra = 0.;
-    if size(0.) > limit {
-        // Newton on 1/size, which is concave and nearly straight.
-        for _ in 0..64 {
-            let now = size(extra);
-            let slope: f64 = (0..2)
-                .map(|k| free[k].powi(2) / (response[k] + extra).powi(3))
-                .sum();
-            let next = extra + (now / limit - 1.) * now * now / slope;
-            if next.is_nan() || next <= extra * (1. + 1e-15) {
-                break;
-            }
-            extra = next;
+// How the sliding at a contact responds to impulses in two directions: the entries
+// xx, xy and yy of a positive definite matrix, and the same after a turn to the two
+// directions that do not influence each other.
+#[derive(Clone, Copy)]
+struct Grip {
+    response: [f64; 3],
+    apart: [f64; 2],
+    sin: f64,
+    cos: f64,
+}
+
+impl Grip {
+    fn new(response: [f64; 3]) -> Self {
+        let [a, b, d] = response;
+        let (sin, cos) = (0.5 * (2. * b).atan2(a - d)).sin_cos();
+        let mean = 0.5 * (a + d);
+        let half = (0.5 * (a - d)).hypot(b);
+        Self {
+            response,
+            apart: [mean + half, mean - half],
+            sin,
+            cos,
         }
     }
-    let [x, y] = [0, 1].map(|k| -free[k] / (response[k] + extra));
-    // Rounding must not carry the impulse past the limit.
-    let excess = (x.hypot(y) / limit).max(1.);
-    [(cos * x - sin * y) / excess, (sin * x + cos * y) / excess]
+
+    // For contacts with these levers, along the two tangents to the normal.
+    fn of(normal: V, levers: [&Lever; 2], inv: f64) -> Self {
+        let (u, v) = tangents(normal);
+        // Velocity along one direction caused by a unit impulse along another.
+        let entry = |a: V, b: V| {
+            let turning: f64 = levers
+                .into_iter()
+                .map(|lever| {
+                    let (x, y) = (cross(lever.arm, a), cross(lever.arm, b));
+                    match lever.tensor {
+                        Some(tensor) => dot(x, tensor.apply(y)),
+                        None => lever.inverse * dot(x, y),
+                    }
+                })
+                .sum();
+            inv * dot(a, b) + turning
+        };
+        Self::new([entry(u, u), entry(u, v), entry(v, v)])
+    }
+
+    // Friction impulse for a sliding velocity `free + response * impulse`. It
+    // stops the sliding, or has the size `limit` and points against what is left.
+    fn friction(&self, free: [f64; 2], limit: f64) -> [f64; 2] {
+        if limit <= 0. {
+            return [0.; 2];
+        }
+        let (response, sin, cos) = (self.apart, self.sin, self.cos);
+        let free = [cos * free[0] + sin * free[1], cos * free[1] - sin * free[0]];
+        // The impulse is -free / (response + extra). Zero `extra` stops the
+        // sliding; otherwise it is the ratio of sliding to impulse.
+        let size =
+            |extra: f64| (free[0] / (response[0] + extra)).hypot(free[1] / (response[1] + extra));
+        let mut extra = 0.;
+        if size(0.) > limit {
+            // Newton on 1/size, which is concave and nearly straight.
+            for _ in 0..64 {
+                let now = size(extra);
+                let slope: f64 = (0..2)
+                    .map(|k| free[k].powi(2) / (response[k] + extra).powi(3))
+                    .sum();
+                let next = extra + (now / limit - 1.) * now * now / slope;
+                if next.is_nan() || next <= extra * (1. + 1e-15) {
+                    break;
+                }
+                extra = next;
+            }
+        }
+        let [x, y] = [0, 1].map(|k| -free[k] / (response[k] + extra));
+        // Rounding must not carry the impulse past the limit.
+        let excess = (x.hypot(y) / limit).max(1.);
+        [(cos * x - sin * y) / excess, (sin * x + cos * y) / excess]
+    }
 }
 
 impl Contact<'_> {
@@ -704,23 +749,9 @@ impl Contact<'_> {
     // that is left. The bound used otherwise holds for the lightest direction,
     // so for a thin body, which is much heavier along its length than across
     // it, it needs thousands of sweeps.
-    fn exact_friction(&self, sliding: V, inv: f64, limit: f64) -> Option<V> {
+    fn exact_friction(&self, grip: &Grip, sliding: V, limit: f64) -> Option<V> {
         let (u, v) = tangents(self.normal);
-        // Velocity along one direction caused by a unit impulse along another.
-        let entry = |a: V, b: V| {
-            let turning: f64 = [self.first, self.second]
-                .into_iter()
-                .map(|lever| {
-                    let (x, y) = (cross(lever.arm, a), cross(lever.arm, b));
-                    match lever.tensor {
-                        Some(tensor) => dot(x, tensor.apply(y)),
-                        None => lever.inverse * dot(x, y),
-                    }
-                })
-                .sum();
-            inv * dot(a, b) + turning
-        };
-        let response = [entry(u, u), entry(u, v), entry(v, v)];
+        let response = grip.response;
         let along = |vector: V| [dot(vector, u), dot(vector, v)];
         let [x, y] = along(self.tangent_impulse);
         let [p, q] = along(sliding);
@@ -729,7 +760,7 @@ impl Contact<'_> {
             p - response[0] * x - response[1] * y,
             q - response[1] * x - response[2] * y,
         ];
-        let [x, y] = friction_in_plane(response, free, limit);
+        let [x, y] = grip.friction(free, limit);
         let impulse = add(scale(u, x), scale(v, y));
         impulse
             .iter()
@@ -776,8 +807,8 @@ impl Contact<'_> {
         if magnitude > limit {
             jt = scale(jt, limit / magnitude);
         }
-        if self.exact_friction
-            && let Some(exact) = self.exact_friction(vt, inv, limit)
+        if let Some(grip) = &self.grip
+            && let Some(exact) = self.exact_friction(grip, vt, limit)
         {
             jt = exact;
         }
@@ -1155,6 +1186,10 @@ fn candidates<'p>(
                 };
                 let resting = target == 0. && restitution == 0.;
                 let radius = effective_radius(&first, &second);
+                let inv = a.inverse_mass() + b.inverse_mass();
+                let grip = state
+                    .mesh_corners
+                    .then(|| Grip::of(normal, [&first, &second], inv));
                 contacts.push(Contact {
                     i,
                     j,
@@ -1181,7 +1216,7 @@ fn candidates<'p>(
                     tangent_impulse: [0.; 3],
                     rolling_impulse: [0.; 3],
                     torsion_impulse: 0.,
-                    exact_friction: state.mesh_corners,
+                    grip,
                     point,
                 });
             }
@@ -1311,6 +1346,30 @@ pub(super) fn advance(
         elapsed,
         resolve(predicted, contacts, pairs, state, elapsed)?,
     ))
+}
+
+// How pairs of bodies last touched while positions are corrected, and how they lay
+// then. Bodies that are clearly apart are reported without a normal. As they only
+// shift and do not turn, this still tells how far apart they are.
+#[derive(Default)]
+struct Met(HashMap<(usize, usize), (Overlap, V)>);
+
+impl Met {
+    fn note(&mut self, (i, j): (usize, usize), found: &Overlap, bodies: &[Body]) {
+        if found.normal != [0.; 3] {
+            let between = sub(bodies[i].position, bodies[j].position);
+            self.0.insert((i, j), (*found, between));
+        }
+    }
+
+    fn now(&self, (i, j): (usize, usize), bodies: &[Body]) -> Option<Overlap> {
+        let (then, between) = self.0.get(&(i, j))?;
+        let moved = sub(sub(bodies[i].position, bodies[j].position), *between);
+        Some(Overlap {
+            depth: then.depth - dot(then.normal, moved),
+            ..*then
+        })
+    }
 }
 
 // Adds the overlapping pairs that are not listed yet. Taking one pair apart can
@@ -1515,15 +1574,19 @@ fn resolve(
     let mut last_penetration: f64 = 0.;
     let mut pushed_into = Vec::new();
     let plain = state.links.is_empty() && state.sliders.is_empty() && pins.is_none();
+    let direct = state.direct && plain;
+    let mut met = Met::default();
     for sweep in 1..=position_sweeps {
-        if state.direct && plain && sweep % SWEEPS_BEFORE_DIRECT == 0 {
+        if direct && sweep >= SWEEPS_BEFORE_DIRECT && sweep % SWEEPS_BETWEEN_DIRECT == 0 {
             let leaders = contacts.iter().filter(|c| c.leader).map(|c| (c.i, c.j));
             let mut deep = Vec::new();
             for (i, j) in leaders.chain(pushed_into.iter().copied()) {
                 let found = overlap(&bodies[i], &bodies[j], pairs.get(i, j))?;
-                // Bodies that are clearly apart are reported without a normal.
-                if found.normal != [0.; 3] {
-                    deep.push(([i, j], found.normal, found.depth));
+                met.note((i, j), &found, bodies);
+                // Also those that have just come apart, or they would be pushed
+                // into each other again.
+                if let Some(Overlap { normal, depth }) = met.now((i, j), bodies) {
+                    deep.push(([i, j], normal, depth));
                 }
             }
             direct::part(bodies, &deep);
@@ -1533,10 +1596,13 @@ fn resolve(
         let mut sweep_correction: f64 = 0.;
         let mut penetration: f64 = 0.;
         for contact in contacts.iter_mut().filter(|p| p.leader) {
-            let [a, b] = bodies
-                .get_disjoint_mut([contact.i, contact.j])
-                .expect("distinct contacts");
-            let Overlap { normal, depth } = overlap(a, b, contact.pair)?;
+            let (i, j) = (contact.i, contact.j);
+            let found = overlap(&bodies[i], &bodies[j], contact.pair)?;
+            if direct {
+                met.note((i, j), &found, bodies);
+            }
+            let Overlap { normal, depth } = found;
+            let [a, b] = bodies.get_disjoint_mut([i, j]).expect("distinct contacts");
             if depth > 0. || contact.position_impulse > 0. {
                 let (wa, wb) = (a.inverse_mass(), b.inverse_mass());
                 let mut change = depth;
@@ -1567,8 +1633,12 @@ fn resolve(
             }
         }
         for &(i, j) in &pushed_into {
+            let found = overlap(&bodies[i], &bodies[j], pairs.get(i, j))?;
+            if direct {
+                met.note((i, j), &found, bodies);
+            }
+            let Overlap { normal, depth } = found;
             let [a, b] = bodies.get_disjoint_mut([i, j]).expect("distinct bodies");
-            let Overlap { normal, depth } = overlap(a, b, pairs.get(i, j))?;
             if depth > 0. {
                 let (wa, wb) = (a.inverse_mass(), b.inverse_mass());
                 a.position = add(a.position, scale(normal, depth * wa / (wa + wb)));
@@ -1662,7 +1732,16 @@ fn velocity_phase(
     let mut converged = false;
     let mut last_linear: f64 = 0.;
     let mut last_angular: f64 = 0.;
+    let plain = state.links.is_empty() && state.sliders.is_empty() && pins.is_none();
+    let direct = state.direct && plain && contacts.iter().all(direct::covers);
     for iteration in 0..budget {
+        if direct && iteration >= SWEEPS_BEFORE_SETTLING && iteration.is_power_of_two() {
+            state.stats.velocity_sweeps += 1;
+            last_linear = settle(bodies, contacts, last_linear)?;
+            if last_linear <= 1e-12 {
+                return Ok((true, last_linear, last_angular));
+            }
+        }
         state.stats.velocity_sweeps += 1;
         let mut changed = false;
         let mut linear: f64 = 0.;
@@ -1702,37 +1781,44 @@ fn velocity_phase(
             }
         }
     }
-    let plain = state.links.is_empty() && state.sliders.is_empty() && pins.is_none();
-    if !converged && state.direct && plain && contacts.iter().all(direct::covers) {
-        let swept: Vec<(V, V)> = bodies
-            .iter()
-            .map(|b| (b.velocity, b.angular_velocity))
-            .collect();
-        let pushed: Vec<(f64, V)> = contacts
-            .iter()
-            .map(|c| (c.normal_impulse, c.tangent_impulse))
-            .collect();
-        direct::settle(bodies, contacts);
-        // One more sweep shows how much is left.
+    if !converged && direct {
         state.stats.velocity_sweeps += 1;
-        let mut left: f64 = 0.;
-        for c in contacts.iter_mut() {
-            let [a, b] = bodies
-                .get_disjoint_mut([c.i, c.j])
-                .expect("distinct contacts");
-            left = left.max(c.solve(a, b)?.0);
-        }
-        if left < last_linear {
-            return Ok((left <= 1e-12, left, last_angular));
-        }
-        for (b, (velocity, spin)) in bodies.iter_mut().zip(swept) {
-            (b.velocity, b.angular_velocity) = (velocity, spin);
-        }
-        for (c, (normal, tangent)) in contacts.iter_mut().zip(pushed) {
-            (c.normal_impulse, c.tangent_impulse) = (normal, tangent);
-        }
+        last_linear = settle(bodies, contacts, last_linear)?;
+        converged = last_linear <= 1e-12;
     }
     Ok((converged, last_linear, last_angular))
+}
+
+// Solves all contacts at once and returns the speed that is left, or goes back to
+// where the sweeps were, with `left` uncorrected, if that is no better.
+fn settle(bodies: &mut [Body], contacts: &mut [Contact<'_>], left: f64) -> Result<f64, String> {
+    let swept: Vec<(V, V)> = bodies
+        .iter()
+        .map(|b| (b.velocity, b.angular_velocity))
+        .collect();
+    let pushed: Vec<(f64, V)> = contacts
+        .iter()
+        .map(|c| (c.normal_impulse, c.tangent_impulse))
+        .collect();
+    direct::settle(bodies, contacts);
+    // One more sweep shows how much is left.
+    let mut now: f64 = 0.;
+    for c in contacts.iter_mut() {
+        let [a, b] = bodies
+            .get_disjoint_mut([c.i, c.j])
+            .expect("distinct contacts");
+        now = now.max(c.solve(a, b)?.0);
+    }
+    if now < left {
+        return Ok(now);
+    }
+    for (b, (velocity, spin)) in bodies.iter_mut().zip(swept) {
+        (b.velocity, b.angular_velocity) = (velocity, spin);
+    }
+    for (c, (normal, tangent)) in contacts.iter_mut().zip(pushed) {
+        (c.normal_impulse, c.tangent_impulse) = (normal, tangent);
+    }
+    Ok(left)
 }
 
 #[cfg(test)]
@@ -1751,16 +1837,16 @@ mod tests {
                     y + response[1] * impulse[0] + response[2] * impulse[1],
                 ]
             };
-            let grip = friction_in_plane(response, [x, y], 100.);
+            let grip = Grip::new(response).friction([x, y], 100.);
             assert!(left(grip)[0].hypot(left(grip)[1]) < 1e-12);
 
             let limit = 0.1;
-            let slip = friction_in_plane(response, [x, y], limit);
+            let slip = Grip::new(response).friction([x, y], limit);
             let [p, q] = left(slip);
             assert!((slip[0].hypot(slip[1]) - limit).abs() < 1e-14);
             let along = p * slip[0] + q * slip[1];
             assert!((along + p.hypot(q) * limit).abs() < 1e-13);
         }
-        assert_eq!(friction_in_plane(response, [1., 0.], 0.), [0.; 2]);
+        assert_eq!(Grip::new(response).friction([1., 0.], 0.), [0.; 2]);
     }
 }

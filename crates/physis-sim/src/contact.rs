@@ -321,6 +321,7 @@ pub struct World {
     restitution_mode: RestitutionMode,
     manifolds: bool,
     locate_impacts: bool,
+    most_substeps: usize,
     mesh_corners: bool,
     direct: bool,
     recheck: bool,
@@ -345,6 +346,7 @@ impl World {
             restitution_mode: RestitutionMode::default(),
             manifolds: false,
             locate_impacts: true,
+            most_substeps: 65_536,
             mesh_corners: false,
             direct: false,
             recheck: false,
@@ -467,6 +469,13 @@ impl World {
     /// time.
     pub fn set_impact_location(&mut self, enabled: bool) {
         self.locate_impacts = enabled;
+    }
+
+    /// Into how many internal steps one step may be divided, 65,536 by default. A
+    /// step that needs more fails and leaves the world as it was. A lower limit
+    /// finds out sooner that bodies hit each other too often to follow every hit.
+    pub fn set_most_substeps(&mut self, count: usize) {
+        self.most_substeps = count;
     }
 
     /// Restitution scheme used by subsequent steps. Defaults to
@@ -717,7 +726,7 @@ impl World {
             if max_spin > 0. {
                 h = h.min(0.04 / max_spin);
             }
-            if remaining - h >= remaining || h <= 0. || report.substeps >= 65536 {
+            if remaining - h >= remaining || h <= 0. || report.substeps >= self.most_substeps {
                 return Err("contact time step too large, reduce dt".into());
             }
             let (elapsed, contacts) =

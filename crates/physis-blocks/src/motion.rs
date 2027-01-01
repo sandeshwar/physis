@@ -67,8 +67,10 @@ const OVERLAP: f64 = 1e-7;
 const WEDGED: f64 = 1e-6;
 /// Objects that lie on each other and barely move can part and touch hundreds of
 /// times in one step. When the solver had to divide a step more often than
-/// `CROWDED`, the next `HURRIED` steps do not look for the moment of each hit.
+/// `CROWDED`, the next `HURRIED` steps do not look for the moment of each hit. A
+/// step that it would have to divide more often than `OVERCROWDED` does not either.
 const CROWDED: usize = 32;
+const OVERCROWDED: usize = 64;
 const HURRIED: u32 = 20;
 /// Largest number of solver sweeps in the first try of a step, and after that.
 /// The solver stops as soon as it is done, so ordinary steps need only a few.
@@ -416,7 +418,11 @@ impl Motion {
                     position_sweeps: Some(4_096),
                 })
                 .expect("budgets are positive");
-            world.set_impact_location(self.hurried == 0);
+            let exact = self.hurried == 0;
+            world.set_impact_location(exact);
+            if exact {
+                world.set_most_substeps(OVERCROWDED);
+            }
             let law = |point: &ContactPoint| {
                 let choice = self.choose(point, &slides);
                 PairMaterial {
@@ -436,11 +442,15 @@ impl Motion {
                     }
                     events
                 }
-                Err(message) if step <= shortest => return Err(BlockError::Solver(message)),
+                Err(message) if !exact && step <= shortest => {
+                    return Err(BlockError::Solver(message));
+                }
                 // It may have found too many hits, or ask for a shorter step.
                 Err(_) => {
                     self.hurried = HURRIED + 1;
-                    step *= 0.5;
+                    if !exact {
+                        step *= 0.5;
+                    }
                     slides.clear();
                     continue;
                 }

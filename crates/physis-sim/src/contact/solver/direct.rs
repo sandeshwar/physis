@@ -8,7 +8,7 @@
 //! that is left is the softness times the impulse, so it vanishes with the
 //! softness if the hard contacts have a solution at all.
 
-use super::{Body, Contact, V, add, cross, dot, friction_in_plane, scale, sub, tangents};
+use super::{Body, Contact, Grip, V, add, cross, dot, scale, sub, tangents};
 
 /// Largest group of contacts worth solving at once. The work grows with the
 /// third power of their number.
@@ -82,7 +82,7 @@ impl Group {
                 velocity[u] - own[0] * x - own[1] * y,
                 velocity[v] - own[1] * x - own[2] * y,
             ];
-            let [p, q] = friction_in_plane(own, free, self.friction[contact] * press);
+            let [p, q] = Grip::new(own).friction(free, self.friction[contact] * press);
             impulse[u] = p;
             impulse[v] = q;
             change(&mut velocity, u, p - x);
@@ -309,7 +309,7 @@ fn solve(mut rows: Vec<f64>, mut right: Vec<f64>) -> Option<Vec<f64>> {
 
 /// Whether the direct solve covers everything that acts at this contact.
 pub(super) fn covers(contact: &Contact<'_>) -> bool {
-    contact.exact_friction
+    contact.grip.is_some()
         && contact.restitution == 0.
         && contact.rolling_friction == 0.
         && contact.torsional_friction == 0.

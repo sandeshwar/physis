@@ -16,7 +16,7 @@ use std::sync::Arc;
 use physis_materials::MaterialRecord;
 use physis_sim::contact::{Body, ContactEvent, World};
 
-use super::{Motion, Mover, frame};
+use super::{Motion, Mover, frame, rubbed, settle_hits};
 use crate::inside::{self, Force, Site, Strain};
 use crate::object::{Fragment, Object};
 use crate::press::{self, Law, Partner};
@@ -996,7 +996,7 @@ impl Motion {
         &mut self,
         failed: &Failed,
         events: &[ContactEvent],
-        hits: Vec<(usize, Hit)>,
+        mut hits: Vec<(usize, Hit)>,
     ) {
         let first = self.first_body();
         let before = self.kinetic();
@@ -1012,15 +1012,19 @@ impl Motion {
             self.movers[index].touched = true;
         }
         let hit = failed.hit.map(|number| hits[number].1.between.clone());
+        // What came before is booked as in any other step, and a break that gains
+        // energy counts as added by the solver, like a hit.
+        hits.retain(|(_, hit)| hit.time < failed.time);
+        self.ledger.lost_in_hits += settle_hits(&mut hits, events, &|_| true);
         let mut earlier = 0.0;
-        for (_, hit) in hits {
-            if hit.time < failed.time {
-                earlier += hit.energy_lost;
-                self.hits.push(hit);
+        for event in events.iter().filter(|event| event.time < failed.time) {
+            earlier += event.energy_lost;
+            if hits.iter().all(|(_, hit)| hit.time != event.time) {
+                self.ledger.lost_in_contact += rubbed(event);
             }
         }
-        let lost = before - self.kinetic() - earlier;
-        self.ledger.lost_in_hits += earlier;
+        self.hits.extend(hits.into_iter().map(|(_, hit)| hit));
+        let lost = (before - self.kinetic() - earlier).max(0.0);
         self.ledger.lost_in_breaks += lost;
         self.split(failed, hit, lost);
     }

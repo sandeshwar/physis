@@ -321,25 +321,25 @@ large. The tests below cover that by comparing with formulas.
 These are checks against theory, not against experiments.
 
 Beyond the tests, 180 random scenes with two to four boxes, balls and hammers ran
-for 3 s each. All finished. The unexplained energy was below 0.01 % in 178 of them
-and 0.3 % in the worst.
+for 3 s each. All finished. The unexplained energy was below 0.01 % in 178 of them,
+0.3 % in one, and 5 % in one where a hit squeezed an object between two others.
 
 Of 64 random scenes with one or two falling objects of concrete, wood, plastic and
-steel, 39 broke something, 265 times in all. All finished, mass was kept to rounding,
-no break added energy, and at most 0.2 % of the energy was unexplained.
+steel, 39 broke something, 259 times in all. All finished, mass was kept to rounding,
+no break added energy, and at most 0.4 % of the energy was unexplained.
 
 Another 64 scenes with two or three falling objects had tubes in them: hollow bars,
-rings and open cups. 56 finished their 1.5 s, half of them within 3 s. Eight were too
-slow and were stopped after two and a half minutes or more, and none stopped by itself.
-In the 61 that gave numbers, 41 broke something, 369 times in all, mass was kept to
-rounding, and at most 0.4 % of the energy was unexplained.
+rings and open cups. 60 finished their 1.5 s, half of them within 2 s and the slowest
+in 109 s. Four were too slow and were stopped after two and a half minutes or more, and
+none stopped by itself. In the 63 that gave numbers, 43 broke something, 652 times in
+all, mass was kept to rounding, and at most 0.7 % of the energy was unexplained.
 
 In 2,400 scenes a steel ball of 2 or 7 kg fell on a small oak board that leaned on the
-floor like a strut. All finished. More than 0.01 % of the energy was unexplained in two
-of them, and 2.5 % in the worst.
+floor like a strut. All finished. More than 0.01 % of the energy was unexplained in five
+of them, and 2.7 % in the worst.
 
-Of 64 scenes with chains of up to three hinged bars and a flying ball, 61 finished 2 s,
-and three were stopped after 50 s. 29 broke something, 182 times in all. No hinge was
+Of 64 scenes with chains of up to three hinged bars and a flying ball, 63 finished 2 s,
+and one was stopped after 50 s. 29 broke something, 181 times in all. No hinge was
 lost, mass was kept to rounding, and at most 0.4 % of the energy was unexplained.
 
 Half the time step and half the segment length change the force that breaks a
@@ -387,10 +387,11 @@ concrete or brick bar by at most 4 %.
   tell. The run picks one possible division: the example table carries
   more on two of its legs, although it is symmetric.
 - Crowded scenes can be slow. Most of the 180 random scenes took under a second,
-  and the slowest 13 s, for 3 s of motion. An object that shatters into 10 to 40
-  parts takes 20 to 40 s for 1.5 s, and sometimes minutes, above all if the parts are
-  shards of a tube. The cup that falls 1 m takes 1 s, and the one that slides off
-  the table 15 s, because it falls into 9 parts.
+  and the slowest 6 s, for 3 s of motion. An object that shatters into 10 to 40
+  parts mostly takes 5 to 40 s for 1.5 s. Shards of a tube that fall into 80 or more
+  parts take many minutes, because there are many contacts, and the smallest shard,
+  which spins fastest, sets the time step for all. The cup that falls 1 m takes 1 s, and
+  the one that slides off the table 13 s, because it falls into 7 parts.
 - **Hits at several contacts at once can create energy**, if they bounce and rub at the
   same time. The run does not correct this, but lists it as `unexplained`.
 - A heavy object on a very light one, or a heap of fragments, is hard to solve. It can
