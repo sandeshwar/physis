@@ -1,6 +1,6 @@
 //! Double-single precision tests.
 //!
-//! Every GPU test skips cleanly when no adapter exists, so a GPU-less CI stays
+//! Every GPU test skips cleanly when no adapter exists, so a machine without a GPU stays
 //! honest about what was actually checked.
 
 use physis_gpu::{

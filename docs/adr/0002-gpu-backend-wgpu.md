@@ -4,7 +4,7 @@
 
 The simulation backend must emit compute kernels that run on the hardware the
 team actually has. Development happens on an Apple Silicon machine with Metal
-and no NVIDIA hardware; CI runs on stock GitHub runners. Any CUDA-first plan
+and no NVIDIA hardware. Any CUDA-first plan
 would be untestable locally and would lock the project to one vendor.
 
 ## Decision
@@ -24,7 +24,7 @@ added behind the same interface later.
 ## Alternatives rejected
 
 - **CUDA**: no NVIDIA hardware on the development machine, and it would make
-  the primary backend untestable in CI.
+  the primary backend untestable.
 - **OpenCL**: aging toolchain, poor Apple support.
 - **Vulkan directly**: works on macOS only through MoltenVK and duplicates what
   wgpu already abstracts.

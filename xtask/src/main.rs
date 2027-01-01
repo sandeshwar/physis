@@ -1118,7 +1118,7 @@ const GPU_SAMPLES: usize = 5;
 /// Plain-`f32` stencil throughput in cells per second, plus the adapter name.
 ///
 /// Returns `(None, None)` when no adapter is available, so the metric is
-/// skipped on machines and CI runners without a GPU.
+/// skipped on machines without a GPU.
 fn gpu_throughput() -> (Option<f64>, Option<String>) {
     let device = match Device::new() {
         Ok(device) => device,

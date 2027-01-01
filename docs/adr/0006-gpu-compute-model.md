@@ -10,7 +10,7 @@ falls short of the blueprint's Stage 3 (SpaceIR, section 6.3) and Stage 4
 The backend is pinned to `wgpu = "=31.0.1"`. Adapter selection tries a
 Metal-only instance first, then every compiled-in backend, then a software
 fallback. `Device::new` reports the chosen adapter name and backend, and the
-tests skip (rather than fail) when no adapter exists so GPU-less CI stays
+tests skip (rather than fail) when no adapter exists so a run without a GPU stays
 honest.
 
 ## Decision
@@ -1033,6 +1033,6 @@ tiled across dispatches or moved to a sparse representation.
 - **Emulate `f64` with Kahan summation only**: cheap, but does not deliver the
   accuracy or range the type system promises.
 - **CUDA-first implementation**: no NVIDIA hardware on the development machine
-  and untestable in CI (see ADR 0002).
+  and untestable (see ADR 0002).
 - **Sparse tree in the first kernel**: premature; it would obscure whether
   adapter selection, dispatch and readback work at all.

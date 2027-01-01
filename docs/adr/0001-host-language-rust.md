@@ -18,7 +18,7 @@ single stable version.
 - One ecosystem provides parsing, diagnostics, GPU bindings through wgpu, and
   numerical crates.
 - The compiler is a native binary distributed alongside user simulations.
-- Contributors need Rust 1.95.0 or newer; CI installs it from the toolchain file.
+- Contributors need Rust 1.95.0 or newer; `rustup` installs it from the toolchain file.
 
 ## Alternatives rejected
 

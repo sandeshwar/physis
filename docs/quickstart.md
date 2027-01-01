@@ -52,7 +52,7 @@ domain Tank : Volume2D<m> [box: (0..2, 0..2), adaptive: 2<mm>..5<cm>]
 material Water {
 ```
 
-For a CI gate, pass `--check`: `physis fmt --check <file>` prints nothing and
+To check a file without changing it, pass `--check`: `physis fmt --check <file>` prints nothing and
 exits `0` when the file is byte-identical to its formatted form, exits `1`
 when formatting would change it, and reports syntax errors like `physis check`.
 

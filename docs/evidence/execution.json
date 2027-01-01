@@ -228,9 +228,9 @@
         "crates/physis-sim/tests/nafems.rs"
       ],
       "reproduce": "python3 scripts/bench-dashboard.py && cargo test --locked -p physis-sim --test nafems",
-      "limitations": "Dashboard records committed baselines only (no CI runs the gates per user decision; local gates plus dashboard are the regression story, see roadmap Phase 0). The test-count line is the 2630 count refreshed on 2026-12-29; pass --tests N after re-listing. NAFEMS-style means analytic-target-style fixtures on existing sim elements, not the official NAFEMS benchmark programme geometries/loads.",
+      "limitations": "Dashboard records committed baselines only (local gates plus dashboard are the regression story, see roadmap Phase 0). The test-count line is the 2630 count refreshed on 2026-12-29; pass --tests N after re-listing. NAFEMS-style means analytic-target-style fixtures on existing sim elements, not the official NAFEMS benchmark programme geometries/loads.",
       "owner": "H - Python, APIs and scientific data",
-      "next_work": "Run local gates plus dashboard in CI when a workflow-scoped token allows; extend NAFEMS-style fixtures only with analytic targets stated up front."
+      "next_work": "Extend NAFEMS-style fixtures only with analytic targets stated up front."
     },
     {
       "id": "EX-15",

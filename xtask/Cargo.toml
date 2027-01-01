@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Repository tasks: benchmark measurements, baseline checks and CI helpers"
+description = "Repository tasks: benchmark measurements and baseline checks"
 
 [[bin]]
 name = "xtask"

@@ -717,7 +717,7 @@ cargo run --release -p xtask -- bench --check
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (Rust 1.95.0 with rustfmt and
-clippy). There is no CI workflow in the tree: run those commands locally
+clippy). Run those commands locally
 (or via `scripts/fresh-build.sh`) before pushing. The release benchmark
 baseline check (`cargo run --release -p xtask -- bench --check`) guards the
 deterministic CPU metrics; GPU throughput metrics are timing-dependent and

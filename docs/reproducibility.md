@@ -164,8 +164,7 @@ other machines those metrics are masked/skipped (see
 `docs/benchmarks.md`, Masked GPU metrics) and the deterministic CPU
 metrics are the guard.
 
-There is no CI workflow in the tree. The gates to run locally before
-pushing are:
+The gates to run locally before pushing are:
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
   and `cargo test --workspace --locked`.
@@ -179,10 +178,7 @@ pushing are:
 `scripts/fresh-build.sh` bundles the fmt/clippy stages locally, and
 `scripts/check-claims.sh` re-runs the deterministic, printed subset of the
 claims audit (181 of the 281 verified rows at the 2026-12-29 review; it is
-not full coverage of the audit). A drafted GitHub
-Actions workflow implementing this matrix was removed before push (the
-push token lacked the `workflow` scope); re-adding it requires such a
-token.
+not full coverage of the audit).
 
 ## Requirements
 

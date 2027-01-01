@@ -17,16 +17,14 @@ It does not by itself prove accuracy (see [Honest limits](#honest-limits)).
 Wave-1 integration status: the Wave-1 entries were independently reviewed
 ([equations](../reviews/wave1-equations.md),
 [physical](../reviews/wave1-physical.md),
-[execution/engineering/CI](../reviews/wave1-execution-engineering.md))
+[execution/engineering](../reviews/wave1-execution-engineering.md))
 and corrected where overstated (notably EQ-04 raised to bounded E2;
 EQ-05 cylinder/Clever & Busse subclaims downgraded from E3). Constants:
 production `g` has been migrated from `9.81` to the defined `9.80665`
 (CONST-01) with dependent test/doc outputs re-pinned. Freshness gate:
 `scripts/check-evidence.py --check-registry` regenerates the merged
 registry in memory and fails if `docs/evidence-registry.json` is
-missing or stale. There is no CI workflow in the tree (a draft was
-removed before push — the push token lacked the `workflow` scope), so
-run the freshness check locally; do not claim CI gating.
+missing or stale. Run it locally.
 
 **Review status (2026-12-29).** Every entry now carries `review_status`.
 Exactly 27 entries are `independent`: the Wave-1 reviewed set
@@ -174,12 +172,9 @@ validate the vocabulary, so keep role names consistent within a slice.
   owner self-assessment for the named scope, not an independent review
   result, and should be treated as unconfirmed. The eight constants are
   owner-audited, not independently reviewed.
-- **No CI workflow in the tree.** The `--check-registry` freshness gate
-  and the other engineering gates run locally
-  (`scripts/check-evidence.py`, `scripts/fresh-build.sh`). A drafted
-  GitHub Actions workflow was removed before push (token lacks the
-  `workflow` scope); do not claim CI gating until a workflow exists and
-  has a green run.
+- **Gates run locally.** The `--check-registry` freshness gate and the
+  other engineering gates run on a developer machine
+  (`scripts/check-evidence.py`, `scripts/fresh-build.sh`).
 - **No E4/E5 claimed.** At this revision the tree contains no
   measurement-with-uncertainty validation (E4) or expert/application
   review (E5) evidence, matching the capability matrix. The checker only

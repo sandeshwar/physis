@@ -3,8 +3,8 @@
 Every performance and accuracy claim in this repository is a measurement. The
 `xtask bench` suite re-measures the ones that would otherwise regress silently
 and compares them with the committed baseline in
-[`benchmarks.json`](benchmarks.json). There is no CI workflow in the tree,
-so run the check locally from a release build; the deterministic CPU
+[`benchmarks.json`](benchmarks.json). Run the check locally from a release
+build; the deterministic CPU
 metrics are the guard, while the GPU throughput metrics are
 timing-dependent and masked/skipped unless measured on baseline-class
 hardware (see Masked GPU metrics below).
@@ -119,7 +119,7 @@ Bands in detail:
   in the same process, so it is robust to absolute speed. The measurement takes
   the median of 3 repeats so a single scheduling hiccup cannot move the ratio.
   The ±50% relative band still catches a regression toward the test's 4× floor.
-- **Masked GPU metrics**: when no adapter is available (headless CI, a VM), the
+- **Masked GPU metrics**: when no adapter is available (a headless machine, a VM), the
   throughput measurements are skipped and the check still passes. They are also
   skipped when `xtask` is a debug build (host dispatch overhead halves the
   measured rate) and when the adapter name differs from the baseline's:
@@ -233,7 +233,7 @@ stdout:
 }
 ```
 
-## Local gates (no CI workflow in the tree)
+## Local gates
 
 Run locally before pushing (or via `scripts/fresh-build.sh`):
 
@@ -249,6 +249,4 @@ Run locally before pushing (or via `scripts/fresh-build.sh`):
   `cargo run --release -p xtask -- bench --check`. GPU throughput metrics
   are masked/skipped unless measured on baseline-class hardware (not a
   shared/hosted runner), while the deterministic CPU metrics (plus
-  `tau_leap_speedup` in release) are guarded. A drafted GitHub Actions
-  workflow implementing this matrix was removed before push (the push
-  token lacked the `workflow` scope); re-adding it requires such a token.
+  `tau_leap_speedup` in release) are guarded.

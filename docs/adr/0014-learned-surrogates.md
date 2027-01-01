@@ -17,7 +17,7 @@ operator, one coarse step, one conservation law, and an audit that fails loudly
 instead of drifting quietly.
 
 Scope is `crates/physis-surrogate` plus one `[workspace.dependencies]` line
-(`physis-discir`, already in the workspace). No other crate, CI or example is
+(`physis-discir`, already in the workspace). No other crate or example is
 touched.
 
 ## Decision

@@ -34,9 +34,9 @@
         "Cargo.toml"
       ],
       "reproduce": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings",
-      "limitations": "scripts/fresh-build.sh stages cargo clippy --workspace --all-targets -- -D warnings and cargo fmt --all --check; rust-toolchain.toml installs rustfmt and clippy with the pinned 1.95.0 toolchain; Cargo.toml workspace.lints.rust forbids unsafe_code. Recorded clean in the pre-HEAD measured run in docs/reproducibility.md and as claims-audit row R19 (verified). cargo fmt --all --check was re-run in the Wave-1 review (2026-12-29) on the working tree and passed; clippy was not re-run (review scope excludes it as too slow), so clippy cleanliness at HEAD remains reused recorded evidence, not fresh evidence. There is no CI workflow in the tree (draft removed 2026-12-29; see EN-06), so these gates bite locally via scripts/fresh-build.sh.",
+      "limitations": "scripts/fresh-build.sh stages cargo clippy --workspace --all-targets -- -D warnings and cargo fmt --all --check; rust-toolchain.toml installs rustfmt and clippy with the pinned 1.95.0 toolchain; Cargo.toml workspace.lints.rust forbids unsafe_code. Recorded clean in the pre-HEAD measured run in docs/reproducibility.md and as claims-audit row R19 (verified). cargo fmt --all --check was re-run in the Wave-1 review (2026-12-29) on the working tree and passed; clippy was not re-run (review scope excludes it as too slow), so clippy cleanliness at HEAD remains reused recorded evidence, not fresh evidence. These gates run locally via scripts/fresh-build.sh.",
       "owner": "J - Independent review, integration and release engineering",
-      "next_work": "Re-run scripts/fresh-build.sh on every change; re-adding a CI workflow requires a workflow-scoped push token (EN-06)."
+      "next_work": "Re-run scripts/fresh-build.sh on every change."
     },
     {
       "id": "EN-03",
@@ -89,19 +89,19 @@
     },
     {
       "id": "EN-06",
-      "area": "Local engineering gates: fmt/clippy/test and release bench (no CI workflow in tree)",
+      "area": "Local engineering gates: fmt/clippy/test and release bench",
       "evidence_level": "E1",
       "review_status": "independent",
-      "level_scope": "E1 process gate: the documented local gate commands (scripts/fresh-build.sh stages plus the evidence-registry and release bench checks) are recorded here as the engineering gate definition. There is no CI workflow in the tree (a draft was removed before push; the push token lacked the workflow scope), so this evidences local gates only, not a hosted run.",
+      "level_scope": "E1 process gate: the documented local gate commands (scripts/fresh-build.sh stages plus the evidence-registry and release bench checks) are recorded here as the engineering gate definition. This evidences local runs only.",
       "formulation_doc": "docs/benchmarks.md",
       "tests": [
         "scripts/fresh-build.sh",
         "scripts/check-evidence.py"
       ],
       "reproduce": "cargo fmt --all --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace --locked; python3 scripts/check-evidence.py --check --check-matrix --check-registry; cargo build --release -p physis-cli && cargo run --release -p xtask -- bench --check (all run locally; scripts/fresh-build.sh bundles the fmt/clippy stages)",
-      "limitations": "At d48b05e no .github directory existed (verified by git ls-files in this audit) although docs/benchmarks.md, docs/reproducibility.md and README.md claimed a CI matrix. Wave 1 drafted .github/workflows/ci.yml implementing the documented matrix (fmt --check, clippy -D warnings, locked workspace tests on macos/ubuntu/windows runners, evidence check, release bench), but it was removed before push on 2026-12-29 because the push token lacks the workflow scope and GitHub rejected creating it; there is still no CI workflow in the tree and no hosted run evidences these gates. Local enforcement is scripts/fresh-build.sh (fmt/clippy) plus the evidence-registry check and the release bench in reproduce above; scripts/check-claims.sh stays local-only. GPU throughput metrics require baseline-class hardware (Apple M4 Max in docs/benchmarks.json) and are masked/skipped elsewhere, so the release bench guards the deterministic CPU metrics plus tau_leap_speedup. Full workspace tests in debug are slow (measured partial run: 79 binaries in ~27 min on a shared machine).",
+      "limitations": "The gates run only when someone runs them. Local enforcement is scripts/fresh-build.sh (fmt/clippy) plus the evidence-registry check and the release bench in reproduce above; scripts/check-claims.sh stays local-only. GPU throughput metrics require baseline-class hardware (Apple M4 Max in docs/benchmarks.json) and are masked/skipped elsewhere, so the release bench guards the deterministic CPU metrics plus tau_leap_speedup. Full workspace tests in debug are slow (measured partial run: 79 binaries in ~27 min on a shared machine).",
       "owner": "J - Independent review, integration and release engineering",
-      "next_work": "Re-add a CI workflow with a workflow-scoped token (the drafted matrix: fmt/clippy/locked tests on macOS/Ubuntu/Windows, evidence check, release bench on macOS), record the first green run here and in docs/reproducibility.md, then treat hosted gating as evidenced."
+      "next_work": "Keep running the local gates before every push."
     },
     {
       "id": "EN-07",

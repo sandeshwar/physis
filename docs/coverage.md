@@ -127,7 +127,7 @@ A second round targeted the weakest areas named in "Next steps" above:
 ## Next steps
 
 - Install `cargo-llvm-cov` (with the `llvm-tools` component) and run it
-  locally (there is no CI workflow in the tree) to replace this
+  locally to replace this
   listing-based snapshot with line/branch numbers.
 - Remaining thin spots are `physis-mpm` / `physis-gpu` at 0.30; in
   `physis-surrogate` and `physis-space` the untested names left are mostly
