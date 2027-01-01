@@ -69,9 +69,9 @@ def main(argv=None):
     ap.add_argument(
         '--tests',
         type=int,
-        default=2878,
-        help='workspace test count (default 2878: the dated count stated in '
-        'README.md, cargo test --workspace -- --list at 2026-12-31; '
+        default=2994,
+        help='workspace test count (default 2994: the dated count stated in '
+        'README.md, cargo test --workspace -- --list at 2027-01-01; '
         'pass an explicit N after re-listing)',
     )
     ap.add_argument('--root', default=None, help='repo root (default: auto-detect)')
@@ -106,8 +106,8 @@ def main(argv=None):
         f'- Measured: {measured} (unix {bench["measured_at_unix"]}) on {adapter}',
         f"- Reason recorded in benchmarks.json: {bench.get('reason', '')}",
         f'- Workspace tests listed: **{args.tests}** '
-        '(`--tests` flag; default 2878 per the dated README count, '
-        '`cargo test --workspace -- --list` at 2026-12-31)',
+        '(`--tests` flag; default 2994 per the dated README count, '
+        '`cargo test --workspace -- --list` at 2027-01-01)',
         '- Status below means the metric has a recorded baseline in '
         'benchmarks.json; this dashboard does not re-measure '
         '(`cargo run --release -p xtask -- bench --check` does). '

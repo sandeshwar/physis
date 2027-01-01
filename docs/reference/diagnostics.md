@@ -18,7 +18,7 @@ reported in declaration order.
 | --- | --- | --- |
 | `0` | Ok | `physis check` found no errors (warnings are allowed); `physis fmt` accepted the file; `physis run` finished its solve. |
 | `1` | Diagnostics | Syntax or semantic errors from `physis check`, `physis fmt` or `physis run`, including every error variant below. |
-| `2` | Usage or lowering refused | Invalid CLI usage (unknown flag or argument, bad flag value); an input file that cannot be read; `physis run` refused to lower the module or rejected a flag combination (for example `--mpm` without a `SoftBody`, `--tiles` or `--amr` on a lowerer that does not support them, or an unsupported export or upscale request). |
+| `2` | Usage or lowering refused | Invalid CLI usage (unknown flag or argument, bad flag value); an input file that cannot be read; `physis run` refused to lower the module or rejected a flag combination (for example `--mpm` without a `SoftBody`, a scene that lacks a material value, `--tiles` or `--amr` on a lowerer that does not support them, or an unsupported export or upscale request). |
 
 ## Units and dimensions
 
@@ -117,6 +117,7 @@ described set and the conserving laws over it.
 | Variant | Severity | Meaning |
 | --- | --- | --- |
 | `DuplicateName` | error | A declaration repeats a name of the same kind, or a scope repeats a binding or solve setting. A species and its concentration field may share a name. |
+| `MixedModule` | error | `import`, `object` or `scene` stands in a module with other declarations. What is wrong inside such [building blocks](../language-reference.md#building-blocks) is reported in the same form, but without a variant. |
 | `UndefinedReference` | error | A referenced domain, material, body, field, species, rate-law parameter, constitutive target or boundary variable is not declared. |
 | `UnknownGeometryType` | error | A domain type or body shape name is not a known geometry. |
 | `DomainBoxArity` | error | A `box:` attribute does not have one range per space dimension. |

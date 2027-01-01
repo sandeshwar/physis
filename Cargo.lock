@@ -731,8 +731,11 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 name = "physis-blocks"
 version = "0.2.1"
 dependencies = [
+ "physis-core",
+ "physis-equations",
  "physis-materials",
  "physis-sim",
+ "physis-syntax",
 ]
 
 [[package]]
@@ -741,6 +744,7 @@ version = "0.2.1"
 dependencies = [
  "clap",
  "clap_complete",
+ "physis-blocks",
  "physis-core",
  "physis-discir",
  "physis-equations",

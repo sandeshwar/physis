@@ -20,7 +20,8 @@ module      = { item }, EOF ;
 
 item        = domain-decl | material-decl | species-decl | field-decl
             | body-decl | population-decl | law-decl | reaction-decl
-            | couple-decl | solve-decl | function-decl | experiment-decl ;
+            | couple-decl | solve-decl | function-decl | experiment-decl
+            | import-decl | object-decl | scene-decl ;
 
 ident       = ident-start, { ident-part } ;
 ident-start = letter | "_" ;
@@ -114,7 +115,35 @@ function-decl   = ( "function" | "fn" ), ident, "(", [ fn-params ], ")",
                   "=", expression ;
 fn-params       = fn-param, { ",", fn-param }, [ "," ] ;
 fn-param        = ident, [ ":", ( type-ref | dimension ) ] ;
+
+import-decl     = "import", ( quoted-string | raw-string ) ;
+
+object-decl     = "object", ident,
+                  [ "(", [ parameter, { ",", parameter }, [ "," ] ], ")" ],
+                  "{", { object-entry, binding-separator }, "}" ;
+parameter       = ident, ":", expression ;
+object-entry    = let-entry
+                | "piece", ident, "{", bindings, "}"
+                | "part", instance
+                | "connect", path, "to", path, "{", bindings, "}" ;
+
+scene-decl      = "scene", ident, "for", expression,
+                  "{", { scene-entry, binding-separator }, "}" ;
+scene-entry     = let-entry
+                | binding
+                | "place", instance, "{", { path, ":", expression,
+                                            binding-separator }, "}"
+                | "hinge", path, "to", ident, "{", bindings, "}"
+                | "assume", ident, "of", ident, [ "and", ident ],
+                  ":", expression ;
+
+let-entry       = "let", ident, "=", expression ;
+instance        = ident, "=", ident, [ "(", [ arguments ], ")" ] ;
+path            = ident, { ".", ident } ;
 ```
+
+`import`, `object` and `scene` cannot share a module with other declarations. See
+[building blocks](language-reference.md#building-blocks).
 
 Shared pieces:
 

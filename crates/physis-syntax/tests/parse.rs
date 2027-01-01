@@ -698,6 +698,7 @@ solve S2 for 1<s> { target : gpu_auto(precision: f32) }
             Item::Solve(_) => "solve",
             Item::Function(_) => "function",
             Item::Experiment(_) => "experiment",
+            Item::Block(_) => "block",
         })
         .collect();
     assert_eq!(

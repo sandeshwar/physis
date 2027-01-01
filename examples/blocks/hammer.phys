@@ -1,0 +1,32 @@
+// A hammer: a wooden handle with a steel head glued on top.
+object Hammer(length: 30<cm>, head: 10<cm>) {
+    piece handle { shape: cylinder(radius: 1.5<cm>, height: length), material: oak_along_grain }
+    piece head { shape: box(head, 3<cm>, 3<cm>), material: structural_steel }
+    // Acrylic glue sets to this polymer.
+    connect head.bottom to handle.top { glue: pmma, thickness: 0.2<mm> }
+}
+
+object Block(width: 12<cm>, height: 8<cm>) {
+    piece block { shape: box(width, width, height), material: structural_steel }
+}
+
+// The hammer falls onto a block, head first, while its warm head heats the handle.
+scene Drop for 5<s> {
+    floor: structural_steel
+    temperature: 293.15<K>
+    air_temperature: 293.15<K>
+    heat_transfer: 10<W/(m^2*K)>
+    place block = Block() { stands_at: (0, 0, 0)<cm> }
+    place hammer = Hammer() {
+        at: (-2, 1, 50)<cm>,
+        turn: 90<deg>,
+        around: (0, 1, 0),
+        spin: (0, 1, 0)<rad/s>,
+        head.temperature: 333.15<K>
+    }
+    // The library has no bounce for steel that hits slowly, and neither bounce
+    // nor friction for oak that slides on steel.
+    assume restitution of structural_steel and structural_steel: 0.6
+    assume restitution of structural_steel and oak_along_grain: 0.5
+    assume kinetic_friction of structural_steel and oak_along_grain: 0.4
+}

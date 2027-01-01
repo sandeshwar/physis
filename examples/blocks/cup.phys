@@ -1,0 +1,33 @@
+// A cup: a round base, a round wall on top of it, and a handle. Glue needs flat
+// sides, and the only flat sides of a tube are its ends, so the handle hangs from
+// the rim.
+object Cup(radius: 4<cm>, height: 8<cm>, wall: 5<mm>, material: alumina_ceramic) {
+    // The parts are fired together, so the joints are of the same material.
+    let joint = 0.1<mm>
+
+    piece base { shape: cylinder(radius, 1.5 * wall), material: material }
+    piece side { shape: tube(radius, height, wall), material: material }
+    connect side.bottom to base.top { glue: material, thickness: joint }
+
+    // A foot on the rim, an arm outwards and a grip that hangs down from it.
+    piece foot { shape: box(0.8 * wall, 1<cm>, 8<mm>), material: material }
+    piece arm { shape: box(2<cm>, 1<cm>, 8<mm>), material: material }
+    piece grip { shape: box(8<mm>, 1<cm>, 0.6 * height), material: material }
+    connect foot.bottom to side.top { glue: material, thickness: joint, shift: (radius - wall / 2, 0<m>) }
+    connect arm.left to foot.right { glue: material, thickness: joint }
+    connect grip.top to arm.bottom { glue: material, thickness: joint, shift: (6<mm>, 0<m>) }
+}
+
+// It falls 1 m, slightly turned.
+scene Drop for 1<s> {
+    floor: concrete_c30
+    temperature: 293.15<K>
+    place cup = Cup() { at: (0, 0, 100)<cm>, turn: 30<deg>, around: (1, 0, 0) }
+    // The library has no values for this ceramic on concrete or on itself.
+    assume restitution of alumina_ceramic and concrete_c30: 0.4
+    assume static_friction of alumina_ceramic and concrete_c30: 0.5
+    assume kinetic_friction of alumina_ceramic and concrete_c30: 0.4
+    assume restitution of alumina_ceramic and alumina_ceramic: 0.4
+    assume static_friction of alumina_ceramic and alumina_ceramic: 0.5
+    assume kinetic_friction of alumina_ceramic and alumina_ceramic: 0.4
+}

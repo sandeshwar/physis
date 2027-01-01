@@ -7,7 +7,8 @@
 //!
 //! A uniform start and a constant air temperature allow a shortcut. The excess
 //! temperature inside a box is exactly the product of three slabs, and inside a
-//! cylinder that of a slab and an endless cylinder. So each shape needs only
+//! cylinder that of a slab and an endless cylinder. The same holds for a tube,
+//! whose inside meets the same air as its outside. So each shape needs only
 //! one-dimensional profiles, and no grid over its volume.
 
 use crate::Shape;
@@ -70,6 +71,15 @@ impl Cooling {
                     Profile::new(&setup, Direction::Round, radius),
                     slab(2, 0.5 * height),
                 ],
+                Shape::Tube {
+                    radius,
+                    height,
+                    wall,
+                } => vec![
+                    Profile::between(&setup, Direction::Round, radius - wall, radius),
+                    slab(2, 0.5 * height),
+                ],
+                Shape::Shard { .. } => unreachable!("the cells of `field` cool a shard"),
             })
         };
         Self {
@@ -159,7 +169,7 @@ fn outflow(setup: &Setup, profiles: &[Profile]) -> f64 {
                 .map(|other| profiles[other].mean())
                 .product();
             let profile = &profiles[face];
-            profile.area_per_volume() * profile.surface() * others
+            profile.loss() * others
         })
         .sum();
     setup.heat_transfer * (setup.start_k - setup.air_k) * setup.shape.volume() * per_area
@@ -175,36 +185,46 @@ enum Direction {
     Ball,
 }
 
-/// Temperature from the middle (`0`) to the surface (`length`).
+/// Temperature from the middle (`0`), or from the inner side of a tube, to the
+/// surface (`length`).
 #[derive(Clone, Debug)]
 struct Profile {
     direction: Direction,
+    /// Where it starts.
+    inner: f64,
     length: f64,
     cells: Vec<f64>,
     /// Cell volumes times density and specific heat.
     capacities: Vec<f64>,
     /// Heat flow per kelvin from each cell outwards, the last one to the air.
     links: Vec<f64>,
+    /// The same from the first cell to the air on the inner side of a tube.
+    inward: f64,
     diffusivity: f64,
-    /// Surface temperature divided by that of the outermost cell.
+    /// Surface temperature divided by that of the cell below it.
     surface_ratio: f64,
 }
 
 impl Profile {
     fn new(setup: &Setup, direction: Direction, length: f64) -> Self {
-        let width = length / CELLS as f64;
+        Self::between(setup, direction, 0.0, length)
+    }
+
+    fn between(setup: &Setup, direction: Direction, inner: f64, length: f64) -> Self {
+        let width = (length - inner) / CELLS as f64;
         let power = match direction {
             Direction::Slab(_) => 1,
             Direction::Round => 2,
             Direction::Ball => 3,
         };
-        let edge = |cell: usize| cell as f64 * width;
+        let edge = |cell: usize| inner + cell as f64 * width;
         let heat_per_volume = setup.mass / setup.shape.volume() * setup.specific_heat;
         let between = setup.conductivity / width;
         let half_cell = 2.0 * between;
         let to_air = setup.heat_transfer * half_cell / (setup.heat_transfer + half_cell);
         Self {
             direction,
+            inner,
             length,
             cells: vec![1.0; CELLS],
             capacities: (0..CELLS)
@@ -216,6 +236,11 @@ impl Profile {
             links: (1..=CELLS)
                 .map(|i| edge(i).powi(power - 1) * if i == CELLS { to_air } else { between })
                 .collect(),
+            inward: if inner > 0.0 {
+                inner.powi(power - 1) * to_air
+            } else {
+                0.0
+            },
             diffusivity: setup.conductivity / heat_per_volume,
             surface_ratio: half_cell / (setup.heat_transfer + half_cell),
         }
@@ -223,16 +248,22 @@ impl Profile {
 
     /// A time step short enough to follow the fastest change between cells.
     fn step(&self) -> f64 {
-        (self.length / CELLS as f64).powi(2) / self.diffusivity
+        ((self.length - self.inner) / CELLS as f64).powi(2) / self.diffusivity
     }
 
-    fn area_per_volume(&self) -> f64 {
+    /// Temperature of its surface times the area of that, per volume.
+    fn loss(&self) -> f64 {
         let faces = match self.direction {
             Direction::Slab(_) => 1.0,
             Direction::Round => 2.0,
             Direction::Ball => 3.0,
         };
-        faces / self.length
+        if self.inner > 0.0 {
+            // Only a tube has an inner side.
+            let sides = self.length * self.surface() + self.inner * self.inner_surface();
+            return faces * sides / (self.length.powi(2) - self.inner.powi(2));
+        }
+        faces / self.length * self.surface()
     }
 
     fn mean(&self) -> f64 {
@@ -250,6 +281,10 @@ impl Profile {
         self.cells[CELLS - 1] * self.surface_ratio
     }
 
+    fn inner_surface(&self) -> f64 {
+        self.cells[0] * self.surface_ratio
+    }
+
     fn at(&self, point: Vector) -> f64 {
         let distance = match self.direction {
             Direction::Slab(axis) => point[axis].abs(),
@@ -257,8 +292,13 @@ impl Profile {
             Direction::Ball => norm(point),
         };
         // Cell values sit in the middle of each cell.
-        let position = distance / self.length * CELLS as f64 - 0.5;
+        let part = (distance - self.inner) / (self.length - self.inner);
+        let position = part * CELLS as f64 - 0.5;
         if position <= 0.0 {
+            if self.inner > 0.0 {
+                let part = (-2.0 * position).min(1.0);
+                return self.cells[0] * (1.0 - part) + self.inner_surface() * part;
+            }
             return self.cells[0];
         }
         let cell = position as usize;
@@ -273,7 +313,13 @@ impl Profile {
     /// One Crank–Nicolson step, solved by elimination from the middle outwards.
     fn advance(&mut self, seconds: f64) {
         let half = 0.5 * seconds;
-        let inward = |i: usize| if i == 0 { 0.0 } else { self.links[i - 1] };
+        let inward = |i: usize| {
+            if i == 0 {
+                self.inward
+            } else {
+                self.links[i - 1]
+            }
+        };
         let mut upper = vec![0.0; CELLS];
         let mut next = vec![0.0; CELLS];
         for i in 0..CELLS {
@@ -419,6 +465,50 @@ mod tests {
         }
     }
 
+    /// Late in the cooling of an endless tube only the slowest wave is left. Its
+    /// shape solves `f'' + f' / r + z² f = 0` with `f' = Bi f` on the inner and
+    /// `f' = -Bi f` on the outer side, which is followed here in small steps.
+    #[test]
+    fn a_long_tube_matches_its_slowest_wave() {
+        let (inner, outer, biot) = (0.4, 1.0, 2.0);
+        let wave = |z: f64, to: f64| -> [f64; 2] {
+            let steps = 2000;
+            let step = (to - inner) / f64::from(steps);
+            let slope = |r: f64, [f, d]: [f64; 2]| [d, -d / r - z * z * f];
+            (0..steps).fold([1.0, biot], |now, k| {
+                let r = inner + f64::from(k) * step;
+                let ahead = |by: f64, s: [f64; 2]| [0, 1].map(|i| now[i] + by * step * s[i]);
+                let a = slope(r, now);
+                let b = slope(r + 0.5 * step, ahead(0.5, a));
+                let c = slope(r + 0.5 * step, ahead(0.5, b));
+                let d = slope(r + step, ahead(1.0, c));
+                [0, 1].map(|i| now[i] + step / 6.0 * (a[i] + 2.0 * b[i] + 2.0 * c[i] + d[i]))
+            })
+        };
+        let z = root(0.1, 4.0, |z| {
+            let [f, d] = wave(z, outer);
+            -d - biot * f
+        });
+        let mut cooling = Cooling::new(setup(
+            Shape::Tube {
+                radius: outer,
+                height: 1000.0,
+                wall: outer - inner,
+            },
+            biot,
+        ));
+        let above = |cooling: &Cooling, r: f64| cooling.at([0.0, r, 0.0]) - 300.0;
+        cooling.advance(0.2);
+        let early = above(&cooling, inner);
+        for r in [0.55, 0.7, 0.9, outer] {
+            let (got, expected) = (above(&cooling, r) / early, wave(z, r)[0]);
+            assert!((got / expected - 1.0).abs() < 1e-3, "{r}: {got} {expected}");
+        }
+        cooling.advance(0.1);
+        let (got, expected) = (above(&cooling, inner) / early, (-z * z * 0.1).exp());
+        assert!((got / expected - 1.0).abs() < 1e-3, "{got} {expected}");
+    }
+
     #[test]
     fn heat_through_the_surface_equals_the_heat_that_left() {
         for shape in [
@@ -429,6 +519,11 @@ mod tests {
             Shape::Cylinder {
                 radius: 0.7,
                 height: 1.0,
+            },
+            Shape::Tube {
+                radius: 0.9,
+                height: 1.0,
+                wall: 0.6,
             },
         ] {
             let mut cooling = Cooling::new(setup(shape, 3.0));

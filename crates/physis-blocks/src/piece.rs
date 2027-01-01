@@ -41,6 +41,14 @@ impl Piece {
         Ok(piece)
     }
 
+    /// Another shape of the same material.
+    pub(crate) fn reshaped(&self, shape: Shape) -> Self {
+        Self {
+            shape,
+            ..self.clone()
+        }
+    }
+
     /// The shape, whose own coordinates start at the balance point.
     #[must_use]
     pub fn shape(&self) -> Shape {

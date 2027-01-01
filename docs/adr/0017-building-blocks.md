@@ -2,8 +2,9 @@
 
 **Status:** Accepted on 2026-12-31 with the [decisions](#decisions) below.
 Stage 1, [material data](../materials.md#strength-and-toughness), stage 2, one
-piece, and stage 3, [connections and objects](../blocks.md), are done. The rest is
-not implemented.
+piece, stage 3, connections and objects, stage 4, [breaking](../blocks.md#how-breaking-works),
+stage 5, [`.phys` files](../blocks.md#in-a-phys-file), and stage 6,
+[hinges](../blocks.md#how-hinges-work), are done. Stage 6 was not in the accepted design.
 
 ## Goal
 
@@ -62,27 +63,28 @@ large deformation. The material properties stand in for everything smaller.
 
 | Need | Exists | Missing |
 |---|---|---|
-| Materials | 20 records with density, heat and mostly stiffness values; strength for 14 solids, toughness for 6; friction or bounce for 11 *pairs* of materials; units, spread and source | The [listed gaps](../materials.md#missing-values); glue |
-| Shapes | Sphere, box and cylinder as [pieces](../blocks.md); combinations of them and imported surfaces in other crates | A link from combinations and imported surfaces to collision bodies; a round cylinder in the contact solver |
-| Motion | [Contact solver](../contact-solver.md) for many rigid bodies; friction and bounce chosen, and impulse and loss reported, for each contact | Peak force of a hit: the solver computes impulse only |
-| Connections | Centre-to-centre rods and sliders; a [static frame solver](../truss.md); unbreakable [glue](../blocks.md) that conducts heat | Glue that fails, bolts, hinges, and heat between objects that touch |
+| Materials | 20 records with density, heat and mostly stiffness values; strength for 14 solids, toughness for 9, fracture energy for concrete; friction or bounce for 11 *pairs* of materials; units, spread and source | The [listed gaps](../materials.md#missing-values); glue |
+| Shapes | Sphere, box, cylinder and tube as [pieces](../blocks.md); combinations of them and imported surfaces in other crates | A link from combinations and imported surfaces to collision bodies; a round cylinder in the contact solver |
+| Motion | [Contact solver](../contact-solver.md) for many rigid bodies; friction and bounce chosen, and impulse and loss reported, for each contact; [peak force](../blocks.md#how-breaking-works) of a hit, estimated from materials and shapes | A force that includes how much the whole object gives way |
+| Connections | Centre-to-centre rods and sliders; a [static frame solver](../truss.md); [glue](../blocks.md) that conducts heat and fails; [hinges](../blocks.md#how-hinges-work) between objects | Glue that peels off, bolts, hinges that rub or break, and heat between objects that touch |
 | Deformation | [Material points](0013-material-point-method.md) with yielding and damage | More than one body in `physis run` |
 | Several solvers together | An exchange interface with rollback in `physis-runtime` | Pieces that take part in it |
-| Reuse | Pure functions in `.phys` | Reusable objects and imports |
+| Reuse | Pure functions in `.phys`; [objects with parameters, and imports](../language-reference.md#building-blocks) | Repeating a part without writing it out |
 
 ## How it would read
 
-Proposed syntax, not accepted by the current parser:
+The accepted syntax, with all settings in the
+[language reference](../language-reference.md#building-blocks):
 
-```text
+```phys
 object Hammer(length: 30<cm>) {
     piece handle { shape: cylinder(radius: 1.5<cm>, height: length), material: oak_along_grain }
-    piece head   { shape: box(10<cm>, 3<cm>, 3<cm>), material: structural_steel }
-    connect head to handle.top { glue: epoxy, thickness: 0.2<mm> }
+    piece head { shape: box(10<cm>, 3<cm>, 3<cm>), material: structural_steel }
+    connect head to handle.top { glue: pmma, thickness: 0.2<mm> }
 }
 ```
 
-`epoxy` is not in the material library yet. By rule 6, this would stop and say
+`epoxy` is not in the material library yet. By rule 6, using it stops and says
 so.
 
 ## Order of work
@@ -108,14 +110,28 @@ Each stage ends with a check that can fail.
    naturally, so only totals are compared there. The hammer is the first object.
    *Result:* all of it holds; the [checks and limits](../blocks.md#what-was-checked)
    are listed. The library still has no epoxy, so the hammer is glued with acrylic.
-4. **Breaking.** Connections fail first, then pieces. *Check:* a bar in bending
+4. **Breaking (done).** Connections fail first, then pieces. *Check:* a bar in bending
    fails at the load given by the textbook formula, and the weaker of glue and
-   wood gives way.
-5. **Language and library.** The syntax above, imports, and a starter set: cup,
+   wood gives way. *Result:* both hold: a loaded concrete bar breaks at 1.02 times
+   that load and not at 0.98. During a hit the vibration of the object has to be
+   followed, because the load of a rigid one can be wrong by a factor of ten. The
+   [checks](../blocks.md#what-was-checked) and [limits](../blocks.md#limits) are
+   listed. A crack also needs energy, which is taken from the hit where the library
+   has a value. It has none for oak.
+5. **Language and library (done).** The syntax above, imports, and a starter set: cup,
    table, hammer. *Check:* a `.phys` file and the Rust version give the same
-   result.
+   result. *Result:* the hammer and a cup that slides off a table and breaks give
+   identical reports. The cup first had eight flat walls, because glue cannot close
+   a ring. It now has a round one: a tube, whose hole counts in contacts, mass,
+   heat and bending, and whose wall cracks into shards where it is hit.
+6. **Hinges (done, added later).** The next connection in the table of blocks: an
+   object turns on a pin that another object or the ground holds. *Check:* a swinging
+   bar keeps its energy and pulls with 5/2 of its weight at the lowest point, and a
+   toppling chimney breaks at a third of its height, as the textbook says. *Result:*
+   both hold. A hinge has no friction and never breaks. It joins objects in a scene, so
+   a folding chair cannot be one object yet.
 
-Stages 1 to 4 are a Rust library, in a new crate above the solvers. Existing
+All stages are a Rust library, in a new crate above the solvers. Existing
 modules and results do not change.
 
 ## Known difficulties
@@ -123,17 +139,20 @@ modules and results do not change.
 - **Several pieces need more from the contact solver (solved in stage 3).** The
   solver now asks for the values of each contact and reports what it did. Results
   of existing programs do not change. Objects wedged between others remain the
-  hardest case: they are slow, and up to about 1 % of the energy can stay
+  hardest case: they are slow, and a few percent of the energy can stay
   unexplained.
-- **Force of a hit.** Stress needs a force and a duration, and the contact solver
-  has neither. Stage 4 needs a contact stiffness, estimated from the two
-  materials and shapes. This is the largest uncertainty in the plan.
+- **Force of a hit (estimated in stage 4).** Stress needs a force and a duration,
+  and the contact solver has neither. Both now come from the stiffness and strength
+  of the two surfaces. The estimate errs on the large side, and remains the largest
+  uncertainty.
 - **Several supports.** How a table's weight divides over four legs depends on
   how much each part bends. Rigid pieces cannot answer that, so such objects
   need stiffness, for example from the frame solver. This is why the hammer
-  comes before the table.
+  came before the table. It is still open: the table stands, but how its weight
+  divides is arbitrary.
 - **Brittle materials vary.** Two identical glasses break at different loads. The
-  result should be a likelihood or a range, not one exact threshold.
+  result should be a likelihood or a range, not one exact threshold. Stage 4 reports
+  the range that follows from the published spread, and breaks at its middle.
 - **Cost.** A room of detailed objects is too slow if every piece is resolved.
   Rule 5 has to work well, and its estimates must err towards computing more.
 

@@ -165,6 +165,8 @@ fn ambiguous_declarations_and_bindings_are_rejected_in_their_own_scopes() {
         ("T", "field T : Scalar<K> field T : Scalar<Pa>"),
         ("a", "law L { let a = 1; let a = 2; a == 2 }"),
         ("timestep", "solve L for 1<s> { timestep: 1; timestep: 2 }"),
+        ("A", "object A {} object A {}"),
+        ("S", "scene S for 1<s> {} scene S for 1<s> {}"),
     ] {
         assert!(
             diagnostics(source).iter().any(|d| matches!(&d.kind,
@@ -177,6 +179,10 @@ fn ambiguous_declarations_and_bindings_are_rejected_in_their_own_scopes() {
         diagnostics("material A { k: 1<W/(m*K)> } material B { k: 2<W/(m*K)> }"),
         vec![]
     );
+    assert_eq!(diagnostics("object A {} scene A for 1<s> {}"), vec![]);
+    let mixed = diagnostics("object A {} material A {}");
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].kind, DiagnosticKind::MixedModule);
     let tissue = include_str!("../../../examples/tissue_oxygen_2d.phys");
     assert_eq!(diagnostics(tissue), vec![]);
 }

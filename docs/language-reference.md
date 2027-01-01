@@ -128,6 +128,85 @@ literal paths, tuples and booleans, and checks parameter combinations.
 `simulate`. The [simulation guide](simulations.md) explains each model's
 inputs, output options and physical limitations.
 
+### Building blocks
+
+A module can instead describe [building blocks](blocks.md): objects made of
+pieces, and scenes in which they fall, hit, cool and break. Such a module holds
+only `import`, `object` and `scene`.
+
+```phys
+import "hammer.phys"
+
+object Pair(gap: 20<cm>, wood: oak_along_grain) {
+    let thick = 1<cm>
+    piece bar { shape: box(gap, 4<cm>, thick), material: wood }
+    part left = Hammer(length: 25<cm>)
+    connect left.handle.bottom to bar.top {
+        glue: pmma, thickness: 0.2<mm>, shift: (-gap / 4, 0<m>), turn: 90<deg>
+    }
+}
+
+scene Drop for 2<s> {
+    floor: structural_steel
+    temperature: 293.15<K>
+    place pair = Pair() { at: (0, 0, 1)<m>, turn: 30<deg>, around: (1, 0, 0) }
+    hinge pair.bar.right to floor { axis: (0, 1, 0), length: 4<cm> }
+    assume restitution of structural_steel and oak_along_grain: 0.5
+    assume fracture_energy of oak_along_grain: 18000<J/m^2>
+}
+```
+
+**`import`** names a file, relative to the one it stands in. Its objects can then
+be used; its scenes, and the objects that it imports itself, cannot. Two objects
+with one name are an error.
+
+**`object`** has parameters, all with a default. Values are given in order or by
+name, and must be of the same kind as the default. Statements are read from top to
+bottom:
+
+- `let` names a value.
+- `piece` needs a `shape`, which is `sphere(radius)`, `cylinder(radius, height)`,
+  `tube(radius, height, wall)` or `box(x, y, z)`, and a `material` from the
+  [library](materials.md). The radius of a tube is the outer one. Only its `top` and
+  `bottom` are flat, as for a cylinder.
+- `part` is another object.
+- `connect A to B` glues the new part `A` to `B`, which is already in place. The
+  first piece or part of an object is where it starts. `B` ends in a side: `top`,
+  `bottom`, `right`, `left`, `back` or `front`. `A` can name its side too, and
+  otherwise uses the opposite one. A piece inside a part is written `left.handle`.
+  `glue` and `thickness` are needed. `shift` moves the part over the side of `B`,
+  along the two axes of that side in the order x, y, z, and `turn` turns it.
+
+Everything must end up connected.
+
+**`scene`** says for how long. Its settings are:
+
+| Setting | Meaning | If left out |
+| --- | --- | --- |
+| `floor` | Material of the floor | no floor |
+| `floor_height`, `floor_normal` | Distance from the origin, and direction out of the floor | 0, straight up |
+| `gravity` | A number that pulls down, or three | 9.80665 m/s² |
+| `air_temperature`, `heat_transfer` | Air that cools or warms | no air |
+| `temperature` | Of all objects at the start | must be given for each |
+| `rebound_tolerance`, `temperature_tolerance`, `relative_tolerance` | How large an effect may be and be left out | 1 mm, 0.1 K, 0.01 |
+
+`place` puts an object into the scene. It needs `at`, the place of its balance
+point, or `stands_at`, the place below that point at the height of the lowest
+point. `turn` with `around`, `velocity`, `spin` and `temperature` are optional, and
+`head.temperature` sets one piece.
+
+`hinge A to B` lets the object `A` turn on a pin that the object `B` holds, or the ground
+if `B` is `floor`. It needs the direction of the pin as `axis`, and its `length`. Either
+`A` ends in a flat side of a piece, and the pin goes through the middle of that side,
+moved by `shift` if given. Or `A` is only the name of the object, and `at` says where the
+middle of the pin is. All of this describes the start, in the directions of the scene.
+
+`assume` supplies a value that the library
+does not have; friction and bounce need two materials. The report marks it.
+
+Numbers can use `+ - * / ^`, `|x|`, `pi`, `sin`, `cos`, `tan`, `sqrt`, `min` and
+`max`, and their units are checked. An angle can be written with or without a unit.
+
 ## What `physis check` does
 
 `physis check` reads one file, parses it with `physis_syntax::parse`, and runs
@@ -282,11 +361,12 @@ The concrete rules that matter in practice:
 Exactly these symbols resolve without a prefix:
 
 ```text
-m  kg  g  s  A  K  mol  cd  rad  sr
+m  kg  g  s  A  K  mol  cd  rad  deg  sr
 N  Pa  J  W  Hz  C  V  F  L  l
 ```
 
-`rad` and `sr` have no SI exponents and carry the `Angle` ratio kind; they are
+`deg` is `π/180 rad`.
+`rad`, `deg` and `sr` have no SI exponents and carry the `Angle` ratio kind; they are
 not interchangeable with the plain dimensionless unit `1`. `g` is `1e-3 kg`;
 `L` and `l` are `1e-3 m³`.
 The derived symbols expand to base dimensions, for example `Pa` is
@@ -327,7 +407,7 @@ unit appeared. It calls `physis_core::parse_unit`; the core function returns
 the original text and a byte offset.
 
 The blueprint's `Angle`, `Strain`, and `Stoichiometry` dimensionless ratios are
-distinct `RatioKind`s rather than plain dimensionless numbers. `rad` and `sr`
+distinct `RatioKind`s rather than plain dimensionless numbers. `rad`, `deg` and `sr`
 parse to the `Angle` kind; the checker rejects mixing an angle with a plain
 number.
 

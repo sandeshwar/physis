@@ -71,10 +71,29 @@ position_sweeps }`; zero budgets are rejected).
   Rotating
   meshes and multi-point manifolds are recomputed without warm starting.
   The solver has a finite iteration budget (128 position sweeps for
-  contact-only scenes and 256 with links/sliders by default). The resulting
+  contact-only scenes and 256 with links, sliders or pins by default). The resulting
   residuals and cap hits are reported in `SolverStats`; monitor gaps,
   penetration and truncation warnings and refine the time step in tall
   stacks.
+
+### Pins and hinges
+
+`World::add_pin(i, j, point, free)` holds two bodies together at a point, around which
+they can turn. With a `free` direction they can also move apart along it.
+`World::add_hinge(i, j, middle, axis, length)` is two pins, one at each end of an axle,
+so that only turning is left. A pinned pair still collides elsewhere.
+
+All pins are solved together and exactly, not one after the other. As for a
+rod, one impulse makes the points meet at the end of a step, and a second one makes them
+move alike (RATTLE), so a pendulum neither gains nor loses energy in the long run. Its
+error shrinks with the square of the step. In each sweep the contacts are solved first
+and then the pins. `World::pin_pushes` returns the impulses of the last step, and
+`World::match_pins` restores matching speeds after you have set one.
+
+`cargo test -p physis-sim --test contact_pins` compares a pendulum and a double pendulum
+with their equations, a thrown pair with its momentum, and a struck bat with its sweet
+spot. Pins cannot share a world with links or sliders. They have no friction and no
+limits. A body that does not turn can be pinned only at its centre.
 
 ### Rolling, torsional, pair and manifold options
 
@@ -133,6 +152,22 @@ position_sweeps }`; zero budgets are rejected).
   takes about 20 sweeps instead of 240; for two close corners with very high
   friction it can take more. It is off by default, so existing trajectories stay
   unchanged.
+- **A heavy body on a light one:** sweeps over one contact after the other hardly
+  get anywhere here, and can go around in circles where friction nearly holds a light
+  body like a strut. `World::set_direct_solve(true)` then solves each group of up to
+  96 contact points at once, with Newton's method on contacts that start out a little
+  soft and are made harder step by step. For velocities it starts when the sweeps have
+  used up their budget, and its result is kept only if it leaves less uncorrected. For
+  positions it starts after 64 sweeps. Velocities need the corners on a plane from
+  above and the default restitution mode; rolling and torsional friction, links,
+  sliders and pins are not covered. It is off by default.
+- **New overlaps:** moving two overlapping bodies apart can push a light one into a
+  third. By default the solver moves only pairs that it found before, so it
+  reports success, and finds the new overlap in the next step.
+  `World::set_overlap_recheck(true)` looks again until nothing overlaps, and
+  `World::parted_pairs` names the pairs that it found. It costs one more search for
+  pairs in each internal step, and is off by default, so existing trajectories stay
+  unchanged. It has no effect in worlds with links, sliders or pins.
 
 ## Reproduce the sparse-scene benchmark
 

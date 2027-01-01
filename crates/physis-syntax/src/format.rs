@@ -4,6 +4,8 @@
 //! same tree, and it is idempotent: formatting a parsed module twice yields
 //! the same text.
 
+mod blocks;
+
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Constitutive, Couple, Dimension, Domain,
     DomainSet, Expr, ExprKind, Field, FieldType, Frame, Function, Item, Law, Material, Member,
@@ -56,6 +58,7 @@ fn format_item(out: &mut String, item: &Item) {
         Item::Couple(couple) => format_couple(out, couple),
         Item::Solve(solve) => format_solve(out, solve),
         Item::Function(function) => format_function(out, function),
+        Item::Block(block) => blocks::format_block(out, block),
     }
 }
 
@@ -573,14 +576,7 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                match arg {
-                    Argument::Positional(value) => write_expr(out, value, 0),
-                    Argument::Named { name, value } => {
-                        out.push_str(name);
-                        out.push_str(": ");
-                        write_expr(out, value, 0);
-                    }
-                }
+                write_argument(out, arg);
             }
             out.push(')');
         }
@@ -674,6 +670,17 @@ fn write_expr(out: &mut String, expr: &Expr, min: u8) {
     }
     if wrap {
         out.push(')');
+    }
+}
+
+fn write_argument(out: &mut String, arg: &Argument) {
+    match arg {
+        Argument::Positional(value) => write_expr(out, value, 0),
+        Argument::Named { name, value } => {
+            out.push_str(name);
+            out.push_str(": ");
+            write_expr(out, value, 0);
+        }
     }
 }
 

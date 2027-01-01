@@ -1,0 +1,23 @@
+// A hammer that swings on a hinge, as in a machine that tests how hard a bar is to
+// break.
+import "hammer.phys"
+
+object Bar(height: 30<cm>, width: 4<cm>, material: concrete_c30) {
+    piece bar { shape: box(width, width, height), material: material }
+}
+
+// The hammer starts level and hits the standing bar at the lowest point.
+scene Swing for 1<s> {
+    floor: structural_steel
+    temperature: 293.15<K>
+    place bar = Bar() { stands_at: (-7.5, 0, 0)<cm> }
+    // Its balance point is 28.7 cm from the end of the handle, which is then at x = 0.
+    place hammer = Hammer() { at: (28.7, 0, 50)<cm>, turn: 90<deg>, around: (0, 1, 0) }
+    hinge hammer.handle.bottom to floor { axis: (0, 1, 0), length: 4<cm> }
+    // The library has no values for these pairs.
+    assume restitution of structural_steel and concrete_c30: 0.3
+    assume kinetic_friction of structural_steel and concrete_c30: 0.4
+    assume restitution of concrete_c30 and concrete_c30: 0.3
+    assume static_friction of concrete_c30 and concrete_c30: 0.6
+    assume kinetic_friction of concrete_c30 and concrete_c30: 0.5
+}

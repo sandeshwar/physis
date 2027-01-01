@@ -48,6 +48,9 @@ impl World {
                 "slider travel interval must be finite, increasing and contain zero".into(),
             );
         }
+        if !self.pins.is_empty() {
+            return Err("pins cannot share a world with links or sliders".into());
+        }
         if i == j || i >= self.bodies.len() || j >= self.bodies.len() {
             return Err("slider requires two distinct existing body indices".into());
         }

@@ -8,7 +8,10 @@
 //!
 //! [`Span`]: crate::Span
 
+pub mod blocks;
+
 use crate::Span;
+use blocks::Block;
 
 /// A top-level declaration.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +28,7 @@ pub enum Item {
     Couple(Couple),
     Solve(Solve),
     Function(Function),
+    Block(Block),
 }
 
 impl Item {
@@ -43,6 +47,7 @@ impl Item {
             Item::Couple(item) => item.span,
             Item::Solve(item) => item.span,
             Item::Function(item) => item.span,
+            Item::Block(item) => item.span(),
         }
     }
 }

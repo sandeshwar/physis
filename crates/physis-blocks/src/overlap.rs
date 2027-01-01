@@ -8,14 +8,18 @@ use crate::vector::{Place, Vector, cross, dot, norm, scale, sub};
 const SLACK: f64 = 1e-9;
 
 /// Whether the insides of two shapes overlap. Shapes that only touch do not.
-/// A cylinder counts as the 64-sided form that is used for collisions.
+/// A round side counts as the 64 flat ones that are used for collisions, and a
+/// tube as 64 convex parts around its hole.
 pub(crate) fn overlap(a: (&Shape, &Place), b: (&Shape, &Place)) -> Result<bool, BlockError> {
     let slack = SLACK * a.0.reach().min(b.0.reach());
     if norm(sub(a.1.position, b.1.position)) >= a.0.reach() + b.0.reach() - slack {
         return Ok(false);
     }
-    Ok(match (a.0.hull()?, b.0.hull()?) {
-        (Some(first), Some(second)) => hulls_overlap(&first, a.1, &second, b.1, slack),
+    Ok(match (a.0.hulls()?, b.0.hulls()?) {
+        (Some(first), Some(second)) => first.iter().any(|part| {
+            let mut others = second.iter();
+            others.any(|other| hulls_overlap(part, a.1, other, b.1, slack))
+        }),
         // At least one is a sphere: compare its centre with the other shape.
         (None, _) => b.0.distance(b.1.inward(a.1.position)) < a.0.reach() - slack,
         (_, None) => a.0.distance(a.1.inward(b.1.position)) < b.0.reach() - slack,
@@ -123,5 +127,45 @@ mod tests {
             let high = across.shifted([0.0, 0.0, 2.0 * half_diagonal + gap]);
             assert_eq!(overlap((&rod, &low), (&rod, &high)).unwrap(), expected);
         }
+    }
+
+    /// Things fit into the hole of a tube, and the wall takes up space.
+    #[test]
+    fn a_hole_is_free() {
+        let tube = Shape::Tube {
+            radius: 0.5,
+            height: 1.0,
+            wall: 0.1,
+        };
+        let ball = Shape::Sphere { radius: 0.3 };
+        let rod = Shape::Cylinder {
+            radius: 0.3,
+            height: 3.0,
+        };
+        let bar = Shape::Box {
+            size: [0.5, 0.5, 2.0],
+        };
+        for inside in [ball, rod, bar] {
+            check(tube, inside, at([0.0; 3], STRAIGHT), false);
+            check(tube, inside, at([0.2, 0.0, 0.0], STRAIGHT), true);
+        }
+        check(tube, ball, at([0.0999, 0.0, 0.0], STRAIGHT), false);
+        // A smaller tube inside, and one linked through the other like a chain.
+        let small = Shape::Tube {
+            radius: 0.39,
+            height: 1.0,
+            wall: 0.05,
+        };
+        check(tube, small, at([0.0; 3], STRAIGHT), false);
+        check(tube, small, at([0.02, 0.0, 0.0], STRAIGHT), true);
+        let flat = Shape::Tube {
+            radius: 0.5,
+            height: 0.1,
+            wall: 0.1,
+        };
+        let quarter = std::f64::consts::FRAC_1_SQRT_2;
+        let upright = [quarter, quarter, 0.0, 0.0];
+        check(flat, flat, at([0.45, 0.0, 0.0], upright), false);
+        check(flat, flat, at([0.95, 0.0, 0.0], upright), true);
     }
 }

@@ -1,9 +1,12 @@
 //! Objects: pieces held together by glue. An object is a block too, so it can
 //! be glued into a larger one.
 
+use std::f64::consts::{PI, TAU};
+
 use physis_materials::MaterialRecord;
 use physis_sim::geometry::Mesh;
 
+use crate::inside::{Site, cut};
 use crate::overlap::overlap;
 use crate::shape::{Flat, Outline};
 use crate::vector::{Place, Vector, add, cross, dot, rotate, scale, sub, turn_between, unrotate};
@@ -11,8 +14,12 @@ use crate::{BlockError, Library, Piece, Shape, Side, invalid};
 
 /// Sizes that differ by less than this fraction count as equal.
 const SLACK: f64 = 1e-9;
+/// A ring of glue lies around the axis of a wall if it is off by less than this
+/// part of the wall's size.
+const ALIGNED: f64 = 1e-6;
 
-/// A layer of glue. It cannot break yet.
+/// A layer of glue. It gives way inside when the load reaches the tensile
+/// strength of its material; its grip on the pieces counts as stronger.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Glue {
     /// Material id. The layer has the mass and carries the heat of this
@@ -22,7 +29,7 @@ pub struct Glue {
     pub thickness: f64,
 }
 
-/// A place on a flat side of one piece, where something is glued.
+/// A place on a flat side of one piece, where something is glued or hinged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spot {
     piece: Option<String>,
@@ -116,38 +123,167 @@ pub(crate) struct Layer {
     pub place: Place,
 }
 
+impl Layer {
+    /// The two halves of the layer, on its first and on its second piece.
+    pub fn halves(&self) -> [(Piece, Place); 2] {
+        let [low, high] = cut(self.piece.shape(), 2, 0.0);
+        [low, high].map(|(shape, middle)| {
+            let offset = Place::ORIGIN.shifted([0.0, 0.0, middle]);
+            (self.piece.reshaped(shape), self.place.hold(&offset))
+        })
+    }
+}
+
+/// Glue that is left on a piece after its layer broke. It has mass and holds
+/// heat, but nothing touches it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Remains {
+    pub part: usize,
+    pub piece: Piece,
+    pub place: Place,
+}
+
+/// One part of a broken object, in the coordinates of the whole.
+#[derive(Clone, Debug)]
+pub(crate) struct Fragment {
+    pub object: Object,
+    /// For each piece, the piece it was in before, and its place in that one's
+    /// coordinates.
+    pub from: Vec<(usize, Place)>,
+}
+
+/// The two sides of a crack along a wall, or the only one of a tube that had no
+/// crack yet, each with its place in the wall's own coordinates. The angle is
+/// counted around the tube's axis from the x axis.
+fn slit(shape: Shape, angle: f64) -> Vec<(Shape, Place)> {
+    let (radius, height, wall, arcs) = match shape {
+        Shape::Tube {
+            radius,
+            height,
+            wall,
+        } => (radius, height, wall, vec![[angle, angle + TAU]]),
+        Shape::Shard {
+            radius,
+            height,
+            wall,
+            arc,
+        } => {
+            let half = 0.5 * arc;
+            (radius, height, wall, vec![[-half, angle], [angle, half]])
+        }
+        whole => return vec![(whole, Place::ORIGIN)],
+    };
+    let axis = [-shape.aside(), 0.0, 0.0];
+    let parts = arcs.into_iter().map(|[from, to]| {
+        let part = Shape::Shard {
+            radius,
+            height,
+            wall,
+            arc: to - from,
+        };
+        let (sin, cos) = (0.25 * (from + to)).sin_cos();
+        let place = Place {
+            position: axis,
+            orientation: [cos, 0.0, 0.0, sin],
+        };
+        let offset = Place::ORIGIN.shifted([part.aside(), 0.0, 0.0]);
+        (part, place.hold(&offset))
+    });
+    parts.collect()
+}
+
+/// Whether a point in the coordinates of a wall lies past this angle.
+fn past(shape: Shape, point: Vector, angle: f64) -> bool {
+    point[1].atan2(point[0] + shape.aside()) > angle
+}
+
+/// How a layer of glue lies around the axis of a wall, if it covers a whole end
+/// of it: the angle of the layer's x axis from that of the wall, and whether both
+/// count in the same direction.
+fn around(wall: &Part, layer: &Piece, place: &Place) -> Option<(f64, bool)> {
+    let (shape, film) = (wall.piece.shape(), layer.shape());
+    if !matches!(film, Shape::Tube { .. } | Shape::Shard { .. }) {
+        return None;
+    }
+    let local = wall.place.inward(place.outward([-film.aside(), 0.0, 0.0]));
+    let off = (local[0] + shape.aside()).hypot(local[1]);
+    if off > ALIGNED * shape.reach() {
+        return None;
+    }
+    let turned = |axis: Vector| {
+        let world = rotate(place.orientation, axis);
+        unrotate(wall.place.orientation, world)
+    };
+    let ahead = turned([1.0, 0.0, 0.0]);
+    let same = turned([0.0, 0.0, 1.0])[2] > 0.0;
+    Some((ahead[1].atan2(ahead[0]), same))
+}
+
+/// The part of a layer of glue, or of what is left of it, below each side of a
+/// crack along the wall it is on.
+fn film(wall: &Part, piece: &Piece, place: &Place, angle: f64) -> Vec<(Piece, Place, bool)> {
+    let whole = |upper| vec![(piece.clone(), *place, upper)];
+    let Some((ahead, same)) = around(wall, piece, place) else {
+        let upper = past(wall.piece.shape(), wall.place.inward(place.position), angle);
+        return whole(upper);
+    };
+    let there = if same { angle - ahead } else { ahead - angle };
+    let there = (there + PI).rem_euclid(TAU) - PI;
+    let halves = slit(piece.shape(), there);
+    let single = halves.len() == 1;
+    halves
+        .into_iter()
+        .enumerate()
+        .map(|(k, (shape, inner))| {
+            let upper = !single && (k == 1) == same;
+            (piece.reshaped(shape), place.hold(&inner), upper)
+        })
+        .collect()
+}
+
 /// Pieces held together so that they move as one.
 ///
 /// Its coordinates are those of its first piece, which start at the balance
 /// point of that piece. Its mass, balance point and inertia are the sums over
-/// all pieces and layers of glue.
+/// all pieces and layers of glue. The two parts of a broken object keep its
+/// coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     name: String,
     parts: Vec<Part>,
     layers: Vec<Layer>,
+    remains: Vec<Remains>,
 }
 
 impl From<Piece> for Object {
     /// An object of one piece, both called `piece`.
     fn from(piece: Piece) -> Self {
-        Self::new("piece", "piece", piece)
-    }
-}
-
-impl Object {
-    /// Start an object with its first piece.
-    #[must_use]
-    pub fn new(name: &str, first: &str, piece: Piece) -> Self {
         Self {
-            name: name.to_string(),
+            name: "piece".to_string(),
             parts: vec![Part {
-                name: first.to_string(),
+                name: "piece".to_string(),
                 piece,
                 place: Place::ORIGIN,
             }],
             layers: Vec::new(),
+            remains: Vec::new(),
         }
+    }
+}
+
+impl Object {
+    /// Start an object with its first piece, or with another object. A single
+    /// piece gets the name `first`, and the pieces of an object become
+    /// `first/…`.
+    #[must_use]
+    pub fn new(name: &str, first: &str, block: impl Into<Self>) -> Self {
+        let mut object = block.into();
+        object.name = name.to_string();
+        let single = object.parts.len() == 1;
+        for part in &mut object.parts {
+            part.name = inner_name(first, &part.name, single);
+        }
+        object
     }
 
     /// Glue a piece or another object on. A single piece gets the name `name`,
@@ -228,11 +364,7 @@ impl Object {
         let single = part.parts.len() == 1;
         let mut added = Vec::with_capacity(part.parts.len());
         for inner in part.parts {
-            let full = if single {
-                name.to_string()
-            } else {
-                format!("{name}/{}", inner.name)
-            };
+            let full = inner_name(name, &inner.name, single);
             if self.parts.iter().any(|known| known.name == full) {
                 return Err(invalid(format!("{} already has a {full}", self.name)));
             }
@@ -262,8 +394,181 @@ impl Object {
                 place: place.hold(&inner.place),
                 ..inner
             }));
+        self.remains
+            .extend(part.remains.into_iter().map(|left| Remains {
+                part: first + left.part,
+                place: place.hold(&left.place),
+                ..left
+            }));
         self.parts.append(&mut added);
         Ok(())
+    }
+
+    /// The parts left when the object breaks there: two, or one that a crack
+    /// along a wall leaves in one piece or held together by glue. The first one
+    /// has the object's first piece and keeps its name. No mass is lost: a broken
+    /// layer leaves half of its glue on each side.
+    pub(crate) fn broken(&self, site: Site) -> Vec<Fragment> {
+        let mut whole = self.clone();
+        let mut from: Vec<(usize, Place)> =
+            (0..self.parts.len()).map(|k| (k, Place::ORIGIN)).collect();
+        match site {
+            Site::Layer(index) => {
+                let layer = whole.layers.remove(index);
+                let halves = layer.halves().into_iter().zip(layer.pieces);
+                whole
+                    .remains
+                    .extend(halves.map(|((piece, place), part)| Remains { part, piece, place }));
+            }
+            Site::Cut { part, axis, at } => {
+                let old = &self.parts[part];
+                let upper = self.parts.len();
+                let above = |place: &Place| old.place.inward(place.position)[axis] > at;
+                let halves = cut(old.piece.shape(), axis, at);
+                for ((shape, middle), end) in halves.into_iter().zip(["a", "b"]) {
+                    let mut offset = [0.0; 3];
+                    offset[axis] = middle;
+                    let half = Part {
+                        name: format!("{}-{end}", old.name),
+                        piece: old.piece.reshaped(shape),
+                        place: old.place.hold(&Place::ORIGIN.shifted(offset)),
+                    };
+                    let middle = Place::ORIGIN.shifted(offset);
+                    if end == "a" {
+                        whole.parts[part] = half;
+                        from[part] = (part, middle);
+                    } else {
+                        whole.parts.push(half);
+                        from.push((part, middle));
+                    }
+                }
+                for layer in &mut whole.layers {
+                    if above(&layer.place) {
+                        layer.pieces = layer.pieces.map(|k| if k == part { upper } else { k });
+                    }
+                }
+                for left in &mut whole.remains {
+                    if left.part == part && above(&left.place) {
+                        left.part = upper;
+                    }
+                }
+            }
+            Site::Slit { part, angle } => {
+                let old = &self.parts[part];
+                let halves = slit(old.piece.shape(), angle);
+                let numbers = [part, self.parts.len()];
+                let single = halves.len() == 1;
+                for (k, (shape, place)) in halves.into_iter().enumerate() {
+                    let side = Part {
+                        name: if single {
+                            old.name.clone()
+                        } else {
+                            format!("{}-{}", old.name, ["a", "b"][k])
+                        },
+                        piece: old.piece.reshaped(shape),
+                        place: old.place.hold(&place),
+                    };
+                    if k == 0 {
+                        whole.parts[part] = side;
+                        from[part] = (part, place);
+                    } else {
+                        whole.parts.push(side);
+                        from.push((part, place));
+                    }
+                }
+                let number = |upper: bool| numbers[usize::from(upper && !single)];
+                let layers = std::mem::take(&mut whole.layers).into_iter();
+                whole.layers = layers
+                    .flat_map(|layer| {
+                        if !layer.pieces.contains(&part) {
+                            return vec![layer];
+                        }
+                        film(old, &layer.piece, &layer.place, angle)
+                            .into_iter()
+                            .map(|(piece, place, upper)| Layer {
+                                pieces: layer
+                                    .pieces
+                                    .map(|k| if k == part { number(upper) } else { k }),
+                                piece,
+                                place,
+                                ..layer
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let remains = std::mem::take(&mut whole.remains).into_iter();
+                whole.remains = remains
+                    .flat_map(|left| {
+                        if left.part != part {
+                            return vec![left];
+                        }
+                        film(old, &left.piece, &left.place, angle)
+                            .into_iter()
+                            .map(|(piece, place, upper)| Remains {
+                                part: number(upper),
+                                piece,
+                                place,
+                            })
+                            .collect()
+                    })
+                    .collect();
+            }
+        }
+        // Everything that still hangs together with the first piece.
+        let mut kept = vec![false; whole.parts.len()];
+        kept[0] = true;
+        while let Some(layer) = whole
+            .layers
+            .iter()
+            .find(|layer| kept[layer.pieces[0]] != kept[layer.pieces[1]])
+        {
+            kept[layer.pieces[0]] = true;
+            kept[layer.pieces[1]] = true;
+        }
+        let sides = [true, false].into_iter().filter(|side| kept.contains(side));
+        sides
+            .map(|side| {
+                let mine: Vec<usize> = (0..kept.len()).filter(|&k| kept[k] == side).collect();
+                let number = |part: usize| mine.iter().position(|&k| k == part);
+                let parts: Vec<Part> = mine.iter().map(|&k| whole.parts[k].clone()).collect();
+                let name = if side {
+                    self.name.clone()
+                } else {
+                    format!("{}/{}", self.name, parts[0].name)
+                };
+                let layers = whole.layers.iter().filter_map(|layer| {
+                    Some(Layer {
+                        pieces: [number(layer.pieces[0])?, number(layer.pieces[1])?],
+                        ..layer.clone()
+                    })
+                });
+                let remains = whole.remains.iter().filter_map(|left| {
+                    Some(Remains {
+                        part: number(left.part)?,
+                        ..left.clone()
+                    })
+                });
+                Fragment {
+                    object: Self {
+                        name,
+                        parts,
+                        layers: layers.collect(),
+                        remains: remains.collect(),
+                    },
+                    from: mine.iter().map(|&k| from[k]).collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// Where a spot is, in the object's own coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockError::Invalid`] if there is no such piece, or if that side is
+    /// not flat.
+    pub fn spot(&self, spot: &Spot) -> Result<[f64; 3], BlockError> {
+        self.find(spot).map(|(_, _, point)| point)
     }
 
     /// Index of the piece, its side and the spot, in the object's coordinates.
@@ -276,7 +581,7 @@ impl Object {
             None if self.parts.len() == 1 => 0,
             None => {
                 return Err(invalid(format!(
-                    "{} has several pieces, so name the one to glue",
+                    "{} has several pieces, so name one of them",
                     self.name
                 )));
             }
@@ -284,7 +589,7 @@ impl Object {
         let part = &self.parts[index];
         let flat = part.piece.shape().flat(spot.side).ok_or_else(|| {
             invalid(format!(
-                "{} of {} has no flat side {:?} to glue",
+                "{} of {} has no flat side {:?}",
                 part.name, self.name, spot.side
             ))
         })?;
@@ -381,16 +686,33 @@ impl Object {
         sum
     }
 
+    /// How high the lowest point is above the balance point, in m along the
+    /// world's z axis, when the object is turned like this. It is negative.
+    #[must_use]
+    pub fn lowest(&self, orientation: [f64; 4]) -> f64 {
+        let balance = self.balance_point();
+        let up = unrotate(orientation, [0.0, 0.0, 1.0]);
+        self.parts
+            .iter()
+            .map(|part| {
+                let middle = dot(up, sub(part.place.position, balance));
+                let shape = part.piece.shape();
+                middle - shape.reach_along(unrotate(part.place.orientation, up))
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// Materials of the pieces and of the glue.
     pub(crate) fn materials(&self) -> impl Iterator<Item = &MaterialRecord> {
         self.solids().map(|(piece, _)| piece.material())
     }
 
-    /// Pieces and layers of glue.
+    /// Pieces, layers of glue and remains of broken ones.
     fn solids(&self) -> impl Iterator<Item = (&Piece, &Place)> {
         let parts = self.parts.iter().map(|part| (&part.piece, &part.place));
         let layers = self.layers.iter().map(|layer| (&layer.piece, &layer.place));
-        parts.chain(layers)
+        let remains = self.remains.iter().map(|left| (&left.piece, &left.place));
+        parts.chain(layers).chain(remains)
     }
 
     pub(crate) fn parts(&self) -> &[Part] {
@@ -399,6 +721,10 @@ impl Object {
 
     pub(crate) fn layers(&self) -> &[Layer] {
         &self.layers
+    }
+
+    pub(crate) fn remains(&self) -> &[Remains] {
+        &self.remains
     }
 
     /// Closed surface used for collisions, around the balance point, or `None`
@@ -425,17 +751,26 @@ impl Object {
             .map_err(BlockError::Solver)
     }
 
-    /// The piece whose surface is nearest to a point in the object's
+    /// Number of the piece whose surface is nearest to a point in the object's
     /// coordinates.
-    pub(crate) fn nearest(&self, point: Vector) -> &Part {
+    pub(crate) fn nearest(&self, point: Vector) -> usize {
         let distance = |part: &Part| part.piece.shape().distance(part.place.inward(point));
-        let mut nearest = &self.parts[0];
-        for part in &self.parts[1..] {
-            if distance(part) < distance(nearest) {
-                nearest = part;
+        let mut nearest = 0;
+        for index in 1..self.parts.len() {
+            if distance(&self.parts[index]) < distance(&self.parts[nearest]) {
+                nearest = index;
             }
         }
         nearest
+    }
+}
+
+/// Name of a piece once its block is part of a larger one.
+fn inner_name(block: &str, piece: &str, single: bool) -> String {
+    if single {
+        block.to_string()
+    } else {
+        format!("{block}/{piece}")
     }
 }
 
@@ -458,6 +793,11 @@ fn patch(base: &Flat, top: &Flat, thickness: f64) -> Option<(Shape, Vector, Vect
             radius,
             height: thickness,
         },
+        Outline::Ring { outer, inner } => Shape::Tube {
+            radius: outer,
+            height: thickness,
+            wall: outer - inner,
+        },
     };
     Some((shape, inner.middle, inner.along[0], covers_base))
 }
@@ -466,7 +806,7 @@ fn patch(base: &Flat, top: &Flat, thickness: f64) -> Option<(Shape, Vector, Vect
 fn covers(outer: &Flat, inner: &Flat) -> bool {
     // Points that must lie inside, and how far they may be from the edge.
     let (points, margin) = match inner.outline {
-        Outline::Disc(radius) => (vec![inner.middle], radius),
+        Outline::Disc(radius) | Outline::Ring { outer: radius, .. } => (vec![inner.middle], radius),
         Outline::Rectangle([a, b]) => {
             let corner = |x: f64, y: f64| {
                 let along = add(scale(inner.along[0], x * a), scale(inner.along[1], y * b));
@@ -481,14 +821,34 @@ fn covers(outer: &Flat, inner: &Flat) -> bool {
             (corners, 0.0)
         }
     };
-    points.into_iter().all(|point| {
+    let inside = points.into_iter().all(|point| {
         let from_middle = sub(point, outer.middle);
         let [x, y] = outer.along.map(|axis| dot(from_middle, axis).abs());
         match outer.outline {
             Outline::Rectangle([a, b]) => {
                 x + margin <= a * (1.0 + SLACK) && y + margin <= b * (1.0 + SLACK)
             }
-            Outline::Disc(radius) => x.hypot(y) + margin <= radius * (1.0 + SLACK),
+            Outline::Disc(radius) | Outline::Ring { outer: radius, .. } => {
+                x.hypot(y) + margin <= radius * (1.0 + SLACK)
+            }
         }
-    })
+    });
+    match outer.outline {
+        Outline::Ring { inner: hole, .. } => inside && beside(outer.middle, hole, inner),
+        _ => inside,
+    }
+}
+
+/// Whether a side leaves out a round hole in its plane: it lies next to the
+/// hole, or the hole lies within its own.
+fn beside(middle: Vector, hole: f64, side: &Flat) -> bool {
+    let from_middle = sub(middle, side.middle);
+    let [x, y] = side.along.map(|axis| dot(from_middle, axis).abs());
+    let away = x.hypot(y);
+    let (gap, room) = match side.outline {
+        Outline::Rectangle([a, b]) => ((x - a).max(0.0).hypot((y - b).max(0.0)), 0.0),
+        Outline::Disc(radius) => (away - radius, 0.0),
+        Outline::Ring { outer, inner } => (away - outer, inner - away),
+    };
+    gap.max(room) >= hole * (1.0 - SLACK)
 }

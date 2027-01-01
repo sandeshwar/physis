@@ -1,0 +1,28 @@
+// A table with four legs glued under its top.
+object Table(length: 120<cm>, width: 70<cm>, height: 75<cm>, thickness: 3<cm>, leg: 5<cm>) {
+    let glue = 0.2<mm>
+    // From the middle of the top to the middle of a leg, 2.5 cm inside the edge.
+    let x = length / 2 - leg / 2 - 2.5<cm>
+    let y = width / 2 - leg / 2 - 2.5<cm>
+    let long = height - thickness - glue
+
+    piece top { shape: box(length, width, thickness), material: oak_along_grain }
+    piece leg1 { shape: box(leg, leg, long), material: oak_along_grain }
+    piece leg2 { shape: box(leg, leg, long), material: oak_along_grain }
+    piece leg3 { shape: box(leg, leg, long), material: oak_along_grain }
+    piece leg4 { shape: box(leg, leg, long), material: oak_along_grain }
+    connect leg1.top to top.bottom { glue: pmma, thickness: glue, shift: (x, y) }
+    connect leg2.top to top.bottom { glue: pmma, thickness: glue, shift: (x, -y) }
+    connect leg3.top to top.bottom { glue: pmma, thickness: glue, shift: (-x, y) }
+    connect leg4.top to top.bottom { glue: pmma, thickness: glue, shift: (-x, -y) }
+}
+
+scene Stand for 1<s> {
+    floor: concrete_c30
+    temperature: 293.15<K>
+    place table = Table() { stands_at: (0, 0, 0)<m> }
+    // The library has no values for oak on concrete.
+    assume restitution of oak_along_grain and concrete_c30: 0.4
+    assume static_friction of oak_along_grain and concrete_c30: 0.5
+    assume kinetic_friction of oak_along_grain and concrete_c30: 0.4
+}

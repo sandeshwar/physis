@@ -7,8 +7,13 @@ publish.workspace = true
 description = "Physical building blocks whose behaviour follows from shape and material"
 
 [dependencies]
+physis-core.workspace = true
 physis-materials.workspace = true
 physis-sim.workspace = true
+physis-syntax.workspace = true
+
+[dev-dependencies]
+physis-equations.workspace = true
 
 [lints]
 workspace = true

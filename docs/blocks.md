@@ -1,11 +1,13 @@
 # Building blocks
 
 You say what a thing is made of and its shape. How it falls, bounces, slides,
-tumbles and cools follows from that. The plan is in
+tumbles, cools and breaks follows from that. The plan is in
 [ADR 0017](adr/0017-building-blocks.md). This page covers what works today:
 pieces glued into objects, and several objects that hit each other and one floor,
-in still surroundings. Nothing breaks yet. It is a Rust library, `physis-blocks`;
-`.phys` files cannot use it.
+in still surroundings. Objects can turn on hinges, and glue and long pieces can
+break. You can write them in
+[`.phys` files](#in-a-phys-file) or use the Rust library, `physis-blocks`. Both
+give the same result.
 
 ## Drop a ball
 
@@ -58,23 +60,69 @@ turn a part.
 The library has no epoxy. The example uses the record for acrylic (PMMA), which
 is what acrylic glue sets to.
 
-A hammer with a warm head that falls onto a steel block, with a full report:
+A hammer with a warm head that falls onto a steel block, with a full report, and
+then a cold one from greater heights until its glue gives way:
 
 ```sh
 cargo run --release -p physis-blocks --example hammer
 ```
 
+## In a `.phys` file
+
+```phys
+object Hammer(length: 30<cm>) {
+    piece handle { shape: cylinder(radius: 1.5<cm>, height: length), material: oak_along_grain }
+    piece head { shape: box(10<cm>, 3<cm>, 3<cm>), material: structural_steel }
+    connect head.bottom to handle.top { glue: pmma, thickness: 0.2<mm> }
+}
+
+scene Drop for 1<s> {
+    floor: structural_steel
+    temperature: 293.15<K>
+    place hammer = Hammer(length: 40<cm>) { stands_at: (0, 0, 50)<cm> }
+    assume restitution of structural_steel and oak_along_grain: 0.5
+}
+```
+
+`physis check` builds every object and scene and says what is wrong and where.
+`physis compile` lists masses and balance points. `physis run` runs a scene and
+prints the [report](#the-report); `--scene NAME` chooses one of several, and
+`--json` prints [JSON](reference/json.md#building-blocks). If a value is missing,
+the run stops and shows the `assume` line that would supply it. All settings are in the
+[language reference](language-reference.md#building-blocks).
+
+The starter set is in [`examples/blocks`](../examples/blocks):
+
+| File | Holds |
+| --- | --- |
+| `hammer.phys` | `Hammer`, `Block`; a warm hammer falls onto a block, the same as in the Rust example below |
+| `table.phys` | `Table` with four legs; it stands |
+| `cup.phys` | `Cup` with a handle; it falls 1 m and breaks |
+| `pendulum.phys` | `Bar`; the hammer swings on a hinge and breaks a standing concrete bar |
+| `kitchen.phys` | Imports the cup and the table; `Rest` puts one on the other, and in `Slide` the cup slides off and breaks |
+
+```sh
+cargo run --release -p physis-cli -- run examples/blocks/kitchen.phys --scene Slide
+```
+
+The cup is a round base with a tube on it. Glue needs flat sides, and those of a
+tube are its two ends, so the handle hangs from the rim. In a fall the handle
+snaps off, and where the wall is hit hard enough, it cracks into shards. The
+ceramic is alumina, because the library has no porcelain, and its friction and
+bounce are assumed.
+
 ## The parts
 
 | Type | Holds |
 | --- | --- |
-| `Shape` | `Sphere`, `Box` or `Cylinder`, centred on its balance point; volume, surface and inertia |
+| `Shape` | `Sphere`, `Box`, `Cylinder` or `Tube`, centred on its balance point; volume, surface and inertia. The balance point of a tube lies in its hole. `Shard` is a part of a tube between two angles, which cracks leave behind |
 | `Piece` | A shape filled with one solid material from the `Library`; its mass and inertia |
 | `Glue`, `Spot`, `Joint` | A layer with a material and thickness, a place on a flat side, and how two of them meet |
 | `Object` | One or more pieces that move as one; its mass, balance point and inertia |
 | `State` | Position, velocity, spin, orientation and temperature |
 | `Surroundings` | Gravity, one flat `Floor` with a material and any slope, and `Air` |
-| `Scene` | Objects in their surroundings; `add`, `advance`, `state_of`, `temperature_in`, `energy`, `report` |
+| `Hinge` | Place, direction and length of a pin that an object turns on |
+| `Scene` | Objects in their surroundings; `add`, `hinge`, `advance`, `state_of`, `temperature_in`, `energy`, `breaks`, `loads`, `report` |
 | `Tolerances` | How large an effect may be and still be left out: 1 mm of bounce, 0.1 K, 1 % |
 
 All quantities are in SI units.
@@ -91,6 +139,8 @@ bounces differently from its handle:
 - **Friction:** static while the contact grips, and kinetic once the sideways
   force passes the static limit or the surfaces already slide. A flat landing
   that needs no friction does not ask for it.
+- **Holes:** the hole of a tube is a real one. Things fall through it, lie in a cup
+  and hit the wall from the inside.
 - **Rest:** an object that only the floor touches stops for good when its energy
   could not lift it by an eighth of the bounce tolerance, corners all round its
   weight are that close to the floor, and static friction can hold it. Objects
@@ -102,6 +152,85 @@ them out again. That adds a little energy, which the support takes in reality. S
 each object gives it back from its motion, at most 1 % per step. Whatever cannot
 be given back stays in the report as `unexplained`.
 
+## How hinges work
+
+`Scene::hinge` lets an object turn on a pin that another object holds, or the ground:
+
+```rust
+use physis_blocks::Hinge;
+
+// The door turns on the post, around an upright pin of 10 cm.
+let pin = Hinge { at: [0.0, 0.0, 1.0], axis: [0.0, 0.0, 1.0], length: 0.1 };
+scene.hinge(door, Some(post), pin)?;
+```
+
+The [contact solver](contact-solver.md#pins-and-hinges) keeps both ends of the pin
+together, so only turning is left. The two objects still touch each other elsewhere,
+which is how a door finds its stop. What hangs on a hinge bends under its own motion
+and can break. The hinge then stays with the part nearest to it.
+
+A bar that hits the floor just before its lowest point can wedge itself: to bounce,
+its end would have to slide back against the friction. The bar then stops dead, and
+the report lists the hit with a restitution of 0.
+
+## How breaking works
+
+**Force of a hit.** The solver gives an impulse, not a force. Both shapes are
+pushed into each other in thought, and the area that they share gives the force:
+elastic at first, then limited by the pressure that the softer material carries
+(three times its strength, or once for wood). The push ends when it has used up
+the energy of motion. Its duration follows from impulse and force, for a force
+that rises and falls like half a sine wave.
+
+**Load inside.** A hit is often shorter than the time in which a bar bends, so its
+load cannot be read from the force alone. Each long piece is divided into about 50
+segments joined by springs, and the vibration is followed during and after the
+hit. Contacts that last are averaged over 0.05 s and treated as a steady load.
+
+**What fails.**
+
+| Part | Looked at | Fails when |
+| --- | --- | --- |
+| Glue | Pull, bending, shear and twist of the layer | The combined stress (von Mises) reaches its tensile strength |
+| Concrete, wood, plastic, glass | Bars: pieces at least twice as long as thick, tubes too | Pull and bending together, or twist, reach the strength |
+| The same materials | Walls of tubes and shards, where something hits them | Stretching and bending of the wall together reach the strength |
+| Metal | Bars and walls | It never breaks. The report gives its load as a part of the yield strength |
+
+**Energy of a crack.** Reaching the strength only starts a crack. To go through, it
+needs energy: the area times the material's `fracture_energy`, or `K²(1 − ν²)/E`
+from its toughness. The crack takes this out of the vibration, and carries less and
+less load while it opens. All cracks of a hit together cannot use more energy than
+the hit can lose. A 0.6 m concrete bar of 2 × 2 cm needs 0.04 J, so it survives a
+fall of 1 cm at 25 times its strength, and breaks from 1.5 cm. A crack that stops
+halfway is forgotten at the next hit. For a steady load, only the strength counts.
+
+If no crack energy is known, as for oak, the strength alone decides, and the report
+says so. `assume_of` can supply one.
+
+**Walls.** The wall of a tube is a thin round shell that rings when it is hit. Its
+vibrations come from the energy of a bent shell (Love and Sanders), with free edges
+or one end held by glue. The wall and the contact are followed together, so a wall
+that gives way softens the hit. A flat contact pushes on all of the wall that
+touches, not only on the corner points that the solver reports. Once the strength is
+reached and the bent wall holds enough energy, a crack runs along the wall or
+around it, from one edge to the other, whichever the larger stress asks for. The
+first crack along a tube leaves a slit tube, still in one piece. The next one makes
+two shards, which can crack again.
+
+The first part to give way breaks. Until that moment the object takes the
+hit as a whole, and from then on its two parts move, hit and break on their own.
+Both keep the velocity and spin they had, so breaking changes neither momentum nor
+heat. The energy that the first part of the hit and the cracks took is listed as
+`lost while breaking`. The first part keeps the object's name and number. The other
+one is a new object, such as `hammer/head`.
+
+**How sure it is.** Two equal bars break at different loads. The run uses the middle
+of the published strength, and the report gives the load for the weakest and the
+strongest one too: `0.63 of its strength (0.59 to 0.68)`. A range that includes 1
+means that it could go either way. `Scene::assume_of` supplies a strength that the
+library does not have. Without it the report says `NOT AVAILABLE`, and the piece
+stays whole.
+
 ## How cooling works
 
 `Air` has a temperature and a heat transfer coefficient that you give. It
@@ -110,8 +239,8 @@ belongs to the surroundings, and has to include radiation.
 The Biot number `h (V/A) / k` decides the treatment. Up to 0.1 the piece has one
 temperature, which follows `exp(-h A t / (m c))`. Above it, the temperature inside
 is resolved: a radial profile for a ball, the product of three slabs for a box, and
-a slab times a round profile for a cylinder. These products are exact for a uniform
-start and constant air.
+a slab times a round profile for a cylinder or tube. These products are exact for a
+uniform start and constant air. The same air reaches the inside of a tube.
 
 An object of several pieces has a grid of cells in each piece. Heat flows between
 the cells, to the air, and through the glue, which is a resistance between the two
@@ -123,8 +252,12 @@ temperature at the start, air included.
 
 ## The report
 
-- **Energy:** motion and height, what each hit took, what sliding took, and heat
-  given to the air. Anything that does not add up is printed as `unexplained`.
+- **Energy:** motion and height, what each hit took, what sliding and breaking
+  took, and heat given to the air. Anything that does not add up is printed as `unexplained`.
+- **Hits:** speed, impulse, estimated peak force and duration.
+- **Breaks and loads:** what broke, when and where, and the highest load of
+  everything that did not.
+- **Hinges:** the highest force on each, averaged over 0.05 s and without hits.
 - **Values:** each one used, with spread and source, or `ASSUMED`.
 - **Effects:** computed, left out with an estimate that errs on the large side, or
   `NOT AVAILABLE`.
@@ -147,6 +280,17 @@ large. The tests below cover that by comparing with formulas.
 | A block on a 40° slope; on a 30° slope it stays | 2 % |
 | A ball rolling down a slope at 5/7 g sin θ | 0.1 % |
 | Temperature inside a ball, box and long cylinder, against series solutions | 0.05 K of 100 K |
+| The last, slowest wave in a cooling tube, against its equation solved separately | 0.1 % |
+| A tube's mass, inertia, bending and twisting, against a cylinder less a smaller one | rounding |
+| A ball falling through a standing tube, against the same fall without it | 1 nm |
+| Force under a tube that lands on its end, against the area of the ring | 0.1 % |
+| How far a pinched tube gives way, against the published value for thin shells | 3 % |
+| Bending in a pinched ring, against the textbook | 1.5 % |
+| Slowest vibrations of a ring, a slit tube and a shard, against formulas and a separate program | 0.5 % |
+| How far a shard gives way and how it is bent, against that program | 10 % and 15 % |
+| Energy of a ball that hits a wall: ball, contact and wall together | 0.5 % |
+| Shards of a tube: mass, balance point and inertia together, against the tube | rounding |
+| A ring that falls into shards | mass kept to rounding, energy to 0.1 % |
 | Heat through the surface against heat lost inside | 0.1 % |
 | 40 random throws of boxes and cylinders | unexplained energy below 0.1 % |
 | A bar cut in two and glued: mass, balance point and inertia against the whole bar | rounding |
@@ -157,28 +301,107 @@ large. The tests below cover that by comparing with formulas.
 | Two balls that collide in flight | momentum to rounding, loss as given by the restitution |
 | A box that hangs over the edge of another | falls beyond half its length, not before |
 | A tall box falling over its edge | energy kept to 0.1 % |
+| Force between a ball and a flat face (Hertz), under a flat end and under a cone | 1 % |
+| Stress in a bar on two supports, a free bar pushed at one end, a spinning bar and a T-shaped sign | 0.2 % or better |
+| Slowest vibration of a free bar | 0.5 % |
+| Bending during a short hit, against a separate finite-element program, for hits of 0.03 to 3 periods | 6 % |
+| Stress in a handle whose head stops suddenly, against the same program | 8 % |
+| A concrete bar on two legs under a weight | breaks at 1.02 times the textbook load, holds at 0.98 |
+| Two oak bars glued end to end | acrylic glue gives way first, and the wood does if the joint is welded |
+| A concrete bar whose fall brings 0.9 times the energy of a crack, and 4 times | holds at more than twice its strength, then breaks |
+| Energy while a crack opens | none appears or is lost |
+| A bar that breaks in flight | momentum to 1e-9, energy to 1e-6 |
+| A warm bar that breaks | keeps its heat |
+| A bar on a hinge: speed at the lowest point, and the force of 5/2 of its weight there | 1e-5; the average over 0.05 s is at most 4 % lower |
+| A toppling chimney: how hard it bends, and that it breaks at a third of its height | 2 % and 1 % of the height |
+| A bar that hits the floor beside its lowest point | wedges if the friction is above the tangent of its angle, and bounces otherwise |
+| A door on a heavy frame that hits a stop | comes back with the measured part of its speed, to 1 % |
+| The hammer, the breaking cup and the swinging hammer from `.phys` files, against the same objects in Rust | identical |
 
 These are checks against theory, not against experiments.
 
 Beyond the tests, 180 random scenes with two to four boxes, balls and hammers ran
-for 3 s each. All finished. The unexplained energy was below 0.01 % in 176 of them
-and 1.1 % in the worst.
+for 3 s each. All finished. The unexplained energy was below 0.01 % in 178 of them
+and 0.3 % in the worst.
+
+Of 64 random scenes with one or two falling objects of concrete, wood, plastic and
+steel, 39 broke something, 265 times in all. All finished, mass was kept to rounding,
+no break added energy, and at most 0.2 % of the energy was unexplained.
+
+Another 64 scenes with two or three falling objects had tubes in them: hollow bars,
+rings and open cups. 56 finished their 1.5 s, half of them within 3 s. Eight were too
+slow and were stopped after two and a half minutes or more, and none stopped by itself.
+In the 61 that gave numbers, 41 broke something, 369 times in all, mass was kept to
+rounding, and at most 0.4 % of the energy was unexplained.
+
+In 2,400 scenes a steel ball of 2 or 7 kg fell on a small oak board that leaned on the
+floor like a strut. All finished. More than 0.01 % of the energy was unexplained in two
+of them, and 2.5 % in the worst.
+
+Of 64 scenes with chains of up to three hinged bars and a flying ball, 61 finished 2 s,
+and three were stopped after 50 s. 29 broke something, 182 times in all. No hinge was
+lost, mass was kept to rounding, and at most 0.4 % of the energy was unexplained.
+
+Half the time step and half the segment length change the force that breaks a
+concrete or brick bar by at most 4 %.
 
 ## Limits
 
-- **Glue does not break.** The report says so for every glued object.
-- Glue joins flat sides only, and one side must cover the other completely. Balls
+- **Things break somewhat too easily.** The force of a hit assumes that only the
+  touching surfaces give way, nothing damps the vibration, and the higher strength
+  of materials under very fast loads is left out. This is the largest uncertainty.
+- **The number of parts is rough.** Parts can only break one after the other, cracks
+  are straight cuts, and a crack that stopped halfway does not weaken the piece. The
+  crack energies are uncertain by 20 to 90 %, and the report does not show what that
+  changes. A concrete bar of 60 × 2 × 2 cm dropped from half a metre breaks 7 to 12
+  times, depending on how far it leans.
+- **Oak and HDPE have no crack energy** in the library, so they still break too
+  easily and into too many parts, unless you assume a value.
+- Metals bend for good instead of breaking, and neither that nor a dent changes the
+  shape. Pieces less than twice as long as thick, and balls, never break.
+- **Cracks in walls are simple.** They run straight along or around the wall and
+  through all of it. Real ones branch and turn, so the shape and number of the shards
+  is rough. Whether a wall cracks at all is more certain. Parts less than four
+  times as wide as thick do not come off.
+- **Not every wall is judged.** It has to be thinner than a quarter of its radius,
+  shorter than four times its diameter, and held by glue at one end at most, not by
+  another tube. For the others the report says `NOT AVAILABLE` and why. Only hits
+  crack walls, not steady loads, and walls do not buckle. What else is glued to a
+  wall, such as a handle, does not make it stiffer or heavier.
+- Glue sticks perfectly to its pieces, so only the glue itself can fail. In reality
+  many joints peel off.
+- Hits slower than about 0.14 m/s, which do not bounce, are only checked as steady
+  loads.
+- Strengths are known near room temperature only. The glue of a hammer with a head
+  at 60 °C is `NOT AVAILABLE`.
+- Glue joins flat sides only, and one side must cover the other completely. A tube
+  has only its two ring-shaped ends, so nothing can be glued to its round side. Balls
   cannot be glued, and a chain of pieces cannot close into a ring.
+- **Hinges are ideal.** They turn without friction, weigh nothing, never break and
+  have no end stop of their own. The report gives the force, so you can compare it with
+  what a real one carries. They join objects in a scene, not pieces inside one
+  object, and cannot hold balls. A swing that moves an object by less than 1 mm in half
+  a second counts as stopped.
 - One endless flat floor.
-- Crowded scenes can be slow. Most of the 180 random scenes took a few seconds,
-  and the slowest 53 s, for 3 s of motion.
+- **How a table's weight divides over its legs is not known.** Rigid pieces cannot
+  tell. The run picks one possible division: the example table carries
+  more on two of its legs, although it is symmetric.
+- Crowded scenes can be slow. Most of the 180 random scenes took under a second,
+  and the slowest 13 s, for 3 s of motion. An object that shatters into 10 to 40
+  parts takes 20 to 40 s for 1.5 s, and sometimes minutes, above all if the parts are
+  shards of a tube. The cup that falls 1 m takes 1 s, and the one that slides off
+  the table 15 s, because it falls into 9 parts.
+- **Hits at several contacts at once can create energy**, if they bounce and rub at the
+  same time. The run does not correct this, but lists it as `unexplained`.
+- A heavy object on a very light one, or a heap of fragments, is hard to solve. It can
+  be slow, and would stop the run if the solver could not settle it. That did not happen
+  in the scenes above.
 - No drag or lift from the air. The report says when they pass 1 % of the weight.
 - Heat flows through glue, but not between objects that touch, nor into the floor
   or from the narrow edge of the glue to the air. Hits do not warm anything; the
   report estimates by how much they would.
-- No denting or breaking. The solver gives the impulse of a hit, not its force.
-- A cylinder touches the floor with 64 flat faces. It therefore slows down too
-  soon when it rolls: at 1 m/s, a 3 cm radius loses more than half its energy of
+- A cylinder or tube touches the floor with 64 flat faces. It therefore slows down too
+  soon when it rolls: at 1 m/s, a cylinder of 3 cm radius loses more than half its energy of
   motion in 2 s. Balls roll exactly, and never stop on a level floor, because there is no
   rolling resistance.
 - Bounce values come from small balls hitting squarely. Using them for corners and

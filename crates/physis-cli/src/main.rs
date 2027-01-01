@@ -12,6 +12,7 @@ use physis_syntax::{ParseError, format, parse};
 use crate::backend::{BackendRequest, Resolution};
 
 mod backend;
+mod blocks;
 pub use physis_runtime::constitutive;
 mod environment;
 mod experiments;
@@ -137,6 +138,9 @@ enum Command {
         /// tau-leaping
         #[arg(long, conflicts_with = "spatial_exact")]
         spatial_tau: bool,
+        /// Choose the scene of a module with several of them
+        #[arg(long, value_name = "NAME")]
+        scene: Option<String>,
         /// Save samples from an experiment module to a new CSV file
         #[arg(long)]
         csv: Option<PathBuf>,
@@ -397,6 +401,7 @@ fn main() -> ExitCode {
             spatial,
             spatial_exact,
             spatial_tau,
+            scene,
             field,
             csv,
             vti,
@@ -428,6 +433,7 @@ fn main() -> ExitCode {
                     steps: *steps,
                     json: *json,
                     backend: *backend,
+                    scene: scene.as_deref(),
                     field: field.as_deref(),
                     csv: csv.clone(),
                     grid: *grid,
@@ -568,6 +574,13 @@ fn resume(path: &Path, model: Option<&Path>, json: bool) -> u8 {
         Ok(Program::Experiment(_)) => {
             eprintln!(
                 "error: --model {} is an experiment module, not a compiled equation program",
+                model_path.display()
+            );
+            return 2;
+        }
+        Ok(Program::Blocks(_)) => {
+            eprintln!(
+                "error: --model {} holds building blocks, not a compiled equation program",
                 model_path.display()
             );
             return 2;
@@ -945,6 +958,7 @@ fn completions(shell: Shell) -> u8 {
 }
 
 struct RunOptions<'a> {
+    scene: Option<&'a str>,
     csv: Option<PathBuf>,
     field: Option<&'a str>,
     steps: Option<u32>,
@@ -967,6 +981,12 @@ struct RunOptions<'a> {
 enum Program {
     Experiment(physis_physir::check::experiment::Plan),
     Solver(Box<lower::Config>),
+    Blocks(Box<physis_blocks::language::Module>),
+}
+
+fn has_blocks(items: &[physis_syntax::Item]) -> bool {
+    let is_block = |item| matches!(item, &physis_syntax::Item::Block(_));
+    items.iter().any(is_block)
 }
 
 fn checked_config(
@@ -1004,6 +1024,10 @@ fn checked_config(
             None => eprintln!("error: --mpm requires a `SoftBody` declaration"),
         }
         return Err(2);
+    }
+
+    if has_blocks(&items) {
+        return blocks::checked(path, &source).map(|module| Program::Blocks(Box::new(module)));
     }
 
     if let [physis_syntax::Item::Experiment(model)] = items.as_slice() {
@@ -1049,6 +1073,13 @@ fn compile(path: &Path, grid: Option<usize>, region_mesh: Option<&Path>, explain
             }
             return 0;
         }
+        Ok(Program::Blocks(module)) => {
+            if grid.is_some() || region_mesh.is_some() {
+                eprintln!("error: building blocks have no --grid or --region-mesh");
+                return 2;
+            }
+            return blocks::compile(&module);
+        }
         Ok(Program::Solver(config)) => *config,
         Err(status) => return status,
     };
@@ -1086,16 +1117,26 @@ fn run(path: &Path, options: RunOptions<'_>) -> u8 {
                 );
                 return 2;
             }
+            if options.scene.is_some() {
+                eprintln!("error: --scene requires a module with scenes");
+                return 2;
+            }
             return experiments::run_module(path, plan, options);
         }
+        Ok(Program::Blocks(module)) => return blocks::run(&module, &options),
         Ok(Program::Solver(config)) => *config,
         Err(status) => return status,
     };
+    if options.scene.is_some() {
+        eprintln!("error: --scene requires a module with scenes");
+        return 2;
+    }
     if options.csv.is_some() {
         eprintln!("error: --csv requires an experiment module");
         return 2;
     }
     let RunOptions {
+        scene: _,
         csv: _,
         field,
         steps,
@@ -2048,6 +2089,25 @@ fn check(path: &Path, json: bool) -> u8 {
     match parse(&source) {
         Ok(items) => {
             let diagnostics = diagnose(&items);
+            // Blocks are checked by building them, once they are in order.
+            if diagnostics.is_empty() && has_blocks(&items) {
+                let problems = blocks::problems(path, &source);
+                let ok = problems.is_empty();
+                if json {
+                    let entries: Vec<String> = problems.iter().map(blocks::problem_json).collect();
+                    println!(
+                        "{{\"ok\":{ok},\"items\":{},\"diagnostics\":[{}]}}",
+                        items.len(),
+                        entries.join(",")
+                    );
+                } else if ok {
+                    println!("ok: {} items", items.len());
+                }
+                if !json {
+                    blocks::report(&problems);
+                }
+                return u8::from(!ok);
+            }
             if json {
                 let failed = diagnostics
                     .iter()

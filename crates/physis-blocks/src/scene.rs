@@ -5,12 +5,12 @@ use physis_materials::pairs::PairProperty;
 use crate::effects::{self, Facts, HeatFlow};
 use crate::field::{self, Field};
 use crate::heat::{Cooling, Setup};
-use crate::motion::Motion;
+use crate::motion::{Motion, Split};
 use crate::object::Part;
-use crate::report::{EnergyRecord, Hit, Origin, Report, UsedValue};
+use crate::report::{Break, EnergyRecord, Hanging, Hit, Load, Origin, Report, UsedValue};
 use crate::surfaces::Surfaces;
 use crate::vector::{add, norm, rotate, sub};
-use crate::{BlockError, Library, Object, Piece, invalid};
+use crate::{BlockError, Library, Object, Piece, Shape, invalid};
 
 /// Standard gravity in m/s².
 const STANDARD_GRAVITY: f64 = 9.806_65;
@@ -100,6 +100,22 @@ pub struct Air {
     /// radiation at hand. It belongs to the surroundings and not to a
     /// material, so it has to be given.
     pub heat_transfer: f64,
+}
+
+/// A pin around which two things turn.
+///
+/// Both ends of the pin are held, so nothing wobbles. It turns without friction,
+/// has no mass and never breaks. The two things still touch each other elsewhere,
+/// which is how a door finds its stop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hinge {
+    /// Middle of the pin at the start, in m and world coordinates.
+    pub at: [f64; 3],
+    /// Direction of the pin at the start, of any length.
+    pub axis: [f64; 3],
+    /// Length of the pin in m. A short one has to pull harder to keep something
+    /// from tilting.
+    pub length: f64,
 }
 
 /// Everything around the objects.
@@ -230,6 +246,26 @@ impl Heat {
 }
 
 impl Thing {
+    /// Average temperature of each piece in K.
+    fn kelvin(&self) -> Vec<f64> {
+        match &self.heat {
+            Heat::Steady => self.warmth.clone(),
+            Heat::Piece(cooling) => vec![cooling.mean()],
+            Heat::Pieces(field) => (0..self.warmth.len())
+                .map(|piece| field.mean_of(piece))
+                .collect(),
+        }
+    }
+
+    /// Temperature in K at a point in the coordinates of a piece.
+    fn at(&self, piece: usize, point: [f64; 3]) -> f64 {
+        match &self.heat {
+            Heat::Steady => self.warmth[piece],
+            Heat::Piece(cooling) => cooling.at(point),
+            Heat::Pieces(field) => field.at(piece, point),
+        }
+    }
+
     fn mean_k(&self) -> f64 {
         match &self.heat {
             Heat::Steady => {
@@ -254,6 +290,8 @@ pub struct Scene {
     surroundings: Surroundings,
     tolerances: Tolerances,
     motion: Motion,
+    /// Heat given to the air and heat stored, in J, by objects before they broke.
+    before: [f64; 2],
 }
 
 impl Scene {
@@ -311,12 +349,14 @@ impl Scene {
                 return Err(invalid("tolerances must be finite and positive"));
             }
         }
-        if let Some(floor) = &surroundings.floor {
-            library.materials.get(&floor.material)?;
-        }
+        let ground = match &surroundings.floor {
+            Some(floor) => Some(library.materials.get(&floor.material)?.clone()),
+            None => None,
+        };
         let motion = Motion::new(
             surroundings.gravity,
             surroundings.floor.clone(),
+            ground,
             Surfaces::new(library.pairs.clone()),
             tolerances.rebound_height,
         );
@@ -326,6 +366,7 @@ impl Scene {
             surroundings,
             tolerances,
             motion,
+            before: [0.0; 2],
         })
     }
 
@@ -364,6 +405,58 @@ impl Scene {
             heat,
         });
         Ok(self.things.len() - 1)
+    }
+
+    /// Let an object turn on a hinge, before time starts. `base` is the object
+    /// that holds it, or `None` for the ground that the floor belongs to.
+    ///
+    /// ```
+    /// use physis_blocks::*;
+    ///
+    /// // A steel bar of 1 m that hangs from one end, held level at first.
+    /// let library = Library::builtin()?;
+    /// let bar = Piece::new(Shape::Box { size: [1.0, 0.02, 0.02] }, "structural_steel", &library)?;
+    /// let surroundings = Surroundings {
+    ///     floor: Some(Floor::level("structural_steel", 0.0)),
+    ///     ..Surroundings::earth()
+    /// };
+    /// let start = State::at([0.0, 0.0, 2.0], 293.15);
+    /// let mut scene = Scene::new(bar, start, surroundings, library)?;
+    /// let pin = Hinge { at: [-0.5, 0.0, 2.0], axis: [0.0, 1.0, 0.0], length: 0.04 };
+    /// scene.hinge(0, None, pin)?;
+    ///
+    /// scene.advance(1.0)?;
+    /// let end = scene.world_point(0, [-0.5, 0.0, 0.0]);
+    /// assert!((end[0] + 0.5).abs() < 1e-9 && (end[2] - 2.0).abs() < 1e-9);
+    /// # Ok::<(), BlockError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockError::Invalid`] after time has moved, for an impossible
+    /// hinge, for one on a ball or farther from an object than its own length,
+    /// without a floor or object to hold it, and if the two sides start with
+    /// speeds that tear it apart.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Scene::add`] did not return these numbers.
+    pub fn hinge(
+        &mut self,
+        index: usize,
+        base: Option<usize>,
+        hinge: Hinge,
+    ) -> Result<(), BlockError> {
+        if self.motion.time > 0.0 {
+            return Err(invalid("hinges must be added before time moves"));
+        }
+        if base == Some(index) {
+            return Err(invalid(format!(
+                "{} cannot hang from itself",
+                self.things[index].object.name()
+            )));
+        }
+        self.motion.hinge(index, base, &hinge)
     }
 
     /// Give one piece of an object its own starting temperature, before time
@@ -408,7 +501,10 @@ impl Scene {
         }
         let air = self.surroundings.air;
         let (lowest, highest) = range(warmth, air);
-        let single = object.pieces().count() == 1;
+        // The temperature inside a shard is no product of simple profiles.
+        let shard = |piece: &Piece| matches!(piece.shape(), Shape::Shard { .. });
+        let single =
+            object.pieces().count() == 1 && !object.pieces().any(|(_, piece)| shard(piece));
         if highest - lowest <= self.tolerances.temperature {
             return Ok(Heat::Steady);
         }
@@ -432,6 +528,13 @@ impl Scene {
             material.property_at("density", lowest)?;
             material.property_at("density", highest)?;
         }
+        Ok(Heat::Pieces(self.field_of(object, warmth, middle)?))
+    }
+
+    /// Cells for the temperature inside an object, with material values at
+    /// `middle`.
+    fn field_of(&self, object: &Object, warmth: &[f64], middle: f64) -> Result<Field, BlockError> {
+        let air = self.surroundings.air;
         let all = |solids: &mut dyn Iterator<Item = &Piece>| {
             solids
                 .map(|piece| field::values(piece, middle))
@@ -439,13 +542,75 @@ impl Scene {
         };
         let pieces = all(&mut object.parts().iter().map(|part| &part.piece))?;
         let layers = all(&mut object.layers().iter().map(|layer| &layer.piece))?;
-        Ok(Heat::Pieces(Field::new(&field::Setup {
+        let remains = all(&mut object.remains().iter().map(|left| &left.piece))?;
+        Ok(Field::new(&field::Setup {
             object,
             pieces: &pieces,
             layers: &layers,
+            remains: &remains,
             start_k: warmth,
             air: air.map(|air| (air.temperature_k, air.heat_transfer)),
-        })))
+        }))
+    }
+
+    /// Replace an object by its parts. Each takes over the temperatures of
+    /// its place in the whole.
+    fn split(&mut self, split: Split) -> Result<(), BlockError> {
+        let old = self.things[split.index].clone();
+        let (lowest, highest) = range(&old.warmth, self.surroundings.air);
+        let kelvin = old.kelvin();
+        let mut parts = Vec::new();
+        let mut fields = Vec::new();
+        for (k, fragment) in split.fragments.into_iter().enumerate() {
+            let warmth: Vec<f64> = fragment.from.iter().map(|&(p, _)| old.warmth[p]).collect();
+            if !matches!(old.heat, Heat::Steady) {
+                let now: Vec<f64> = fragment.from.iter().map(|&(p, _)| kelvin[p]).collect();
+                let middle = 0.5 * (lowest + highest);
+                let mut field = self.field_of(&fragment.object, &now, middle)?;
+                field.take_over(|piece, point| {
+                    let (whole, place) = &fragment.from[piece];
+                    old.at(*whole, place.outward(point))
+                });
+                fields.push(field);
+            }
+            let number = if k == 0 {
+                split.index
+            } else {
+                self.things.len()
+            };
+            let thing = Thing {
+                object: fragment.object,
+                start: old.start,
+                warmth,
+                heat: Heat::Steady,
+            };
+            parts.push((number, thing));
+        }
+        if !fields.is_empty() {
+            // The cells lie elsewhere now, so a little heat is missing or too
+            // much. The parts together must hold what the whole did.
+            let capacity: f64 = fields.iter().map(Field::capacity).sum();
+            let heat: f64 = fields.iter().map(|f| f.capacity() * f.mean()).sum();
+            let shift = old.mean_k() - heat / capacity;
+            for field in &mut fields {
+                field.shift(shift);
+            }
+        }
+        self.before[0] += old.heat.to_air();
+        self.before[1] += old.heat.stored();
+        let heats = fields.into_iter().map(Heat::Pieces);
+        for ((_, thing), heat) in parts.iter_mut().zip(heats) {
+            thing.heat = heat;
+        }
+        for (number, thing) in parts {
+            self.motion.set_warmth(number, thing.kelvin());
+            if number < self.things.len() {
+                self.things[number] = thing;
+            } else {
+                self.things.push(thing);
+            }
+        }
+        Ok(())
     }
 
     /// Supply a friction or bounce value when only one pair of materials can
@@ -493,6 +658,26 @@ impl Scene {
         self.motion.surfaces.assume(a, b, property, value)
     }
 
+    /// Supply the stiffness or strength of a material, in SI units:
+    /// `youngs_modulus`, `poisson_ratio`, `yield_strength`, `tensile_strength`,
+    /// `flexural_strength`, `compressive_strength`, `fracture_toughness` (in
+    /// Pa m^(1/2)) or `fracture_energy` (in J/m²). It is used only where the
+    /// library has none for the temperature at hand, and the report marks it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockError::Material`] for an unknown material, and
+    /// [`BlockError::Invalid`] for another property or an impossible value.
+    pub fn assume_of(
+        &mut self,
+        material: &str,
+        property: &str,
+        value: f64,
+    ) -> Result<(), BlockError> {
+        self.library.materials.get(material)?;
+        self.motion.solids_mut().assume(material, property, value)
+    }
+
     /// Materials that can touch each other, once each. Pieces of one object
     /// cannot.
     fn touching_pairs(&self) -> Vec<(String, String)> {
@@ -533,21 +718,33 @@ impl Scene {
     /// [`Scene::assume_between`]. Returns [`BlockError::Solver`] if the contact
     /// solver fails, and [`BlockError::Invalid`] for a duration that is not
     /// finite and positive.
+    ///
+    /// Objects can break on the way; see [`Scene::breaks`].
     pub fn advance(&mut self, seconds: f64) -> Result<(), BlockError> {
         if !(seconds.is_finite() && seconds > 0.0) {
             return Err(invalid(format!(
                 "duration {seconds} s must be finite and positive"
             )));
         }
-        let before = self.motion.time;
-        let result = self.motion.advance(seconds);
-        let elapsed = self.motion.time - before;
-        if elapsed > 0.0 {
-            for thing in &mut self.things {
-                thing.heat.advance(elapsed);
+        let end = self.motion.time + seconds;
+        for index in 0..self.things.len() {
+            let kelvin = self.things[index].kelvin();
+            self.motion.set_warmth(index, kelvin);
+        }
+        loop {
+            let before = self.motion.time;
+            let result = self.motion.advance(end);
+            let elapsed = self.motion.time - before;
+            if elapsed > 0.0 {
+                for thing in &mut self.things {
+                    thing.heat.advance(elapsed);
+                }
+            }
+            match result? {
+                Some(split) => self.split(split)?,
+                None => return Ok(()),
             }
         }
-        result
     }
 
     /// Time since the start in s.
@@ -634,11 +831,7 @@ impl Scene {
         let inside = |part: &Part| part.piece.shape().contains(part.place.inward(point));
         let piece = thing.object.parts().iter().position(inside)?;
         let local = thing.object.parts()[piece].place.inward(point);
-        Some(match &thing.heat {
-            Heat::Steady => thing.warmth[piece],
-            Heat::Piece(cooling) => cooling.at(local),
-            Heat::Pieces(field) => field.at(piece, local),
-        })
+        Some(thing.at(piece, local))
     }
 
     /// Hits so far that were fast enough to bounce.
@@ -647,19 +840,48 @@ impl Scene {
         &self.motion.hits
     }
 
+    /// What broke so far. The first part of a broken object keeps its number and
+    /// its name, and the second one gets the next free number.
+    #[must_use]
+    pub fn breaks(&self) -> &[Break] {
+        &self.motion.breaks
+    }
+
+    /// Highest load so far of each piece and layer of glue that could be
+    /// checked.
+    #[must_use]
+    pub fn loads(&self) -> &[Load] {
+        &self.motion.loads
+    }
+
+    /// The hinges, in the order in which they were added, and the highest force on
+    /// each. After a break, a hinge stays with the part that is nearest to it.
+    #[must_use]
+    pub fn hinges(&self) -> Vec<Hanging> {
+        self.motion.hanging()
+    }
+
+    /// Number of objects, parts of broken ones included.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.things.len()
+    }
+
     /// Where the energy is and where it went.
     #[must_use]
     pub fn energy(&self) -> EnergyRecord {
         let ledger = self.motion.ledger;
-        let sum = |of: fn(&Heat) -> f64| self.things.iter().map(|thing| of(&thing.heat)).sum();
+        let sum =
+            |of: fn(&Heat) -> f64| -> f64 { self.things.iter().map(|thing| of(&thing.heat)).sum() };
         EnergyRecord {
             start: ledger.start,
             kinetic: self.motion.kinetic(),
             potential: self.motion.potential(),
             lost_in_hits: ledger.lost_in_hits,
             lost_in_contact: ledger.lost_in_contact,
-            heat_to_air: sum(Heat::to_air),
-            heat_stored: sum(Heat::stored),
+            lost_in_breaks: ledger.lost_in_breaks,
+            heat_to_air: self.before[0] + sum(Heat::to_air),
+            heat_stored: self.before[1] + sum(Heat::stored),
         }
     }
 
@@ -670,6 +892,9 @@ impl Scene {
         Report {
             energy,
             hits: self.motion.hits.clone(),
+            breaks: self.motion.breaks.clone(),
+            loads: self.motion.loads.clone(),
+            hinges: self.motion.hanging(),
             values: self.used_values(),
             effects: self
                 .things
@@ -691,8 +916,11 @@ impl Scene {
                             highest - lowest
                         },
                         top_speed: self.motion.top_speed(index),
+                        hangs: self.motion.hangs(index),
                         touched: self.motion.touched(index),
-                        lost: energy.lost_in_hits + energy.lost_in_contact,
+                        lost: energy.lost_in_hits + energy.lost_in_contact + energy.lost_in_breaks,
+                        strength: self.motion.strength(index),
+                        no_force: self.motion.no_force(index),
                     })
                 })
                 .collect(),

@@ -5,12 +5,15 @@ use physis_materials::MaterialError;
 use physis_materials::registry::MaterialLibrary;
 
 use crate::heat::{Cooling, UNIFORM_BIOT};
+use crate::inside::{BAR, bar_axes};
 use crate::report::{Effect, Treatment};
+use crate::solids::Strength;
 use crate::vector::norm;
-use crate::{Object, Shape, Surroundings, Tolerances};
+use crate::walls;
+use crate::{BlockError, Object, Shape, Surroundings, Tolerances};
 
-/// Drag coefficient that no sphere, box or cylinder exceeds by much: that of a
-/// long flat plate facing the flow.
+/// Drag coefficient that no shape here exceeds by much: that of a long flat plate
+/// facing the flow. An open cup or a half tube facing it has 1.4 to 2.3.
 const HIGHEST_DRAG: f64 = 2.0;
 
 /// How the temperature of an object is worked out.
@@ -32,9 +35,14 @@ pub(crate) struct Facts<'a> {
     /// the start, in K.
     pub difference: f64,
     pub top_speed: f64,
+    /// Whether it turns on a hinge.
+    pub hangs: bool,
     pub touched: bool,
     /// Energy of motion lost so far in the whole scene, in J.
     pub lost: f64,
+    pub strength: &'a Strength,
+    /// Why the force of a hit is not known.
+    pub no_force: Option<&'a BlockError>,
 }
 
 pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
@@ -50,12 +58,27 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
         "falling, turning and sliding",
         Treatment::Computed("as a rigid body".to_string()),
     );
-    if !facts.object.layers().is_empty() {
+    if facts.hangs {
         add(
-            "stretching or failing of the glue",
-            Treatment::NotAvailable("glue cannot break yet".to_string()),
+            "turning on a hinge",
+            Treatment::Computed("around a pin that both of its ends hold".to_string()),
+        );
+        add(
+            "friction and breaking of a hinge",
+            Treatment::NotAvailable(
+                "it turns freely and holds any force; the report lists the highest".to_string(),
+            ),
         );
     }
+    if !facts.object.layers().is_empty() {
+        add("breaking of the glue", glue(facts));
+        add(
+            "stretching of the glue",
+            Treatment::NotAvailable("glue holds rigidly until it breaks".to_string()),
+        );
+    }
+    breaking(facts, &mut add);
+    walls_hit(facts, &mut add);
     if facts.surroundings.air.is_some() {
         add("drag and lift of the air", air_forces(facts));
         add("heat exchange with the air", heat_exchange(facts));
@@ -96,8 +119,10 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
             Treatment::NotAvailable("heat flows only through glue so far".to_string()),
         );
         add(
-            "denting and breaking",
-            Treatment::NotAvailable("the force of a hit is not computed yet".to_string()),
+            "denting",
+            Treatment::NotAvailable(
+                "a dent limits the force of a hit, but the shape stays as it was".to_string(),
+            ),
         );
         let shapes = || facts.object.pieces().map(|(_, piece)| piece.shape());
         if shapes().any(|shape| !matches!(shape, Shape::Box { .. })) {
@@ -106,7 +131,8 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
                 Treatment::NotAvailable("the library has no values for it".to_string()),
             );
         }
-        if shapes().any(|shape| matches!(shape, Shape::Cylinder { .. })) {
+        let round = |shape| matches!(shape, Shape::Cylinder { .. }) || walls::is_wall(shape);
+        if shapes().any(round) {
             add(
                 "rolling on a round side",
                 Treatment::Computed(
@@ -116,6 +142,173 @@ pub(crate) fn list(facts: &Facts<'_>) -> Vec<Effect> {
         }
     }
     effects
+}
+
+/// Whether hits on the object could be judged, and otherwise why not.
+fn forces(facts: &Facts<'_>) -> Result<(), String> {
+    match facts.no_force {
+        Some(error) => Err(format!("the force of a hit is not known: {error}")),
+        None => Ok(()),
+    }
+}
+
+fn glue(facts: &Facts<'_>) -> Treatment {
+    let missing = facts.strength.layers.iter().find_map(|l| l.as_ref().err());
+    match (forces(facts), missing) {
+        (Err(why), _) => Treatment::NotAvailable(why),
+        (_, Some(error)) => Treatment::NotAvailable(error.to_string()),
+        _ => Treatment::Computed(
+            "where the load reaches the tensile strength of the glue; it counts as stuck \
+             perfectly to the pieces"
+                .to_string(),
+        ),
+    }
+}
+
+fn crack_energy(facts: &Facts<'_>) -> Treatment {
+    let strength = facts.strength;
+    let mut missing: Vec<String> = Vec::new();
+    let pieces = strength.pieces.iter().zip(&strength.cracks);
+    let pieces = facts.object.pieces().zip(pieces);
+    // Only what can break needs it.
+    let errors = pieces
+        .filter(|((_, piece), (limits, _))| {
+            (!bar_axes(piece.shape()).is_empty() || walls::is_wall(piece.shape()))
+                && limits.as_ref().is_ok_and(|l| !l.ductile)
+        })
+        .map(|(_, (_, crack))| crack)
+        .chain(&strength.glue_cracks)
+        .filter_map(|crack| crack.as_ref().err());
+    for error in errors {
+        let error = error.to_string();
+        if !missing.contains(&error) {
+            missing.push(error);
+        }
+    }
+    if missing.is_empty() {
+        Treatment::Computed(
+            "a hit breaks something only if it can open the crack all the way; under a steady \
+             load only the strength counts"
+                .to_string(),
+        )
+    } else {
+        Treatment::NotAvailable(format!(
+            "only strength counts there, so a hard hit can leave too many parts: {}",
+            missing.join("; ")
+        ))
+    }
+}
+
+/// One entry for each way in which the pieces are treated.
+fn breaking(facts: &Facts<'_>, add: &mut impl FnMut(&'static str, Treatment)) {
+    let (mut stocky, mut bends, mut breaks) = (Vec::new(), Vec::new(), Vec::new());
+    let mut missing = Vec::new();
+    for ((name, piece), limits) in facts.object.pieces().zip(&facts.strength.pieces) {
+        let list = match limits {
+            // See `walls_hit`.
+            _ if bar_axes(piece.shape()).is_empty() && walls::is_wall(piece.shape()) => continue,
+            _ if bar_axes(piece.shape()).is_empty() => &mut stocky,
+            Ok(limits) if limits.ductile => &mut bends,
+            Ok(_) => &mut breaks,
+            Err(error) => {
+                missing.push(format!("{name}: {error}"));
+                continue;
+            }
+        };
+        list.push(name);
+    }
+    if !missing.is_empty() {
+        add(
+            "breaking of pieces",
+            Treatment::NotAvailable(missing.join("; ")),
+        );
+    }
+    if !breaks.is_empty() {
+        add(
+            "breaking of pieces",
+            match forces(facts) {
+                Ok(()) => Treatment::Computed(format!(
+                    "as bars that bend, stretch and twist: {}",
+                    breaks.join(", ")
+                )),
+                Err(why) => Treatment::NotAvailable(why),
+            },
+        );
+    }
+    let hollow = facts
+        .object
+        .pieces()
+        .any(|(_, piece)| walls::is_wall(piece.shape()));
+    if !breaks.is_empty() || hollow || !facts.object.layers().is_empty() {
+        add("energy that a crack needs", crack_energy(facts));
+    }
+    if !bends.is_empty() {
+        add(
+            "bending of metal for good",
+            Treatment::NotAvailable(format!(
+                "only its load is worked out, and the shape stays as it was: {}",
+                bends.join(", ")
+            )),
+        );
+    }
+    if !stocky.is_empty() {
+        add(
+            "breaking of stocky pieces",
+            Treatment::NotAvailable(format!(
+                "less than {BAR} times as long as thick, so not a bar: {}",
+                stocky.join(", ")
+            )),
+        );
+    }
+}
+
+/// Walls of tubes and shards, which are judged only when something hits them.
+fn walls_hit(facts: &Facts<'_>, add: &mut impl FnMut(&'static str, Treatment)) {
+    const NAME: &str = "walls that give way where they are hit";
+    let (mut cracks, mut bends) = (Vec::new(), Vec::new());
+    let mut missing: Vec<String> = Vec::new();
+    for (part, (name, piece)) in facts.object.pieces().enumerate() {
+        if !walls::is_wall(piece.shape()) {
+            continue;
+        }
+        let fit = |ratio| walls::fit(facts.object, part, ratio).map_err(str::to_string);
+        let known = match (&facts.strength.pieces[part], facts.strength.poissons[part]) {
+            (Err(error), _) => Err(error.to_string()),
+            (Ok(_), None) => Err("its Poisson's ratio is not known".to_string()),
+            (Ok(limits), Some(ratio)) => fit(ratio).map(|_| limits.ductile),
+        };
+        match known {
+            Ok(false) => cracks.push(name),
+            Ok(true) => bends.push(name),
+            Err(why) => missing.push(format!("{name}: {why}")),
+        }
+    }
+    if let (false, Err(why)) = (cracks.is_empty() && bends.is_empty(), forces(facts)) {
+        add(NAME, Treatment::NotAvailable(why));
+        return;
+    }
+    if !cracks.is_empty() {
+        add(
+            NAME,
+            Treatment::Computed(format!(
+                "as thin round shells that bend and crack along or across their axis, from one \
+                 edge to the other: {}",
+                cracks.join(", ")
+            )),
+        );
+    }
+    if !bends.is_empty() {
+        add(
+            NAME,
+            Treatment::NotAvailable(format!(
+                "only their load is worked out, and the shape stays as it was: {}",
+                bends.join(", ")
+            )),
+        );
+    }
+    if !missing.is_empty() {
+        add(NAME, Treatment::NotAvailable(missing.join("; ")));
+    }
 }
 
 /// Leave an effect out if it is small enough, and otherwise say that it is
@@ -147,7 +340,7 @@ fn air_forces(facts: &Facts<'_>) -> Treatment {
         Ok(density) => density,
         Err(error) => return Treatment::NotAvailable(error.to_string()),
     };
-    // No shadow of a rounded or box shape exceeds half its surface.
+    // No shadow of a shape exceeds half its surface.
     let shapes = || facts.object.pieces().map(|(_, piece)| piece.shape());
     let shadow: f64 = shapes().map(|shape| 0.5 * shape.surface_area()).sum();
     let drag = 0.5 * density * facts.top_speed.powi(2) * HIGHEST_DRAG * shadow;

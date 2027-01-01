@@ -1,4 +1,8 @@
-use physis_sim::contact::{Body, PairMaterial, RestitutionMode, SolverSettings, World};
+use physis_sim::contact::{
+    Body, ContactEvent, ContactPoint, InertiaTensor, PairMaterial, RestitutionMode, SolverSettings,
+    World,
+};
+use physis_sim::geometry::Mesh;
 fn near(x: f64, y: f64) {
     assert!((x - y).abs() < 1e-9, "{x} != {y}");
 }
@@ -598,4 +602,153 @@ fn impulse_restitution_handles_simultaneous_contacts_without_energy_gain() {
     let stats = w.solver_stats();
     assert!(stats.velocity_converged);
     assert!(stats.position_converged);
+}
+
+/// A plate of 10 g that leans on the floor like a strut, and a ball of 1 kg that
+/// slides over its upper end. Friction nearly holds the strut in place, and the
+/// sweeps go around in circles.
+fn strut_under_a_ball(direct: bool) -> (World, Vec<ContactEvent>) {
+    let size = [0.04, 0.02, 0.1];
+    let corners = (0..8).map(|k| {
+        std::array::from_fn(|axis| if k >> axis & 1 == 1 { 0.5 } else { -0.5 } * size[axis])
+    });
+    let faces = [
+        [0, 2, 1],
+        [1, 2, 3],
+        [4, 5, 6],
+        [5, 7, 6],
+        [0, 1, 4],
+        [1, 5, 4],
+        [2, 6, 3],
+        [3, 6, 7],
+        [0, 4, 2],
+        [2, 4, 6],
+        [1, 3, 5],
+        [3, 7, 5],
+    ];
+    let mesh = Mesh::new(corners.collect(), faces.to_vec()).unwrap();
+    let mut plate = Body::moving_mesh(mesh, 0.01);
+    let [a, b, c] = size.map(|s| s * s * 0.01 / 12.);
+    plate.mesh_inertia_tensor =
+        Some(InertiaTensor::new([b + c, a + c, a + b, 0., 0., 0.]).unwrap());
+    let (sin, cos) = 28_f64.to_radians().sin_cos();
+    let half = 14_f64.to_radians();
+    plate.orientation = [half.cos(), 0., half.sin(), 0.];
+    plate.position = [0., 0., 0.02 * sin + 0.05 * cos - 1e-9];
+    let (along, above) = (0.008, 0.05 + 0.03 - 1e-9);
+    let at = [
+        along * cos + above * sin,
+        0.,
+        plate.position[2] - along * sin + above * cos,
+    ];
+    let mut ball = Body::sphere(at, 0.03, 1.);
+    ball.velocity = [-1., 1., -2.];
+
+    let mut world = World::new([0., 0., -9.81]);
+    world.add(Body::plane([0., 0., 1.], 0.));
+    world.add(plate);
+    world.add(ball);
+    world.set_mesh_plane_corners(true);
+    world.set_direct_solve(direct);
+    world
+        .set_solver_settings(SolverSettings {
+            velocity_sweeps: Some(20_000),
+            position_sweeps: Some(4_096),
+        })
+        .unwrap();
+    let (_, events) = world
+        .step_with(1e-5, &|_: &ContactPoint| PairMaterial {
+            friction: Some(0.4),
+            restitution: Some(0.),
+            ..PairMaterial::default()
+        })
+        .unwrap();
+    (world, events)
+}
+
+#[test]
+fn a_direct_solve_settles_a_strut_that_sweeps_do_not() {
+    let (swept, _) = strut_under_a_ball(false);
+    assert!(!swept.direct_solve());
+    assert!(swept.solver_stats().velocity_residual > 0.1);
+
+    let (solved, events) = strut_under_a_ball(true);
+    assert!(solved.direct_solve());
+    assert!(solved.solver_stats().velocity_residual < 1e-5);
+    // The last substep ends with the velocities that the step leaves.
+    let last = events.iter().map(|e| e.time).fold(0., f64::max);
+    let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let size = |a: [f64; 3]| dot(a, a).sqrt();
+    let mut pressed = 0;
+    for event in events.iter().filter(|e| e.time == last) {
+        let (press, rub) = (event.normal_impulse(), event.friction_impulse());
+        let leaving = dot(event.velocity_after, event.point.normal);
+        let sliding = event.sliding_after();
+        // Nothing closes in, and only what stays together is pressed.
+        assert!(press >= 0. && leaving > -1e-4, "{leaving}");
+        if press > 1e-6 {
+            pressed += 1;
+            assert!(leaving < 1e-4, "{leaving}");
+            // Friction stays within its limit, and opposes what still slides.
+            assert!(size(rub) <= 0.4 * press * (1. + 1e-9));
+            if size(sliding) > 1e-3 {
+                let against = -dot(rub, sliding) / (size(rub) * size(sliding));
+                assert!(against > 1. - 1e-6, "{against}");
+                near(size(rub) / press, 0.4);
+            }
+        }
+    }
+    assert!(pressed >= 2);
+    // What the contacts took is what the bodies lost.
+    let taken: f64 = events.iter().map(|e| e.energy_lost).sum();
+    assert!(taken > 0. && taken < 3.);
+}
+
+/// A light ball just above the floor, and a heavy one that overlaps it from
+/// above and is leaving. Taking the two apart pushes the light one down.
+fn heavy_on_light(recheck: bool, direct: bool) -> World {
+    let mut world = World::new([0.; 3]);
+    world.add(Body::plane([0., 0., 1.], 0.));
+    world.add(Body::sphere([0., 0., 0.01 + 1e-4], 0.01, 1e-4));
+    let mut heavy = Body::sphere([0., 0., 0.02 + 0.05 - 9e-4], 0.05, 10.);
+    heavy.velocity = [0., 0., 1.];
+    world.add(heavy);
+    world.set_overlap_recheck(recheck);
+    world.set_direct_solve(direct);
+    world
+        .set_solver_settings(SolverSettings {
+            velocity_sweeps: None,
+            position_sweeps: Some(1_000),
+        })
+        .unwrap();
+    world.step(1e-6).unwrap();
+    world
+}
+
+#[test]
+fn bodies_are_not_pushed_into_others_unnoticed() {
+    let sunk = |world: &World| 0.01 - world.bodies()[1].position[2];
+    let overlap = |world: &World| {
+        let [light, heavy] = [1, 2].map(|k| world.bodies()[k].position[2]);
+        0.06 - (heavy - light)
+    };
+    // The heavy ball pushed the light one into the floor, which pushed it back
+    // into the heavy one. The solver reports that all is well.
+    let old = heavy_on_light(false, false);
+    assert!(overlap(&old) > 5e-4, "{}", overlap(&old));
+    assert!(old.solver_stats().position_converged);
+    assert!(old.parted_pairs().is_empty());
+
+    // It now notices, but sweeps hardly lift a ball that is 100000 times heavier.
+    let swept = heavy_on_light(true, false);
+    assert!(swept.overlap_recheck());
+    assert!(!swept.solver_stats().position_converged);
+    assert!(sunk(&swept).max(overlap(&swept)) > 5e-4);
+
+    let solved = heavy_on_light(true, true);
+    assert!(solved.solver_stats().position_converged);
+    assert!(solved.solver_stats().position_sweeps < 200);
+    assert!(solved.parted_pairs().contains(&[0, 1]));
+    assert!(sunk(&solved).abs() < 1e-11, "{}", sunk(&solved));
+    assert!(overlap(&solved) < 1e-11, "{}", overlap(&solved));
 }

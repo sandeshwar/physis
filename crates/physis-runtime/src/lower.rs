@@ -722,6 +722,12 @@ pub fn lower_with_grid(items: &[Item], cells: Option<usize>) -> Result<Config, L
             "an experiment requires the simulation driver",
         ));
     }
+    if items.iter().any(|item| matches!(item, Item::Block(_))) {
+        return Err(LowerError::new(
+            "module",
+            "building blocks have no grid; use `physis run` on a scene",
+        ));
+    }
     // An ordinary system of field equations is compiled from its operators.
     // Never recover from a failed specialized lowering by dropping a body,
     // interface, reaction, or a prescribed channel boundary.
@@ -893,7 +899,7 @@ fn lower_channel(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                     "reaction declarations are not supported yet",
                 ));
             }
-            Item::Function(_) | Item::Experiment(_) => {}
+            Item::Function(_) | Item::Experiment(_) | Item::Block(_) => {}
         }
     }
 
@@ -1071,7 +1077,11 @@ fn lower_population(items: &[Item]) -> Result<Config, LowerError> {
                      which would ignore this declaration; move the population to its own module",
                 ));
             }
-            Item::Material(_) | Item::Species(_) | Item::Function(_) | Item::Experiment(_) => {}
+            Item::Material(_)
+            | Item::Species(_)
+            | Item::Function(_)
+            | Item::Experiment(_)
+            | Item::Block(_) => {}
         }
     }
 
@@ -1284,7 +1294,7 @@ fn lower_mpm(items: &[Item], cells: Option<usize>) -> Result<Config, LowerError>
             | Item::Reaction(Reaction { name, .. }) => {
                 return Err(LowerError::new(name, NOT_IN_SOFT_BODY_MODULE));
             }
-            Item::Function(_) | Item::Experiment(_) => {}
+            Item::Function(_) | Item::Experiment(_) | Item::Block(_) => {}
         }
     }
     if let Some(other) = bodies.iter().find(|body| body.ty.name != "SoftBody") {
@@ -2225,7 +2235,7 @@ fn lower_thermal(items: &[Item], cells: Option<usize>) -> Result<Config, LowerEr
                     "reaction declarations are not supported yet",
                 ));
             }
-            Item::Function(_) | Item::Experiment(_) => {}
+            Item::Function(_) | Item::Experiment(_) | Item::Block(_) => {}
         }
     }
 
@@ -2790,7 +2800,7 @@ fn lower_thermal3d(items: &[Item], cells: Option<usize>) -> Result<Config, Lower
                     "reaction declarations are not supported yet",
                 ));
             }
-            Item::Function(_) | Item::Experiment(_) => {}
+            Item::Function(_) | Item::Experiment(_) | Item::Block(_) => {}
         }
     }
 
@@ -3378,7 +3388,7 @@ fn lower_reaction(items: &[Item], cells: Option<usize>) -> Result<Config, LowerE
                     "laws are not supported by the reaction solve yet",
                 ));
             }
-            Item::Function(_) | Item::Experiment(_) => {}
+            Item::Function(_) | Item::Experiment(_) | Item::Block(_) => {}
         }
     }
 

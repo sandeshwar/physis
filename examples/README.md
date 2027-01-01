@@ -9,6 +9,11 @@ Fifteen of the sixteen programs in the table below run through `physis run`. The
 The [equation compiler guide](../docs/equations.md) explains how to write
 a new model and verify the result.
 
+Five more files hold [building blocks](../docs/blocks.md#in-a-phys-file):
+[hammer](blocks/hammer.phys), [table](blocks/table.phys), [cup](blocks/cup.phys),
+[pendulum](blocks/pendulum.phys), where the hammer swings on a hinge, and
+[kitchen](blocks/kitchen.phys), which imports the cup and the table.
+
 | File | Blueprint | `physis run` | Demonstrates |
 | --- | --- | --- | --- |
 | [equations/exchange_2d.phys](equations/exchange_2d.phys) | Coupled transport | compiled equations (CPU) | periodic transport, diffusion and conservative exchange between two species |

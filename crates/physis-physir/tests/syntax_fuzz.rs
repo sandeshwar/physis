@@ -13,6 +13,23 @@ use physis_syntax::{format, parse};
 
 const SEEDS: &[(&str, &str)] = &[
     (
+        "blocks",
+        r#"import "cup.phys"
+object Pair(size: 2<cm>, of: pmma) {
+    let half = size / 2
+    piece a { shape: box(size, size, size), material: of }
+    part b = Ball(half, of: of)
+    connect b.c.top to a.top { glue: of, thickness: 1<mm>, shift: (half, -half), turn: 9<deg> }
+}
+scene S for 1<s> {
+    floor: pmma
+    place p = Pair() { at: (0, 0, 1)<m>, a.temperature: 300<K> }
+    hinge p.a.top to floor { axis: (0, 1, 0), length: 1<cm>, shift: (1, 2)<mm> }
+    assume restitution of pmma and pmma: 0.5
+}
+"#,
+    ),
+    (
         "indexing",
         r#"domain Tank : Volume3D<m>
 field v : Scalar<m> @Cell over Tank = v[0] + v[i + 1]

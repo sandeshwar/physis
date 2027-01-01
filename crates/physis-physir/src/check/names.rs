@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use physis_syntax::ast::blocks::Block;
 use physis_syntax::ast::{Item, Member, SolveClause, Stmt};
 
 use super::{CheckDiagnostic, DiagnosticKind};
@@ -26,6 +27,9 @@ impl<'a> Declarations<'a> {
             Item::Reaction(r) => ("reaction", &r.name),
             Item::Couple(c) => ("couple", &c.name),
             Item::Solve(s) => ("solve", &s.name),
+            Item::Block(Block::Import(_)) => return,
+            Item::Block(Block::Object(o)) => ("object", &o.name),
+            Item::Block(Block::Scene(s)) => ("scene", &s.name),
         };
         if !self.0.insert((kind, name)) {
             diagnostics.push(duplicate(name, kind, name));
@@ -56,7 +60,7 @@ impl<'a> Declarations<'a> {
                     }
                 }
             }
-            Item::Field(_) | Item::Experiment(_) | Item::Function(_) => {}
+            Item::Field(_) | Item::Experiment(_) | Item::Function(_) | Item::Block(_) => {}
         }
     }
 }

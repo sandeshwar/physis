@@ -6,19 +6,28 @@
 //! reports what each contact did, which gives the list of hits and the energy
 //! record.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod breaking;
+mod hinges;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use physis_materials::MaterialRecord;
 use physis_materials::pairs::PairProperty;
 use physis_sim::contact::{
     Body, ContactEvent, ContactPoint, InertiaTensor, PairMaterial, SolverSettings, World,
 };
 
+pub(crate) use self::breaking::Split;
+use self::breaking::Window;
 use crate::overlap::overlap;
-use crate::report::{Hit, UsedValue};
+use crate::report::{Break, Hit, Load, UsedValue};
+use crate::solids::{Solids, Strength};
 use crate::surfaces::Surfaces;
 use crate::vector::{
     Place, Vector, add, along_surface, cross, dot, norm, rotate, scale, sub, unrotate,
 };
+use crate::walls::Wall;
 use crate::{BlockError, Floor, Object, State, invalid};
 
 /// Longest step in seconds. The solver divides it further where needed.
@@ -29,6 +38,9 @@ const LARGEST_TURN: f64 = 0.05;
 /// of the bounce tolerance are made shorter, to get closer to the moment of a
 /// hit. A resting object needs less than that at the longest step.
 const LIFT: f64 = 0.01;
+/// Rounding can leave a last step of this length in s or less. Nothing moves in
+/// it, so it does not matter if the solver cannot divide it any further.
+const CRUMB: f64 = 1e-12;
 /// Smallest part of a step that is worth trying.
 const SHORTEST_PART: f64 = 1.0 / 1024.0;
 /// Largest part of its energy of motion that an object gives back in one step
@@ -44,6 +56,15 @@ const SLIP: f64 = 1e-5;
 /// comes close to that only slowly where the friction at two points nearly
 /// cancels, as under a thin bar. A fall of 5 pm gives this speed.
 const SOLVED: f64 = 1e-5;
+/// The same as a part of the speed of the fastest hit in the step. Parts of a
+/// broken object that jam during a hit would otherwise take very long.
+const PRECISION: f64 = 1e-4;
+/// Overlap in m that the solver may leave uncorrected. It aims for 1e-12, which
+/// a heap of wedged parts reaches only slowly.
+const OVERLAP: f64 = 1e-7;
+/// The same where even the shortest step does not do better, as when many shards
+/// of a wall lie in each other. It is a tenth of the gap that a crack leaves.
+const WEDGED: f64 = 1e-6;
 /// Objects that lie on each other and barely move can part and touch hundreds of
 /// times in one step. When the solver had to divide a step more often than
 /// `CROWDED`, the next `HURRIED` steps do not look for the moment of each hit.
@@ -51,6 +72,7 @@ const CROWDED: usize = 32;
 const HURRIED: u32 = 20;
 /// Largest number of solver sweeps in the first try of a step, and after that.
 /// The solver stops as soon as it is done, so ordinary steps need only a few.
+/// After each of them it tries to solve all contacts at once.
 const FEW_SWEEPS: usize = 32_768;
 const MANY_SWEEPS: usize = 262_144;
 
@@ -59,6 +81,7 @@ pub(crate) struct Ledger {
     pub start: f64,
     pub lost_in_hits: f64,
     pub lost_in_contact: f64,
+    pub lost_in_breaks: f64,
 }
 
 /// An object as the solver sees it.
@@ -83,6 +106,15 @@ struct Mover {
     debt: f64,
     /// Where the object was when it last moved noticeably, and when.
     still: (Place, f64),
+    /// Temperature of each piece in K, and what they can take.
+    kelvin: Vec<f64>,
+    strength: Strength,
+    /// Lasting contacts since the last check, and whether there was one since
+    /// the last hit.
+    window: Window,
+    checked: bool,
+    /// Why the force of a hit could not be worked out.
+    no_force: Option<BlockError>,
 }
 
 impl Mover {
@@ -115,6 +147,19 @@ impl Mover {
             at_rest: false,
             debt: 0.0,
             still: (Place::ORIGIN, 0.0),
+            kelvin: Vec::new(),
+            strength: Strength {
+                pieces: Vec::new(),
+                layers: Vec::new(),
+                moduli: Vec::new(),
+                poissons: Vec::new(),
+                glue_moduli: Vec::new(),
+                cracks: Vec::new(),
+                glue_cracks: Vec::new(),
+            },
+            window: Window::default(),
+            checked: false,
+            no_force: None,
             object,
         };
         Ok((mover, body))
@@ -135,7 +180,7 @@ impl Mover {
     /// Name and material of the piece at a point in world coordinates.
     fn piece_at(&self, body: &Body, point: Vector) -> (&str, &str) {
         let inside = unrotate(body.orientation, sub(point, body.position));
-        let part = self.object.nearest(add(inside, self.balance));
+        let part = &self.object.parts()[self.object.nearest(add(inside, self.balance))];
         (&part.name, &part.piece.material().id)
     }
 }
@@ -152,8 +197,13 @@ struct Choice {
 pub(crate) struct Motion {
     world: World,
     floor: Option<Floor>,
+    /// Material of the floor.
+    ground: Option<MaterialRecord>,
     movers: Vec<Mover>,
     pub surfaces: Surfaces,
+    solids: Solids,
+    /// Walls that were hit, with their vibrations. Many hits share them.
+    walls: Vec<Arc<Wall>>,
     /// Bounces that cannot rise higher than this are not computed.
     rebound_height: f64,
     /// Speed at which a perfect bounce would rise that high.
@@ -161,6 +211,12 @@ pub(crate) struct Motion {
     pub time: f64,
     pub ledger: Ledger,
     pub hits: Vec<Hit>,
+    pub breaks: Vec<Break>,
+    pub loads: Vec<Load>,
+    /// The object that broke in the last step.
+    broke: Option<Split>,
+    /// What hangs from what.
+    hinges: Vec<hinges::Swivel>,
     /// When two bodies last touched.
     touching: BTreeMap<[usize; 2], f64>,
     /// Steps left that do not look for the moment of each hit.
@@ -171,11 +227,14 @@ impl Motion {
     pub fn new(
         gravity: Vector,
         floor: Option<Floor>,
+        ground: Option<MaterialRecord>,
         surfaces: Surfaces,
         rebound_height: f64,
     ) -> Self {
         let mut world = World::new(gravity);
         world.set_mesh_plane_corners(true);
+        world.set_overlap_recheck(true);
+        world.set_direct_solve(true);
         let pull = match &floor {
             Some(floor) => {
                 world.add(Body::plane(floor.normal, floor.offset));
@@ -186,13 +245,20 @@ impl Motion {
         Self {
             world,
             floor,
+            ground,
             movers: Vec::new(),
             surfaces,
+            solids: Solids::default(),
+            walls: Vec::new(),
             rebound_height,
             rest_speed: (2.0 * pull * rebound_height).sqrt(),
             time: 0.0,
             ledger: Ledger::default(),
             hits: Vec::new(),
+            breaks: Vec::new(),
+            loads: Vec::new(),
+            broke: None,
+            hinges: Vec::new(),
             touching: BTreeMap::new(),
             hurried: 0,
         }
@@ -292,21 +358,28 @@ impl Motion {
         self.kinetic() + self.potential()
     }
 
-    /// Move on by `seconds`. On an error everything stays where it was when the
-    /// missing value was needed.
-    pub fn advance(&mut self, seconds: f64) -> Result<(), BlockError> {
-        let end = self.time + seconds;
+    /// Move on until `end`, or until something breaks. On an error everything
+    /// stays where it was when the missing value was needed.
+    pub fn advance(&mut self, end: f64) -> Result<Option<Split>, BlockError> {
         while self.time < end {
             if self.all_at_rest() {
                 break;
             }
-            let step = self.step(self.step_length().min(end - self.time))?;
+            let left = end - self.time;
+            let step = match self.step(self.step_length().min(left), false) {
+                Err(BlockError::Solver(_)) if left <= CRUMB => break,
+                result => result?,
+            };
             let next = self.time + step;
             // The last few steps of a long run may be too short to register.
-            self.time = if next > self.time { next } else { end };
+            let stuck = step > 0.0 && next <= self.time;
+            self.time = if stuck { end } else { next };
+            if let Some(split) = self.broke.take() {
+                return Ok(Some(split));
+            }
         }
         self.time = end;
-        Ok(())
+        Ok(None)
     }
 
     fn step_length(&self) -> f64 {
@@ -324,13 +397,18 @@ impl Motion {
         step
     }
 
-    /// Move on by at most `step`, and return the time that passed.
-    fn step(&mut self, mut step: f64) -> Result<f64, BlockError> {
+    /// Move on by at most `step`, and return the time that passed. `again` if this
+    /// is a shorter try, because something would break.
+    fn step(&mut self, mut step: f64, again: bool) -> Result<f64, BlockError> {
         let shortest = step * SHORTEST_PART;
         // Pairs that exceeded their grip in this step, and slide instead.
         let mut slides = BTreeSet::new();
+        // Pairs that cannot bounce, because friction holds them where they hit.
+        let mut wedged = BTreeSet::new();
+        let mut tried = false;
         let mut effort = FEW_SWEEPS;
-        let (mut world, events) = loop {
+        // Real contacts come first, and then what the hinges did.
+        let (mut world, events, touched) = loop {
             let mut world = self.world.clone();
             world
                 .set_solver_settings(SolverSettings {
@@ -345,13 +423,13 @@ impl Motion {
                     // Missing values matter only if this contact is kept.
                     friction: Some(choice.friction.map_or(0.0, |used| used.value)),
                     restitution: Some(match choice.restitution {
-                        Some(Ok(used)) => used.value,
+                        Some(Ok(used)) if !wedged.contains(&point.bodies) => used.value,
                         _ => 0.0,
                     }),
                     ..PairMaterial::default()
                 }
             };
-            let events = match world.step_with(step, &law) {
+            let mut events = match world.step_with(step, &law) {
                 Ok((report, events)) => {
                     if report.substeps > CROWDED {
                         self.hurried = HURRIED + 1;
@@ -367,26 +445,50 @@ impl Motion {
                     continue;
                 }
             };
+            let touched = events.len();
+            events.extend(world.pin_pushes().iter().map(hinges::as_contact));
             let stats = world.solver_stats();
-            if !(stats.position_converged && stats.velocity_residual <= SOLVED) {
+            let fastest = events
+                .iter()
+                .map(|event| event.point.closing_speed())
+                .fold(0.0, f64::max);
+            let solved = SOLVED.max(PRECISION * fastest);
+            let allowed = if step <= shortest && effort == MANY_SWEEPS {
+                WEDGED
+            } else {
+                OVERLAP
+            };
+            let apart = stats.position_converged || stats.max_penetration <= allowed;
+            if !(apart && stats.velocity_residual <= solved) {
                 // Thin or wedged objects take more work, and often less in a
                 // shorter step. An unfinished step is never kept.
                 if effort < MANY_SWEEPS {
                     effort = MANY_SWEEPS;
                     continue;
                 }
+                // A bar on a hinge can hit the floor so that friction keeps it from
+                // ever coming back. Then no motion has the measured bounce.
+                if stats.velocity_residual > solved && !tried {
+                    tried = true;
+                    wedged = self.may_wedge(&events[..touched]);
+                    if !wedged.is_empty() {
+                        continue;
+                    }
+                }
                 if step <= shortest {
                     return Err(BlockError::Solver(stats.warnings().join("; ")));
                 }
                 step *= 0.5;
                 slides.clear();
+                wedged.clear();
                 continue;
             }
-            if let Some(sleeper) = self.woken(&events) {
+            if let Some(sleeper) = self.woken(&events, touched, step) {
                 self.wake(sleeper);
                 continue;
             }
-            if step > shortest && self.lifted(&world, &events) > self.rebound_height * LIFT {
+            if step > shortest && self.lifted(&world, &events, touched) > self.rebound_height * LIFT
+            {
                 step *= 0.5;
                 slides.clear();
                 continue;
@@ -398,7 +500,7 @@ impl Motion {
                 .collect();
             slides.extend(&slipped);
             if slipped.is_empty() {
-                break (world, events);
+                break (world, events, touched);
             }
         };
 
@@ -423,6 +525,7 @@ impl Motion {
                 Err(_) => {}
             }
             if let Some(bounce) = bounce {
+                let wedged = wedged.contains(&event.point.bodies);
                 let hit = Hit {
                     time: event.time,
                     between: event
@@ -431,21 +534,41 @@ impl Motion {
                         .map(|body| self.name_at(body, &event.point)),
                     position: event.point.position,
                     speed: event.point.closing_speed(),
-                    restitution: bounce.value,
+                    restitution: if wedged { 0.0 } else { bounce.value },
                     impulse: event.normal_impulse(),
+                    force: None,
+                    duration: None,
+                    dented: false,
                     energy_lost: event.energy_lost,
                 };
                 hits.push((index, hit));
-                used.push(bounce);
+                if !wedged {
+                    used.push(bounce);
+                }
             }
         }
 
-        self.settle_energy(&mut world, &events, &mut hits);
+        if let Some(failed) = self.judge_hits(&world, &events, touched, &mut hits, step) {
+            if let Some(wait) = self.approach(&failed) {
+                // What touches already is hit at the end of every step, however
+                // short. So each further try is at most half as long.
+                let wait = if again { wait.min(0.5 * step) } else { wait };
+                return self.step(wait, true);
+            }
+            self.break_in_hit(&failed, &events, hits);
+            return Ok(0.0);
+        }
+        let places: Vec<Place> = (0..self.movers.len())
+            .map(|index| frame(self.body(index), self.movers[index].balance))
+            .collect();
+        let hard: Vec<(usize, f64)> = hits.iter().map(|(n, hit)| (*n, hit.time)).collect();
+
+        self.settle_energy(&mut world, &events, touched, &mut hits);
         let pull = norm(self.world.gravity) * step;
         for index in 0..self.movers.len() {
             let falling = norm(self.body(index).velocity) + pull;
             let after = norm(world.bodies()[self.first_body() + index].velocity);
-            let touches = touches(&events, self.first_body() + index);
+            let touches = touches(&events[..touched], self.first_body() + index);
             let mover = &mut self.movers[index];
             mover.touched |= touches;
             mover.top_speed = mover
@@ -454,7 +577,11 @@ impl Motion {
                 .max(if touches { falling } else { 0.0 });
         }
         self.world = world;
-        if events.is_empty() {
+        self.weigh_hinges(&events[..touched], &hard, step);
+        let mut events = events;
+        self.bear(&mut events, touched, step);
+        let failed = self.judge_lasting(&places, &events, &hard, step);
+        if events.is_empty() && failed.is_none() {
             // Any energy change here is numerical and stays unexplained.
             return Ok(step);
         }
@@ -462,12 +589,19 @@ impl Motion {
         for value in used {
             self.surfaces.note(value);
         }
+        if let Some(failed) = failed {
+            self.split(&failed, None, 0.0);
+            return Ok(step);
+        }
         for index in 0..self.movers.len() {
-            if !self.movers[index].at_rest && self.can_rest(index, &events)? {
-                self.come_to_rest(index);
+            if !self.movers[index].at_rest
+                && self.movers[index].is_checked()
+                && self.can_rest(index, &events, touched, step)?
+            {
+                self.come_to_rest(index)?;
             }
         }
-        self.settle_groups(&events, step);
+        self.settle_groups(&events, step)?;
         Ok(step)
     }
 
@@ -479,14 +613,14 @@ impl Motion {
     /// [`STILL`], while something links each of them to the floor. An object
     /// that is about to tip over moves farther than that. Until then the solver
     /// keeps the group shivering, which can shift it by about that much.
-    fn settle_groups(&mut self, events: &[ContactEvent], step: f64) {
+    fn settle_groups(&mut self, events: &[ContactEvent], step: f64) -> Result<(), BlockError> {
         let now = self.time + step;
         for event in events {
             self.touching.insert(event.point.bodies, now);
         }
         let first = self.first_body();
         if first == 0 {
-            return;
+            return Ok(());
         }
         for index in 0..self.movers.len() {
             let place = place_of(self.body(index));
@@ -495,8 +629,8 @@ impl Motion {
                 mover.still = (place, now);
             }
         }
-        if self.movers.len() == 1 {
-            return;
+        if self.movers.len() == 1 && self.hinges.is_empty() {
+            return Ok(());
         }
         self.touching.retain(|_, last| now - *last < STILL);
         // Spread from the floor through objects that lie still.
@@ -517,19 +651,27 @@ impl Motion {
             }
             linked.extend(next);
         }
-        // Whatever still moves may push the objects it touches.
+        // Whatever still moves may push the objects it touches. What only swings on
+        // a hinge disturbs nothing but the object that holds it.
+        let swings = |pair: &[usize; 2]| {
+            let bodies = |side: Option<usize>| side.map_or(0, |index| index + first);
+            let holds = |hinge: &hinges::Swivel| hinge.sides.map(bodies) == *pair;
+            self.hinges.iter().any(holds)
+                && pair.iter().all(|&body| body < first || !lies_still(body))
+        };
         let disturbed = self
             .touching
             .keys()
-            .any(|pair| pair.iter().any(|&body| !lies_still(body)));
+            .any(|pair| pair.iter().any(|&body| !lies_still(body)) && !swings(pair));
         if disturbed {
-            return;
+            return Ok(());
         }
         for body in linked.into_iter().filter(|&body| body >= first) {
-            if !self.movers[body - first].at_rest {
-                self.come_to_rest(body - first);
+            if !self.movers[body - first].at_rest && self.movers[body - first].is_checked() {
+                self.come_to_rest(body - first)?;
             }
         }
+        Ok(())
     }
 
     /// How far the solver lifted the touching objects to undo an overlap, on
@@ -538,11 +680,10 @@ impl Motion {
     /// The solver finds the moment of a hit, but not that of a second corner
     /// while the first one still touches. That corner sinks in until the end
     /// of the step.
-    fn lifted(&self, world: &World, events: &[ContactEvent]) -> f64 {
-        let first = self.first_body();
-        let touching: Vec<usize> = (0..self.movers.len())
-            .filter(|&index| touches(events, first + index))
-            .collect();
+    fn lifted(&self, world: &World, events: &[ContactEvent], touched: usize) -> f64 {
+        let groups = self.touching_groups(events, touched, world.parted_pairs());
+        let mut touching: Vec<usize> = groups.into_iter().flat_map(|group| group.0).collect();
+        touching.sort_unstable();
         let mass: f64 = touching.iter().map(|&index| self.movers[index].mass).sum();
         let lost: f64 = events.iter().map(|event| event.energy_lost).sum();
         let weight = mass * norm(self.world.gravity);
@@ -582,10 +723,11 @@ impl Motion {
         &mut self,
         world: &mut World,
         events: &[ContactEvent],
+        touched: usize,
         hits: &mut [(usize, Hit)],
     ) {
         let first = self.first_body();
-        for (group, held) in self.touching_groups(events) {
+        for (group, held) in self.touching_groups(events, touched, world.parted_pairs()) {
             let own = |index: usize| {
                 let bodies = events[index].point.bodies;
                 bodies
@@ -612,14 +754,18 @@ impl Motion {
                 debt = 0.0;
             }
             if held && debt > 0.0 {
-                let kinetic: f64 = group
+                // What only hangs from the others has nothing to do with it.
+                let payers: Vec<usize> = (group.iter().copied())
+                    .filter(|&index| touches(&events[..touched], first + index))
+                    .collect();
+                let kinetic: f64 = payers
                     .iter()
                     .map(|&index| self.movers[index].kinetic(&world.bodies()[first + index]))
                     .sum();
                 let paid = debt.min(PAYBACK * kinetic);
                 if paid > 0.0 {
                     let factor = (1.0 - paid / kinetic).sqrt();
-                    for &index in &group {
+                    for &index in &payers {
                         if let Some(body) = world.body_mut(first + index) {
                             body.velocity = scale(body.velocity, factor);
                             body.angular_velocity = scale(body.angular_velocity, factor);
@@ -637,13 +783,23 @@ impl Motion {
     }
 
     /// The moving objects that touched in a step, grouped by contact, and
-    /// whether the floor or a resting object holds each group.
-    fn touching_groups(&self, events: &[ContactEvent]) -> Vec<(Vec<usize>, bool)> {
+    /// whether the floor or a resting object holds each group. What a hinge holds
+    /// together belongs together, but only the first `touched` events are contacts.
+    /// The `parted` pairs were only moved apart.
+    fn touching_groups(
+        &self,
+        events: &[ContactEvent],
+        touched: usize,
+        parted: &[[usize; 2]],
+    ) -> Vec<(Vec<usize>, bool)> {
         let first = self.first_body();
         let fixed = |body: usize| body < first || self.movers[body - first].at_rest;
-        let mut left: BTreeSet<usize> = events
-            .iter()
-            .flat_map(|event| event.point.bodies)
+        let pairs: Vec<[usize; 2]> = (events.iter().map(|event| event.point.bodies))
+            .chain(parted.iter().copied())
+            .collect();
+        let mut left: BTreeSet<usize> = (pairs[..touched].iter().chain(parted))
+            .flatten()
+            .copied()
             .filter(|&body| !fixed(body))
             .collect();
         let mut groups = Vec::new();
@@ -652,15 +808,15 @@ impl Motion {
             let mut held = false;
             let mut next = 0;
             while next < group.len() {
-                for event in events {
-                    let [a, b] = event.point.bodies;
+                for &[a, b] in &pairs {
                     let other = match group[next] {
                         body if body == a => b,
                         body if body == b => a,
                         _ => continue,
                     };
                     held |= fixed(other);
-                    if left.remove(&other) {
+                    left.remove(&other);
+                    if !fixed(other) && !group.contains(&other) {
                         group.push(other);
                     }
                 }
@@ -716,6 +872,18 @@ impl Motion {
         }
     }
 
+    /// Pairs with something on a hinge that should bounce, but may be unable to.
+    fn may_wedge(&self, events: &[ContactEvent]) -> BTreeSet<[usize; 2]> {
+        let hangs = |body: usize| self.mover_of(body).is_some_and(|index| self.hangs(index));
+        events
+            .iter()
+            .map(|event| &event.point)
+            .filter(|point| point.closing_speed() > self.rest_speed)
+            .map(|point| point.bodies)
+            .filter(|bodies| bodies.iter().any(|&body| hangs(body)))
+            .collect()
+    }
+
     /// Whether friction held as hard as static friction can.
     fn lost_grip(&self, event: &ContactEvent, slides: &BTreeSet<[usize; 2]>) -> bool {
         let choice = self.choose(&event.point, slides);
@@ -728,13 +896,20 @@ impl Motion {
                 .is_ok_and(|limit| sideways >= limit.value * press * (1.0 - 1e-9))
     }
 
-    /// An object at rest that something else has touched.
-    fn woken(&self, events: &[ContactEvent]) -> Option<usize> {
-        events
-            .iter()
-            .flat_map(|event| event.point.bodies)
-            .filter_map(|body| self.mover_of(body))
-            .find(|&index| self.movers[index].at_rest)
+    /// An object at rest that something else has touched, or that a hinge pulls
+    /// over or away.
+    fn woken(&self, events: &[ContactEvent], touched: usize, step: f64) -> Option<usize> {
+        let resting = |events: &[ContactEvent]| -> Vec<usize> {
+            let bodies = events.iter().flat_map(|event| event.point.bodies);
+            bodies
+                .filter_map(|body| self.mover_of(body))
+                .filter(|&index| self.movers[index].at_rest)
+                .collect()
+        };
+        let (contacts, pulls) = events.split_at(touched);
+        let pulled = || resting(pulls).into_iter();
+        (resting(contacts).first().copied())
+            .or_else(|| pulled().find(|&index| self.support(index, pulls, step).is_none()))
     }
 
     fn wake(&mut self, index: usize) {
@@ -743,14 +918,21 @@ impl Motion {
         self.hold(index, false);
     }
 
-    fn come_to_rest(&mut self, index: usize) {
-        let left = self.movers[index].kinetic(self.body(index));
+    fn come_to_rest(&mut self, index: usize) -> Result<(), BlockError> {
+        let mut left = self.movers[index].kinetic(self.body(index));
+        self.hold(index, true);
+        if self.hangs(index) {
+            // It may have shivered in the last step, and what hangs on it with it.
+            let before = self.kinetic();
+            self.world.match_pins().map_err(BlockError::Solver)?;
+            left += before - self.kinetic();
+        }
         let mover = &mut self.movers[index];
         let repaid = left.min(mover.debt);
         mover.debt -= repaid;
         self.ledger.lost_in_contact += left - repaid;
         mover.at_rest = true;
-        self.hold(index, true);
+        Ok(())
     }
 
     /// Fix a resting object in place, or let it move again. A fixed body has no
@@ -775,13 +957,22 @@ impl Motion {
     ///
     /// Without this, a resting box would keep shivering, because the solver
     /// holds it at one point at a time.
-    fn can_rest(&self, index: usize, events: &[ContactEvent]) -> Result<bool, BlockError> {
+    ///
+    /// A hinge adds its pull to the weight; see [`Self::support`]. `touched` is the
+    /// number of contacts among the events.
+    fn can_rest(
+        &self,
+        index: usize,
+        events: &[ContactEvent],
+        touched: usize,
+        step: f64,
+    ) -> Result<bool, BlockError> {
         let Some(floor) = &self.floor else {
             return Ok(false);
         };
         let (mover, body) = (&self.movers[index], self.body(index));
         let mut on_floor = false;
-        for event in events {
+        for event in &events[..touched] {
             match event.point.bodies.map(|body| self.mover_of(body)) {
                 [None, Some(other)] if other == index => on_floor = true,
                 [Some(a), Some(b)] if a == index || b == index => return Ok(false),
@@ -797,6 +988,9 @@ impl Motion {
         let kinetic = mover.kinetic(body);
         if kinetic > mover.mass * pull * near {
             return Ok(false);
+        }
+        if self.hangs(index) {
+            return Ok(self.support(index, &events[touched..], step).is_some());
         }
         let sideways = norm(along_surface(gravity, floor.normal));
         if mover.corners.is_none() {
@@ -980,7 +1174,9 @@ mod tests {
         let library = Library::builtin().unwrap();
         let floor = Floor::level("structural_steel", 0.0);
         let surfaces = Surfaces::new(library.pairs.clone());
-        let mut motion = Motion::new([0.0, 0.0, -9.81], Some(floor), surfaces, 1e-3);
+        let ground = library.materials.get(&floor.material).unwrap().clone();
+        let gravity = [0.0, 0.0, -9.81];
+        let mut motion = Motion::new(gravity, Some(floor), Some(ground), surfaces, 1e-3);
         for k in 0..3 {
             let ball = Shape::Sphere { radius: 0.1 };
             let ball = Piece::new(ball, "structural_steel", &library).unwrap();
@@ -990,18 +1186,24 @@ mod tests {
         }
         // Body 0 is the floor. The second ball leans on the first.
         let events = [touch([0, 1]), touch([1, 2])];
-        assert_eq!(motion.touching_groups(&events), [(vec![0, 1], true)]);
+        assert_eq!(
+            motion.touching_groups(&events, 2, &[]),
+            [(vec![0, 1], true)]
+        );
+        // It still belongs to it if the solver only had to take the two apart.
+        let groups = motion.touching_groups(&events[..1], 1, &[[1, 2]]);
+        assert_eq!(groups, [(vec![0, 1], true)]);
         let free = [touch([2, 3])];
-        assert_eq!(motion.touching_groups(&free), [(vec![1, 2], false)]);
+        assert_eq!(motion.touching_groups(&free, 1, &[]), [(vec![1, 2], false)]);
 
         let speed = |world: &World, body: usize| world.bodies()[body].velocity[0];
         for mover in &mut motion.movers {
             mover.debt = 1e-3;
         }
         let mut world = motion.world.clone();
-        motion.settle_energy(&mut world, &free, &mut []);
+        motion.settle_energy(&mut world, &free, 1, &mut []);
         assert!((1..=3).all(|body| speed(&world, body) == 1.0));
-        motion.settle_energy(&mut world, &events, &mut []);
+        motion.settle_energy(&mut world, &events, 2, &mut []);
         assert!(speed(&world, 1) < 1.0 && speed(&world, 2) < 1.0);
         assert!(speed(&world, 3) == 1.0);
         assert!(motion.movers[0].debt == 0.0 && motion.movers[2].debt == 1e-3);

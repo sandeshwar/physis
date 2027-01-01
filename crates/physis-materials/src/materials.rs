@@ -377,8 +377,8 @@ impl MaterialRecord {
     /// `thermal_conductivity` to `W/(m*K)`, `viscosity` to `Pa*s`,
     /// `youngs_modulus`, `bulk_modulus`, `shear_modulus` and the four
     /// strengths to `Pa`, `fracture_toughness` to `Pa*m^(1/2)`,
-    /// `thermal_expansion` to `1/K`, and `poisson_ratio` to `-`
-    /// (dimensionless). `value` and `uncertainty` are scaled by the
+    /// `fracture_energy` to `J/m^2`, `thermal_expansion` to `1/K`, and
+    /// `poisson_ratio` to `-` (dimensionless). `value` and `uncertainty` are scaled by the
     /// conversion factor computed by `physis-core`; relative temperature
     /// coefficients (`1/K`) are unchanged by a value-unit conversion.
     /// Unknown property names are accepted only in coherent SI (unit
@@ -419,8 +419,8 @@ impl MaterialRecord {
     ///   turning point of a quadratic temperature model: density > 0,
     ///   specific heat > 0, thermal conductivity >= 0, viscosity >= 0,
     ///   Young's/bulk/shear modulus > 0, yield/tensile/compressive/flexural
-    ///   strength > 0, fracture toughness > 0, and Poisson ratio strictly
-    ///   between -1 and 0.5. A property with its own temperature range is
+    ///   strength > 0, fracture toughness and energy > 0, and Poisson ratio
+    ///   strictly between -1 and 0.5. A property with its own temperature range is
     ///   checked over that range, which must lie inside the record's range.
     ///
     /// # Errors
@@ -505,8 +505,10 @@ fn bad_property(record_id: &str, property: &str, message: impl fmt::Display) -> 
     ))
 }
 
-/// Canonical coherent-SI unit expected for a known scalar property name.
-fn canonical_unit_for(property: &str) -> Option<&'static str> {
+/// Canonical coherent-SI unit expected for a known scalar property name, `-` for
+/// a plain number, or `None` for another name.
+#[must_use]
+pub fn canonical_unit_for(property: &str) -> Option<&'static str> {
     match property {
         "density" => Some("kg/m^3"),
         "specific_heat" => Some("J/(kg*K)"),
@@ -517,6 +519,7 @@ fn canonical_unit_for(property: &str) -> Option<&'static str> {
             Some("Pa")
         }
         "fracture_toughness" => Some("Pa*m^(1/2)"),
+        "fracture_energy" => Some("J/m^2"),
         "thermal_expansion" => Some("1/K"),
         "poisson_ratio" => Some("-"),
         _ => None,
@@ -594,7 +597,7 @@ fn check_property_value(name: &str, value: f64, location: &str) -> Result<(), St
         "yield_strength" | "tensile_strength" | "compressive_strength" | "flexural_strength" => {
             value > 0.0
         }
-        "fracture_toughness" => value > 0.0,
+        "fracture_toughness" | "fracture_energy" => value > 0.0,
         "poisson_ratio" => value > -1.0 && value < 0.5,
         _ => return Ok(()),
     };
@@ -861,7 +864,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "concrete_c30".to_string(),
             name: "Concrete C30".to_string(),
             class: MaterialClass::Concrete,
-            revision: 2,
+            revision: 3,
             source: "EN 1992-1-1 typical properties for class C30 concrete and standard textbook values".to_string(),
             properties: vec![
                 prop("density", 2400.0, "kg/m^3", 100.0, 0.0),
@@ -872,6 +875,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_expansion", 10.0e-6, "1/K", 2.0e-6, 0.0),
                 measured("compressive_strength", 38.0e6, "Pa", 8.0e6, "EN 1992-1-1 Table 3.1, mean cylinder strength of C30/37 at 28 days; the spread reaches the 30 MPa that 95 % of the concrete exceeds"),
                 measured("tensile_strength", 2.9e6, "Pa", 0.9e6, "EN 1992-1-1 Table 3.1, mean axial tensile strength of C30/37; the spread covers the 5 % and 95 % limits, 2.0 and 3.8 MPa"),
+                measured("fracture_energy", 100.0, "J/m^2", 30.0, "Bazant and Becq-Giraudon, Cement and Concrete Research 32, 529 (2002), equation 3 with its constants for work-of-fracture tests (161 tests): 90 to 110 J/m^2 for a strength of 30 to 38 MPa, 16 mm river or crushed aggregate and a water-cement ratio of 0.5; the spread is the 29.9 % by which tests differ from the formula"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 600.0,
@@ -884,7 +888,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "clay_brick".to_string(),
             name: "Fired clay brick".to_string(),
             class: MaterialClass::Masonry,
-            revision: 2,
+            revision: 3,
             source: "Typical fired clay brick values from materials handbooks such as Ashby and Jones, Engineering Materials; wide variation between brick types is normal".to_string(),
             properties: vec![
                 prop("density", 1800.0, "kg/m^3", 200.0, 0.0),
@@ -894,6 +898,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("specific_heat", 840.0, "J/(kg*K)", 80.0, 0.0),
                 measured("compressive_strength", 26.5e6, "Pa", 17.6e6, "Middle of two tests on solid fired clay bricks: 9.0 MPa (Materials and Structures 2020, doi 10.1617/s11527-020-01493-w) and 44.1 MPa (Materials 2021, PMC8585325); the spread covers both"),
                 measured("flexural_strength", 2.4e6, "Pa", 0.85e6, "Middle of the same two tests: 1.55 MPa (doi 10.1617/s11527-020-01493-w) and 3.2 MPa (PMC8585325); the spread covers both"),
+                measured("fracture_toughness", 0.49e6, "Pa*m^(1/2)", 0.16e6, "Three kinds of solid clay brick, notched and bent, 0.33 to 0.65 MPa m^(1/2) (Xiao and Shrive, 9th Canadian Masonry Symposium, Table 4); those bricks were stronger in compression, 60 to 93 MPa, than the ones behind the strengths here"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 1000.0,
@@ -1070,7 +1075,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "pmma".to_string(),
             name: "PMMA acrylic".to_string(),
             class: MaterialClass::Polymer,
-            revision: 2,
+            revision: 3,
             source: "Callister and Rethwisch typical PMMA values and polymer handbook data".to_string(),
             properties: vec![
                 prop("density", 1180.0, "kg/m^3", 20.0, 0.0),
@@ -1080,6 +1085,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("specific_heat", 1460.0, "J/(kg*K)", 100.0, 0.0),
                 prop("thermal_expansion", 70.0e-6, "1/K", 10.0e-6, 0.0),
                 measured("tensile_strength", 75.0e6, "Pa", 5.0e6, "71 MPa (MakeItFrom, PMMA) to 80 MPa (Professional Plastics, Mechanical Properties of Plastic Materials)"),
+                measured("fracture_toughness", 1.28e6, "Pa*m^(1/2)", 0.48e6, "Plane strain, 0.80 to 1.75 MPa m^(1/2) for compact tension samples after ASTM D5045 (University of California San Diego, MAE 171A laboratory handout); the 0.8 to 0.9 of AZoM lies inside"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 380.0,
@@ -1220,7 +1226,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
             id: "polycarbonate".to_string(),
             name: "Polycarbonate".to_string(),
             class: MaterialClass::Polymer,
-            revision: 2,
+            revision: 3,
             source: "Typical polycarbonate values from polymer handbooks such as Callister and Rethwisch typical polymer data and Ashby and Jones, Engineering Materials".to_string(),
             properties: vec![
                 prop("density", 1200.0, "kg/m^3", 20.0, 0.0),
@@ -1229,6 +1235,7 @@ pub fn builtin_library() -> Vec<MaterialRecord> {
                 prop("thermal_conductivity", 0.20, "W/(m*K)", 0.03, 0.0),
                 prop("specific_heat", 1200.0, "J/(kg*K)", 100.0, 0.0),
                 measured("tensile_strength", 65.0e6, "Pa", 10.0e6, "55 to 75 MPa across grades (Professional Plastics, Mechanical Properties of Plastic Materials); 66 MPa for unfilled polycarbonate (MakeItFrom) lies inside"),
+                measured("fracture_toughness", 3.0e6, "Pa*m^(1/2)", 0.3e6, "Plane strain, 2.75 to 3.30 MPa m^(1/2) for compact tension samples after ASTM D5045 (University of California San Diego, MAE 171A laboratory handout); thin sheets are much tougher"),
             ],
             min_temp_k: 233.0,
             max_temp_k: 390.0,
@@ -1275,13 +1282,17 @@ mod tests {
             .unwrap_or_else(|| panic!("missing builtin material {id}"))
     }
 
-    const MECHANICAL_LIMITS: [&str; 5] = [
+    const MECHANICAL_LIMITS: [&str; 6] = [
         "yield_strength",
         "tensile_strength",
         "compressive_strength",
         "flexural_strength",
         "fracture_toughness",
+        "fracture_energy",
     ];
+
+    /// Records that got their toughness or fracture energy later.
+    const TOUGHNESS_ADDED: [&str; 4] = ["concrete_c30", "clay_brick", "pmma", "polycarbonate"];
 
     #[test]
     fn every_builtin_value_has_a_spread_and_a_source() {
@@ -1313,17 +1324,19 @@ mod tests {
             "structural_steel",
             "aluminium_alloy",
             "concrete_c30",
-            "clay_brick",
             "oak_along_grain",
             "dry_soil",
-            "pmma",
             "cfrp_quasi_isotropic",
             "stainless_steel_304",
             "copper_c110",
             "hdpe",
-            "polycarbonate",
         ];
         for record in builtin_library() {
+            // Concrete is described by the energy of a crack instead.
+            assert_eq!(
+                record.property("fracture_energy").is_some(),
+                record.id == "concrete_c30"
+            );
             if matches!(record.class, MaterialClass::Liquid | MaterialClass::Gas) {
                 continue;
             }
@@ -1392,6 +1405,17 @@ mod tests {
         assert_eq!(record.properties[toughness].unit, "Pa*m^(1/2)");
         record.validate().unwrap();
 
+        let mut concrete = by_id("concrete_c30");
+        let energy = index(&concrete, "fracture_energy");
+        concrete.properties[energy].value = 0.1;
+        concrete.properties[energy].uncertainty = 0.03;
+        concrete.properties[energy].unit = "kJ/m^2".to_string();
+        concrete.canonicalize_units().unwrap();
+        assert!((concrete.properties[energy].value / 100.0 - 1.0).abs() < 1.0e-12);
+        concrete.validate().unwrap();
+        concrete.properties[energy].value = 0.0;
+        assert_invalid_with(&concrete, "must be positive");
+
         let mut wrong_unit = record.clone();
         wrong_unit.properties[toughness].unit = "Pa".to_string();
         assert!(wrong_unit.canonicalize_units().is_err());
@@ -1441,12 +1465,18 @@ mod tests {
         let mut ids = HashSet::new();
         for record in &library {
             record.validate().unwrap();
-            // Revision 2 added strength and toughness values.
+            // Revision 2 added strength and toughness values, and revision 3
+            // the toughness of four more materials.
             let extended = record
                 .properties
                 .iter()
                 .any(|property| MECHANICAL_LIMITS.contains(&property.name.as_str()));
-            assert_eq!(record.revision, if extended { 2 } else { 1 });
+            let expected = match extended {
+                _ if TOUGHNESS_ADDED.contains(&record.id.as_str()) => 3,
+                true => 2,
+                false => 1,
+            };
+            assert_eq!(record.revision, expected);
             assert!(!record.source.is_empty());
             assert!(ids.insert(record.id.clone()), "duplicate id {}", record.id);
         }
@@ -1467,7 +1497,8 @@ mod tests {
         ] {
             let record = by_id(id);
             record.validate().unwrap();
-            assert_eq!(record.revision, 2);
+            let expected = if TOUGHNESS_ADDED.contains(&id) { 3 } else { 2 };
+            assert_eq!(record.revision, expected);
             record.validate_at(REFERENCE_TEMP_K, 101_325.0).unwrap();
         }
         // Spot-check the headline values of the new records.

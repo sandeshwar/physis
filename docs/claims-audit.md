@@ -2,7 +2,7 @@
 
 > **Review update (2026-12-29):** Rows A15 and A16 are `stale`; P06 and
 > M11 are `unguarded`. R18 and A01 were re-pinned from 2534 to 2630 listed
-> tests after the review fixes, and to 2878 on 2026-12-31. B16 is current again. The review also added
+> tests after the review fixes, and to 2994 on 2027-01-01. B16 is current again. The review also added
 > DOM01–DOM08 (the astro and reacting-flow claims in `docs/domains.md`) and
 > [Assertion strength and C4 bounds](#assertion-strength-and-c4-bounds), and the
 > evidence registry labels 27 of its 92 entries `independent` and 65
@@ -82,7 +82,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | R15 | 3D final sphere and water means, zero drift | `598.3089873403553` | same test (`598.3089873403553` and `293.15009736380546`, drift `0.0`) | verified |
 | R16 | Metal stencil throughput | `2.6e9` | `cargo run --release -p physis-gpu --example throughput`; timing-dependent, current run `2.773e9` | excluded |
 | R17 | Double-single cost multiplier | `1.30-1.56` | `throughput` example; current run `1.25x`, timing-dependent | excluded |
-| R18 | `cargo test --workspace` total (library+integration plus doctests) | `2878` | `cargo test --workspace -- --list` lists 2878 tests (2823 library/integration + 55 doctests; two ignored cylinder refinements → 2876 non-ignored); full-suite pass on 2026-12-31 | verified |
+| R18 | `cargo test --workspace` total (library+integration plus doctests) | `2994` | `cargo test --workspace -- --list` lists 2994 tests (2936 library/integration + 58 doctests; two ignored cylinder refinements → 2992 non-ignored); full-suite pass on 2027-01-01 | verified |
 | R19 | fmt, clippy and `xtask bench --check` are clean | `0` | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `xtask bench` | verified |
 | R20 | `physis check` conduction_2d reports ok items | `10` | `physis check examples/conduction_2d.phys`; `docs_snippets.rs::example_programs_check_clean` | verified |
 | R21 | Tiled conduction example bricks | `16` | `physis run examples/conduction_2d.phys --tiles 4 4 --backend cpu`; `docs_snippets.rs::tiled_conduction_run_matches_cli` | verified |
@@ -359,7 +359,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 
 | ID | Claim | Documented value | Reproduction | Status |
 | --- | --- | --- | --- | --- |
-| A01 | Workspace tests listed by `--list` | `2878` | `--list` counts 2878 tests (2823 library/integration + 55 doctests; two ignored → 2876 non-ignored); refreshed after the review fixes | verified |
+| A01 | Workspace tests listed by `--list` | `2994` | `--list` counts 2994 tests (2936 library/integration + 58 doctests; two ignored → 2992 non-ignored); refreshed after the review fixes | verified |
 | A02 | Coupled hot-sphere grid 80×80 with 0.025 m cells | `80` | `docs_snippets.rs::architecture_outputs_match_cli` | verified |
 | A03 | Coupled result: 598.9964179614548 / 293.15173665174956 K, 51 steps, max CFL 0.015790723687658725, zero drift | `598.9964179614548` | same test prints the full block | verified |
 | A04 | Plume peak 0.0007924005598230721 at 0.75 R; column mean 0.00015403032286222552 over 48 cells; edge -0.00011259876702626804 | `0.0007924005598230721` | same test and `acceptance` prints | verified |
@@ -374,7 +374,7 @@ should be deleted; do not carry unguarded rows forward as if verified.
 | A13 | Double-single overhead 1.30–1.56× at about 1e-13 | `1e-13` | accuracy verified (1.263e-13); ratio hardware dependent | excluded |
 | A14 | Census buckets: 8 readbacks per run | `8` | `crates/physis-cli/src/gpu.rs` `CENSUS_BUCKETS` | verified |
 | A15 | Fourteen crates: 12 libraries + CLI + xtask | `14` | `Cargo.toml` has 21 crate directories under `crates/` plus `xtask` = 22 workspace members (README.md Crates section); 14 is stale | stale |
-| A16 | Three libraries never execute on `physis run` | `3` | architecture table lists six libraries off the run path: `physis-ffi`, `physis-mesh`, `physis-materials`, `physis-blocks`, `physis-validation`, `physis-distributed`; 3 is stale | stale |
+| A16 | Three libraries never execute on `physis run` | `3` | architecture table lists five libraries off the run path: `physis-ffi`, `physis-mesh`, `physis-materials`, `physis-validation`, `physis-distributed`; 3 is stale | stale |
 | A17 | Body cells across: 4 (flow), 8 (conduction 2D), 4 (3D) | `4` | `lower.rs` constants and resulting grids | verified |
 | A18 | Pressure CG relative residual 1e-12 | `1e-12` | `simulate.rs` solver tolerance | verified |
 | A19 | First 3D step 4.4519675925925934 s | `4.4519675925925934` | not in the docs-snippet block; no test prints it | unguarded |

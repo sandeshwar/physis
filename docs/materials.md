@@ -135,7 +135,8 @@ checking.
 
 ## Builtin catalog (20 materials, all 13 classes)
 
-The 16 records with strength or toughness values are revision 2; `dry_soil`,
+`concrete_c30`, `clay_brick`, `pmma` and `polycarbonate` are revision 3, the other
+12 records with strength or toughness values are revision 2, and `dry_soil`,
 `water_liquid`, `dry_air` and `cfrp_quasi_isotropic` are revision 1. All
 validate and are applicable at reference
 conditions (293.15 K, 101325 Pa) — tests assert each of these facts.
@@ -199,26 +200,32 @@ materials show <id>` prints the source of each value.
 | `stainless_steel_304` (annealed) | 230 ± 23 | 580 ± 63 | | | |
 | `titanium_ti6al4v` (annealed) | 910 ± 55 | | | | 49 ± 7 |
 | `copper_c110` (soft) | | 220 ± 42 | | | |
-| `concrete_c30` | | 2.9 ± 0.9 | 38 ± 8 | | |
-| `clay_brick` | | | 26.5 ± 17.6 | 2.4 ± 0.85 | |
+| `concrete_c30` | | 2.9 ± 0.9 | 38 ± 8 | | ² |
+| `clay_brick` | | | 26.5 ± 17.6 | 2.4 ± 0.85 | 0.49 ± 0.16 |
 | `granite` | | 10.2 ± 1.6 | 145.5 ± 32 | | 1.5 ± 0.4 |
 | `basalt` | | 18.5 ± 7.5 | 280 ± 199 | | 2.6 ± 1.2 |
 | `oak_along_grain` | | 95 ± 24 | 46.6 ± 8.4 | 99 ± 15.8 | |
 | `alumina_ceramic` | | 267 ± 30 ¹ | 3000 ± 500 | 380 ± 50 ¹ | 3.5 ± 0.5 ¹ |
 | `soda_lime_glass` | | | | | 0.75 ± 0.05 |
 | `silicon` | | | | | 1.0 ± 0.2 |
-| `pmma` | | 75 ± 5 | | | |
-| `polycarbonate` | | 65 ± 10 | | | |
+| `pmma` | | 75 ± 5 | | | 1.28 ± 0.48 |
+| `polycarbonate` | | 65 ± 10 | | | 3.0 ± 0.3 |
 | `hdpe` | | 27.5 ± 12.5 | | | |
 
 ¹ Valid up to 773 K, where the source also gives values.
+² Concrete has a fracture energy instead, 100 ± 30 J/m²: the energy that a crack
+needs per area.
 
 The property names are `yield_strength`, `tensile_strength`,
-`compressive_strength`, `flexural_strength` and `fracture_toughness`.
+`compressive_strength`, `flexural_strength`, `fracture_toughness` and
+`fracture_energy`. For the other materials a crack needs about `K²(1 − ν²)/E` per
+area, with toughness `K`, stiffness `E` and Poisson ratio `ν`.
 
-Two cautions. The steel yield strength is the minimum the standard guarantees, so
+Three cautions. The steel yield strength is the minimum the standard guarantees, so
 real steel is usually stronger. Brittle materials have no single tensile
 strength: larger pieces, and pieces with deeper scratches, break at lower stress.
+The bricks tested for toughness were stronger than those tested for bending, and
+the energy that follows, about 16 J/m², is probably on the low side.
 
 ### Missing values
 
@@ -226,9 +233,9 @@ strength: larger pieces, and pieces with deeper scratches, break at lower stress
 | --- | --- |
 | Toughness of structural steel, 304 and copper | They yield before they crack, so a valid plane-strain value needs very thick specimens; none was found |
 | Toughness of aluminium | Published as a single 29 MPa·m^½ for 6061-T6, without a range |
-| Toughness of concrete and brick | No confirmed value; concrete is better described by a fracture energy, which the library does not have yet |
-| Toughness of oak | The published 0.41 MPa·m^½ is for splitting between fibres, not for the along-grain loading of this record |
-| Toughness of the plastics | No value found with a range and a stated test |
+| Toughness of concrete | It depends on the size of the sample, so the library has the fracture energy |
+| Toughness of oak | The published 0.41 MPa·m^½ is for splitting between fibres, not for the along-grain loading of this record. Across the fibres, values were found for teak and spruce (about 18 and 32 kJ/m²), but not for oak |
+| Toughness of HDPE | Published as a single 8.4 kJ/m² to start a crack, without a range, and it depends on the method |
 | Strength of glass and silicon | Set by surface flaws. Two faces of the same float glass can differ by a factor of two; use the toughness with a flaw size |
 | Yield strength of copper | 69 MPa when soft and 255 MPa when half hard, and the record does not fix which |
 | Tensile strength of titanium | Two sources both give 1000 MPa, without a range |
@@ -264,8 +271,8 @@ by more than the spread. Bounce was measured with small balls; other shapes and
 sizes will differ. Values published as one number without a range, such as
 aluminium on steel (0.61), are left out.
 
-No solver reads these values yet; the contact solver still takes its coefficients
-from the caller. Pairs have no JSON format.
+The [building blocks](blocks.md) read these values. The contact solver itself still
+takes its coefficients from the caller. Pairs have no JSON format.
 
 ### Sources
 

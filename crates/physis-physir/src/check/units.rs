@@ -25,6 +25,8 @@ pub(crate) fn check_item_units(item: &Item) -> Vec<CheckDiagnostic> {
     match item {
         // The experiment schema checks units while converting to SI.
         Item::Experiment(_) => {}
+        // So does building the blocks.
+        Item::Block(_) => {}
         Item::Domain(domain) => check_domain(domain, &mut diagnostics),
         Item::Material(material) => check_material(material, &mut diagnostics),
         Item::Species(species) => check_species(species, &mut diagnostics),

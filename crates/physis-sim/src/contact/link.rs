@@ -29,6 +29,9 @@ impl World {
         length: f64,
         break_impulse: Option<f64>,
     ) -> Result<usize, String> {
+        if !self.pins.is_empty() {
+            return Err("pins cannot share a world with links or sliders".into());
+        }
         if i == j || i >= self.bodies.len() || j >= self.bodies.len() {
             return Err("link requires two distinct existing body indices".into());
         }

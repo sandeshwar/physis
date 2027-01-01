@@ -190,6 +190,10 @@ fn solver_config_from_path(
         Ok(crate::Program::Experiment(_)) => Err(
             "only equation programs are supported here; this module is an experiment".to_string(),
         ),
+        Ok(crate::Program::Blocks(_)) => Err(
+            "only equation programs are supported here; this module holds building blocks"
+                .to_string(),
+        ),
         Err(_) => Err(
             "the module failed to parse, check or lower (see diagnostics on stderr)".to_string(),
         ),
@@ -291,6 +295,7 @@ pub(crate) fn verify(path: &Path) -> u8 {
     println!("solve_clauses: {}", count_solve_clauses(&items));
     match &program {
         crate::Program::Experiment(_) => println!("kind: experiment"),
+        crate::Program::Blocks(_) => println!("kind: building blocks"),
         crate::Program::Solver(config) => {
             println!("kind: {}", crate::config_kind(config));
             if let crate::lower::Config::Equations(config) = config.as_ref() {

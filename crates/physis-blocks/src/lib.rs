@@ -1,18 +1,19 @@
 //! Physical building blocks: say what a thing is made of and its shape, and
 //! its behaviour follows.
 //!
-//! This is stage 3 of ADR 0017. A [`Piece`] is one [`Shape`] filled with one
+//! This is stage 6 of ADR 0017. A [`Piece`] is one [`Shape`] filled with one
 //! material, and an [`Object`] is several of them held together by [`Glue`].
 //! Mass, balance point and inertia follow from the pieces. In their
-//! [`Surroundings`], objects fall, bounce off each other, slide, tumble and
-//! cool without any behaviour being attached to them.
+//! [`Surroundings`], objects fall, bounce off each other, slide, tumble, turn on a
+//! [`Hinge`], cool and break without any behaviour being attached to them.
 //!
 //! - [`shape`] holds the shapes and their geometry;
 //! - [`piece`] fills a shape with a material from the [`Library`];
 //! - [`object`] glues pieces and objects together;
 //! - [`scene`] puts objects in their surroundings and moves time forward;
-//! - [`report`] says where the energy went, which values were used, and which
-//!   effects were computed or left out.
+//! - [`language`] builds objects and scenes from `.phys` files;
+//! - [`report`] says where the energy went, what broke, which values were used,
+//!   and which effects were computed or left out.
 //!
 //! No number is invented. If a run needs a value that the library does not
 //! have, it stops and names it. [`Scene::assume`] supplies one, and the report
@@ -65,15 +66,21 @@
 mod effects;
 mod field;
 mod heat;
+mod inside;
+pub mod language;
 mod motion;
 pub mod object;
 mod overlap;
 pub mod piece;
+mod press;
 pub mod report;
 pub mod scene;
 pub mod shape;
+mod solids;
 mod surfaces;
+mod swing;
 mod vector;
+mod walls;
 
 use std::error::Error;
 use std::fmt;
@@ -83,9 +90,12 @@ use physis_materials::{MaterialError, pairs::PairLibrary, registry::MaterialLibr
 pub use object::{Glue, Joint, Object, Spot};
 pub use physis_materials::pairs::PairProperty;
 pub use piece::Piece;
-pub use report::{Effect, EnergyRecord, Hit, Origin, Report, Treatment, UsedValue};
-pub use scene::{Air, Floor, Scene, State, Surroundings, Tolerances};
+pub use report::{
+    Break, Effect, EnergyRecord, Failure, Hanging, Hit, Load, Origin, Report, Treatment, UsedValue,
+};
+pub use scene::{Air, Floor, Hinge, Scene, State, Surroundings, Tolerances};
 pub use shape::{Shape, Side};
+pub use solids::ASSUMABLE;
 
 /// Where blocks look up material values.
 #[derive(Clone, Debug, PartialEq)]

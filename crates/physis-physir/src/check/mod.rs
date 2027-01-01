@@ -29,6 +29,7 @@ mod units;
 mod world;
 
 use physis_core::Dimension;
+use physis_syntax::ast::blocks::Block;
 use physis_syntax::{Item, Span};
 
 pub use self::geometry::domain_bounds_si;
@@ -46,6 +47,8 @@ pub enum DiagnosticKind {
     DuplicateName { name: String },
     /// An unknown experiment, invalid setting or incompatible combination.
     Experiment { detail: String },
+    /// Building blocks and other declarations in one module.
+    MixedModule,
     /// Two values that must agree carry different canonical dimensions.
     DimensionMismatch {
         /// The dimension found on the declared or left side.
@@ -490,6 +493,22 @@ pub fn diagnose(items: &[Item]) -> Vec<CheckDiagnostic> {
                 }
                 if let Err(errors) = experiment::compile(model) {
                     diagnostics.extend(errors);
+                }
+            }
+            // Their contents are checked by building them, which needs the
+            // imported files and the materials library.
+            Item::Block(block) => {
+                if items.iter().any(|item| !matches!(item, Item::Block(_))) {
+                    let name = match block {
+                        Block::Import(import) => &import.path,
+                        Block::Object(object) => &object.name,
+                        Block::Scene(scene) => &scene.name,
+                    };
+                    diagnostics.push(CheckDiagnostic::error(
+                        name,
+                        DiagnosticKind::MixedModule,
+                        "`import`, `object` and `scene` cannot share a module with other declarations",
+                    ));
                 }
             }
             Item::Domain(domain) => {

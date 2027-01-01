@@ -4,6 +4,8 @@
 //! [`ParseError`] and resynchronises at the next top-level keyword so a file
 //! with several mistakes reports all of them in one pass.
 
+mod blocks;
+
 use crate::ast::{
     Argument, AssignOp, Attribute, BinOp, Binding, Body, Constitutive, Couple, Dimension, Domain,
     DomainSet, Expr, ExprKind, Field, FieldType, Frame, Function, FunctionParam, Item, Law,
@@ -264,6 +266,9 @@ impl<'a> Parser<'a> {
             "couple" => self.parse_couple().map(Item::Couple),
             "solve" => self.parse_solve().map(Item::Solve),
             "function" | "fn" => self.parse_function().map(Item::Function),
+            "import" => self.parse_import().map(Item::Block),
+            "object" => self.parse_object().map(Item::Block),
+            "scene" => self.parse_scene().map(Item::Block),
             other => Err(self.error_here(format!("unknown declaration `{other}`"))),
         }
     }
@@ -1682,6 +1687,9 @@ fn is_item_start(word: &str) -> bool {
             | "solve"
             | "function"
             | "fn"
+            | "import"
+            | "object"
+            | "scene"
     )
 }
 

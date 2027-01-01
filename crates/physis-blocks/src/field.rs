@@ -1,7 +1,8 @@
 //! Temperature inside an object of several glued pieces.
 //!
-//! Each piece is divided into cells: a box along x, y and z, and a cylinder
-//! along its radius, around its axis and along its height. Heat flows between
+//! Each piece is divided into cells: a box along x, y and z, and a cylinder or tube
+//! along its radius, around its axis and along its height. A shard is divided like
+//! the tube it was part of. Heat flows between
 //! neighbouring cells, from the outer ones to the air, and through each layer
 //! of glue between the cells that face each other there. A layer is thin, so it
 //! has no cells of its own: it is a resistance between the two sides, and each
@@ -11,18 +12,21 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
-use crate::object::{Layer, Object};
+use crate::object::{Layer, Object, Remains};
 use crate::vector::{Vector, rotate, unrotate};
 use crate::{BlockError, Piece, Shape};
 
 /// Cells across the thinnest direction of a piece, and the most along any.
 const FEWEST: f64 = 16.0;
 const MOST: f64 = 32.0;
-/// Cells around a cylinder.
+/// Cells around a cylinder or tube.
 const AROUND: usize = 24;
 /// Each cell of the smaller glued side is split into this many parts along both
 /// directions, to find the cells of the larger side that lie opposite.
 const SPLIT: usize = 6;
+/// The heat of a broken layer is spread over this many cells along both
+/// directions.
+const SPREAD: usize = 24;
 /// Longest step, as a part of the time since the start. Heat flow slows down
 /// steadily, so the steps can grow.
 const GROWTH: f64 = 0.05;
@@ -44,11 +48,15 @@ fn finer_outside(even: f64) -> f64 {
     (1.0 - PART) * even + PART * (0.5 * PI * even).sin()
 }
 
-/// Cells of one piece. The first axis is the radius for a cylinder, and the
-/// second the angle around it.
+/// Cells of one piece. The first axis is the radius for a cylinder or tube, and
+/// the second the angle around it.
 #[derive(Clone, Debug)]
 struct Grid {
     round: bool,
+    /// Whether the cells do not close around the axis.
+    open: bool,
+    /// Distance from the axis to the balance point, along x.
+    aside: f64,
     edges: [Vec<f64>; 3],
     /// Number of the first cell in the whole object.
     first: usize,
@@ -65,6 +73,9 @@ impl Grid {
         let (round, lengths) = match shape {
             Shape::Box { size } => (false, size),
             Shape::Cylinder { radius, height } => (true, [2.0 * radius, 0.0, height]),
+            Shape::Tube { height, wall, .. } | Shape::Shard { height, wall, .. } => {
+                (true, [wall, 0.0, height])
+            }
             // A ball has no flat side, so it is never glued.
             Shape::Sphere { .. } => unreachable!("a ball cannot be glued"),
         };
@@ -76,21 +87,40 @@ impl Grid {
         let [x, y, z] = lengths;
         let along = across(z, cells(z));
         let edges = if round {
-            [
-                across(x, 2 * cells(x).div_ceil(2)).split_off(cells(x).div_ceil(2)),
+            let radii = if let Shape::Tube { radius, wall, .. }
+            | Shape::Shard { radius, wall, .. } = shape
+            {
+                let from_middle = across(wall, cells(wall)).into_iter();
+                from_middle.map(|x| radius - 0.5 * wall + x).collect()
+            } else {
+                across(x, 2 * cells(x).div_ceil(2)).split_off(cells(x).div_ceil(2))
+            };
+            let angles = if let Shape::Shard { arc, .. } = shape {
+                let parts = (AROUND as f64 * arc / TAU).ceil();
+                (0..=parts as usize)
+                    .map(|i| arc * (i as f64 / parts - 0.5))
+                    .collect()
+            } else {
                 (0..=AROUND)
                     .map(|i| TAU * i as f64 / AROUND as f64)
-                    .collect(),
-                along,
-            ]
+                    .collect()
+            };
+            [radii, angles, along]
         } else {
             [across(x, cells(x)), across(y, cells(y)), along]
         };
         Self {
             round,
+            open: matches!(shape, Shape::Shard { .. }),
+            aside: shape.aside(),
             edges,
             first,
         }
+    }
+
+    /// Whether it has an inner side.
+    fn hollow(&self) -> bool {
+        self.round && self.edges[0][0] > 0.0
     }
 
     fn count(&self, axis: usize) -> usize {
@@ -148,12 +178,17 @@ impl Grid {
         }
     }
 
+    /// Whether the cells close around an axis.
+    fn closed(&self, axis: usize) -> bool {
+        self.round && axis == 1 && !self.open
+    }
+
     /// The next cell up an axis.
     fn next(&self, cell: [usize; 3], axis: usize) -> Option<[usize; 3]> {
         let mut next = cell;
         next[axis] += 1;
         if next[axis] == self.count(axis) {
-            if !(self.round && axis == 1) {
+            if !self.closed(axis) {
                 return None;
             }
             next[axis] = 0;
@@ -163,7 +198,9 @@ impl Grid {
 
     /// Faces of a cell that lie on the surface of the piece.
     fn outside(&self, cell: [usize; 3]) -> Vec<(usize, bool)> {
-        let axes: &[(usize, bool)] = if self.round {
+        let axes: &[(usize, bool)] = if self.hollow() && !self.open {
+            &[(0, false), (0, true), (2, false), (2, true)]
+        } else if self.round && !self.open {
             &[(0, true), (2, false), (2, true)]
         } else {
             &[
@@ -184,8 +221,14 @@ impl Grid {
     /// From the piece's own coordinates to those of the grid.
     fn coordinates(&self, point: Vector) -> Vector {
         if self.round {
-            let angle = point[1].atan2(point[0]).rem_euclid(TAU);
-            [point[0].hypot(point[1]), angle, point[2]]
+            let x = point[0] + self.aside;
+            let angle = point[1].atan2(x);
+            let angle = if self.open {
+                angle
+            } else {
+                angle.rem_euclid(TAU)
+            };
+            [x.hypot(point[1]), angle, point[2]]
         } else {
             point
         }
@@ -194,7 +237,7 @@ impl Grid {
     fn point(&self, coordinates: Vector) -> Vector {
         let [a, b, c] = coordinates;
         if self.round {
-            [a * b.cos(), a * b.sin(), c]
+            [a * b.cos() - self.aside, a * b.sin(), c]
         } else {
             coordinates
         }
@@ -229,7 +272,7 @@ impl Grid {
                     other,
                     (self.middle(axis, other) - self.middle(axis, here)).abs(),
                 ),
-                None if self.round && axis == 1 => (if here == 0 { count - 1 } else { 0 }, width),
+                None if self.closed(axis) => (if here == 0 { count - 1 } else { 0 }, width),
                 None => return [(here, 1.0), (here, 0.0)],
             };
             let part = offset.abs() / distance;
@@ -262,6 +305,7 @@ pub(crate) struct Setup<'a> {
     pub object: &'a Object,
     pub pieces: &'a [Values],
     pub layers: &'a [Values],
+    pub remains: &'a [Values],
     /// Starting temperature of each piece in K.
     pub start_k: &'a [f64],
     /// Air temperature in K and heat transfer.
@@ -317,6 +361,9 @@ impl Field {
         for (layer, values) in setup.object.layers().iter().zip(setup.layers) {
             field.join(setup, layer, *values, &mut covered);
         }
+        for (left, values) in setup.object.remains().iter().zip(setup.remains) {
+            field.hold(setup, left, *values);
+        }
         if let Some((_, transfer)) = setup.air {
             for (grid, values) in field.grids.iter().zip(setup.pieces) {
                 for cell in grid.cells() {
@@ -331,6 +378,42 @@ impl Field {
             }
         }
         field
+    }
+
+    /// Let the cells below the remains of a layer carry their heat.
+    fn hold(&mut self, setup: &Setup<'_>, left: &Remains, glue: Values) {
+        // Where the spots with numbers from -1 to 1 along both directions lie.
+        let spot = |x: f64, y: f64| match left.piece.shape() {
+            Shape::Box { size } => [x * (0.5 * size[0]), y * (0.5 * size[1]), 0.0],
+            Shape::Cylinder { radius, .. } | Shape::Sphere { radius } => {
+                let half = radius * 0.5_f64.sqrt();
+                [x * half, y * half, 0.0]
+            }
+            Shape::Tube { radius, wall, .. } => {
+                // Rings of equal area.
+                let (low, high) = ((radius - wall).powi(2), radius * radius);
+                let away = (0.5 * (low + high) + 0.5 * x * (high - low)).sqrt();
+                [away * (PI * y).cos(), away * (PI * y).sin(), 0.0]
+            }
+            Shape::Shard {
+                radius, wall, arc, ..
+            } => {
+                let (low, high) = ((radius - wall).powi(2), radius * radius);
+                let away = (0.5 * (low + high) + 0.5 * x * (high - low)).sqrt();
+                let (sin, cos) = (0.5 * arc * y).sin_cos();
+                [away * cos - left.piece.shape().aside(), away * sin, 0.0]
+            }
+        };
+        let place = setup.object.parts()[left.part].place;
+        let share = glue.capacity * left.piece.shape().volume() / (SPREAD * SPREAD) as f64;
+        for part in 0..SPREAD * SPREAD {
+            let [x, y] = [part / SPREAD, part % SPREAD]
+                .map(|index| (2 * index + 1) as f64 / SPREAD as f64 - 1.0);
+            let point = left.place.outward(spot(x, y));
+            let grid = &self.grids[left.part];
+            let cell = grid.number(grid.locate(place.inward(point)));
+            self.capacities[cell] += share;
+        }
     }
 
     /// Let heat through a layer of glue.
@@ -541,6 +624,39 @@ impl Field {
         guess
     }
 
+    /// Take over the temperatures of the whole that this was a part of, given by
+    /// `at` for a piece and a point in it.
+    pub fn take_over(&mut self, at: impl Fn(usize, Vector) -> f64) {
+        for (piece, grid) in self.grids.iter().enumerate() {
+            for cell in grid.cells() {
+                let middle = [0, 1, 2].map(|axis| grid.middle(axis, cell[axis]));
+                self.cells[grid.number(cell)] = at(piece, grid.point(middle)) - self.reference_k;
+            }
+        }
+        self.start.clone_from(&self.cells);
+    }
+
+    /// Change all temperatures by the same amount, as if it had started so.
+    pub fn shift(&mut self, kelvin: f64) {
+        for cell in &mut self.cells {
+            *cell += kelvin;
+        }
+        self.start.clone_from(&self.cells);
+    }
+
+    /// Heat per kelvin of the whole object in J/K.
+    pub fn capacity(&self) -> f64 {
+        self.capacities.iter().sum()
+    }
+
+    /// Average over one piece.
+    pub fn mean_of(&self, piece: usize) -> f64 {
+        let cells = self.grids[piece].first..self.grids[piece].first + self.grids[piece].len();
+        let capacity: f64 = self.capacities[cells.clone()].iter().sum();
+        let heat: f64 = cells.map(|i| self.capacities[i] * self.cells[i]).sum();
+        self.reference_k + heat / capacity
+    }
+
     /// Average over the object, weighted by how much heat each part holds.
     pub fn mean(&self) -> f64 {
         let total: f64 = self.capacities.iter().sum();
@@ -633,11 +749,29 @@ mod tests {
                 radius: 0.4,
                 height: 2.0,
             },
+            Shape::Tube {
+                radius: 0.5,
+                height: 0.7,
+                wall: 0.1,
+            },
+            Shape::Shard {
+                radius: 0.5,
+                height: 0.7,
+                wall: 0.1,
+                arc: 1.5,
+            },
+            Shape::Shard {
+                radius: 0.5,
+                height: 0.7,
+                wall: 0.1,
+                arc: TAU,
+            },
         ] {
             let field = Field::new(&Setup {
                 object: &block(shape),
                 pieces: &[PLAIN],
                 layers: &[],
+                remains: &[],
                 start_k: &[400.0],
                 air: Some((300.0, 1e-9)),
             });
@@ -661,6 +795,11 @@ mod tests {
                 radius: 0.5,
                 height: 2.0,
             },
+            Shape::Tube {
+                radius: 0.5,
+                height: 3.0,
+                wall: 0.4,
+            },
         ] {
             // Below 0.5 the other solution gives the cylinder one temperature.
             for transfer in [0.6, 5.0] {
@@ -668,6 +807,7 @@ mod tests {
                     object: &block(shape),
                     pieces: &[PLAIN],
                     layers: &[],
+                    remains: &[],
                     start_k: &[400.0],
                     air: Some((300.0, transfer)),
                 });
@@ -707,6 +847,7 @@ mod tests {
             object: &object,
             pieces: &[PLAIN; 2],
             layers: &[PLAIN],
+            remains: &[],
             start_k: &[400.0, 300.0],
             air: None,
         });
@@ -743,6 +884,7 @@ mod tests {
             object: &glued(base, top, joint),
             pieces: &[quick; 2],
             layers: &[slow],
+            remains: &[],
             start_k: &[400.0, 300.0],
             air: None,
         });
@@ -809,6 +951,7 @@ mod tests {
             object: &glued(plate, rod, &joint),
             pieces: &[PLAIN; 2],
             layers: &[PLAIN],
+            remains: &[],
             start_k: &[400.0, 400.0],
             air: Some((300.0, 1e-9)),
         });
@@ -819,5 +962,42 @@ mod tests {
             (area / expected - 1.0).abs() < 2e-3,
             "{area} not {expected}"
         );
+    }
+
+    /// A tube on a plate: the ring of glue sets the pace, hides its area on both
+    /// sides, and leaves its heat behind when it breaks.
+    #[test]
+    fn a_ring_of_glue_passes_and_holds_heat() {
+        let tube = Shape::Tube {
+            radius: 0.2,
+            height: 0.3,
+            wall: 0.05,
+        };
+        let ring = tube.volume() / 0.3;
+        let joint = Joint::new(Spot::on(Side::Top), Spot::on(Side::Bottom), glue(0.01));
+        check_pace(PLATE, tube, &joint, ring);
+        let object = glued(PLATE, tube, &joint);
+        let field = |object: &Object, layers: &[Values], remains: &[Values]| {
+            let pieces = object.parts().len();
+            Field::new(&Setup {
+                object,
+                pieces: &[PLAIN; 2][..pieces],
+                layers,
+                remains,
+                start_k: &[400.0; 2][..pieces],
+                air: Some((300.0, 1e-9)),
+            })
+        };
+        let whole = field(&object, &[PLAIN], &[]);
+        let area = whole.exposed.iter().sum::<f64>() / 1e-9;
+        let expected = PLATE.surface_area() + tube.surface_area() - 2.0 * ring;
+        assert!((area / expected - 1.0).abs() < 2e-3, "{area} {expected}");
+
+        let parts = object.broken(crate::inside::Site::Layer(0));
+        for (part, shape) in parts.iter().zip([PLATE, tube]) {
+            let half = field(&part.object, &[], &[PLAIN]);
+            let expected = shape.volume() + 0.5 * ring * 0.01;
+            assert!((half.capacity() / expected - 1.0).abs() < 1e-12);
+        }
     }
 }

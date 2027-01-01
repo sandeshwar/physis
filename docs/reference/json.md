@@ -32,6 +32,23 @@ The integrals multiply each SI value by cell area in 2D or volume in 3D.
 A field that an algebraic law defines has an entry too, computed from the
 solution at the end; its `initial_integral_si` is `null`.
 
+## Building blocks
+
+A [scene](../blocks.md#in-a-phys-file) has its own report, without the common
+fields for steps and grids. Everything is in SI units.
+
+| Field | Holds |
+| --- | --- |
+| `scene`, `backend`, `simulated_seconds`, `elapsed_seconds`, `at_rest` | The run |
+| `objects` | `name`, `mass`, `position` of the balance point, `velocity`, `spin`, `orientation` as `[w, x, y, z]`, and mean `temperature`; fragments are objects too |
+| `energy` | `start`, `kinetic`, `potential`, `lost_in_hits`, `lost_in_contact`, `lost_in_breaks`, `unexplained_motion`, `heat_to_air`, `heat_stored`, `unexplained_heat` |
+| `hits` | `time`, `between`, `position`, `speed`, `restitution`, `impulse`, estimated `force` and `duration` or `null`, `dented`, `energy_lost` |
+| `loads` | `of`, `failure` (`breaks`, `bends` or `crushes`), `share` of the strength, `share_range`, `time`, `crack_energy_share` |
+| `breaks` | The fields of a load, and `at`, `hit`, `into`, `energy_lost`, `crack_energy`. `into` names the two parts, or only the whole if a cracked wall still holds together |
+| `hinges` | `between`, `position` of the middle and `axis` at the end, highest `force` averaged over 0.05 s and without hits, and its `time` |
+| `values` | `of`, `name`, `value`, `spread`, `unit`, `assumed`, `source` |
+| `effects` | `of`, `name`, `treatment` (`computed`, `negligible` or `not_available`), `detail` |
+
 ## Check diagnostics
 
 `physis check <module>.phys --json` writes one JSON object to standard output

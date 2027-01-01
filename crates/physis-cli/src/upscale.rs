@@ -938,7 +938,7 @@ impl fmt::Display for UpscaleReport<'_> {
     }
 }
 
-fn json_number(value: f64) -> String {
+pub(crate) fn json_number(value: f64) -> String {
     if value.is_finite() {
         format!("{value:?}")
     } else {

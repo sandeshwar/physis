@@ -1,0 +1,43 @@
+// The cup and the table from the other files, together.
+import "cup.phys"
+import "table.phys"
+
+scene Rest for 1<s> {
+    floor: concrete_c30
+    temperature: 293.15<K>
+    place table = Table() { stands_at: (0, 0, 0)<cm> }
+    place cup = Cup() { stands_at: (30, 0, 75.01)<cm> }
+    // The library has no values for these pairs.
+    assume restitution of alumina_ceramic and concrete_c30: 0.4
+    assume static_friction of alumina_ceramic and concrete_c30: 0.5
+    assume kinetic_friction of alumina_ceramic and concrete_c30: 0.4
+    assume restitution of alumina_ceramic and alumina_ceramic: 0.4
+    assume static_friction of alumina_ceramic and alumina_ceramic: 0.5
+    assume kinetic_friction of alumina_ceramic and alumina_ceramic: 0.4
+    assume restitution of alumina_ceramic and oak_along_grain: 0.4
+    assume static_friction of alumina_ceramic and oak_along_grain: 0.5
+    assume kinetic_friction of alumina_ceramic and oak_along_grain: 0.4
+    assume restitution of oak_along_grain and concrete_c30: 0.4
+    assume static_friction of oak_along_grain and concrete_c30: 0.5
+    assume kinetic_friction of oak_along_grain and concrete_c30: 0.4
+}
+
+// The cup slides off the end of the table and breaks on the floor.
+scene Slide for 1<s> {
+    floor: concrete_c30
+    temperature: 293.15<K>
+    place table = Table() { stands_at: (0, 0, 0)<cm> }
+    place cup = Cup() { stands_at: (30, 0, 75.01)<cm>, velocity: (1.8, 0, 0)<m/s> }
+    assume restitution of alumina_ceramic and concrete_c30: 0.4
+    assume static_friction of alumina_ceramic and concrete_c30: 0.5
+    assume kinetic_friction of alumina_ceramic and concrete_c30: 0.4
+    assume restitution of alumina_ceramic and alumina_ceramic: 0.4
+    assume static_friction of alumina_ceramic and alumina_ceramic: 0.5
+    assume kinetic_friction of alumina_ceramic and alumina_ceramic: 0.4
+    assume restitution of alumina_ceramic and oak_along_grain: 0.4
+    assume static_friction of alumina_ceramic and oak_along_grain: 0.5
+    assume kinetic_friction of alumina_ceramic and oak_along_grain: 0.4
+    assume restitution of oak_along_grain and concrete_c30: 0.4
+    assume static_friction of oak_along_grain and concrete_c30: 0.5
+    assume kinetic_friction of oak_along_grain and concrete_c30: 0.4
+}

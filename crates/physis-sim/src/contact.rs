@@ -51,6 +51,7 @@ mod event;
 mod fracture;
 mod inertia;
 mod link;
+mod pin;
 mod slider;
 mod solver;
 mod surface;
@@ -58,6 +59,7 @@ mod surface;
 pub use event::{ContactEvent, ContactPoint, SurfaceLaw};
 pub use inertia::InertiaTensor;
 pub use link::DistanceLink;
+pub use pin::{Pin, PinPush};
 pub use slider::Slider;
 pub use solver::{RestitutionMode, SolverSettings, SolverStats};
 
@@ -309,6 +311,8 @@ pub struct World {
     bodies: Vec<Body>,
     links: Vec<DistanceLink>,
     sliders: Vec<Slider>,
+    pins: Vec<Pin>,
+    pushes: Vec<PinPush>,
     cache: solver::Cache,
     stats: SolverStats,
     pair_data: Option<(Arc<convex::Pairs>, f64)>,
@@ -318,6 +322,9 @@ pub struct World {
     manifolds: bool,
     locate_impacts: bool,
     mesh_corners: bool,
+    direct: bool,
+    recheck: bool,
+    parted: Vec<[usize; 2]>,
     time: f64,
 }
 
@@ -328,6 +335,8 @@ impl World {
             bodies: Vec::new(),
             links: Vec::new(),
             sliders: Vec::new(),
+            pins: Vec::new(),
+            pushes: Vec::new(),
             cache: solver::Cache::default(),
             stats: SolverStats::default(),
             pair_data: None,
@@ -337,6 +346,9 @@ impl World {
             manifolds: false,
             locate_impacts: true,
             mesh_corners: false,
+            direct: false,
+            recheck: false,
+            parted: Vec::new(),
             time: 0.,
         }
     }
@@ -399,6 +411,49 @@ impl World {
         self.mesh_corners = enabled;
     }
 
+    /// Whether contacts that sweeps do not settle are solved all at once. Off by
+    /// default.
+    pub fn direct_solve(&self) -> bool {
+        self.direct
+    }
+
+    /// Solve the velocities of a group of contacts all at once when the sweeps
+    /// over one after the other have used up their budget. Wedged bodies need
+    /// this: sweeps can go around in circles there. The result is kept only if
+    /// less is left uncorrected than after the sweeps. It works with
+    /// [`World::set_mesh_plane_corners`] and [`RestitutionMode::VelocityTarget`],
+    /// for groups of up to 96 contact points without rolling or torsional
+    /// friction, in worlds without links, sliders or pins.
+    ///
+    /// Overlapping bodies are also moved apart all at once when that takes more
+    /// than 64 sweeps, as where a light body lies between a heavy one and the
+    /// floor.
+    pub fn set_direct_solve(&mut self, enabled: bool) {
+        self.direct = enabled;
+    }
+
+    /// Whether the solver looks for new overlaps after it took bodies apart. Off
+    /// by default.
+    pub fn overlap_recheck(&self) -> bool {
+        self.recheck
+    }
+
+    /// Look for new overlaps after overlapping bodies have been moved apart. The
+    /// solver otherwise moves only pairs that touched before, so a heavy body can
+    /// push a light one into the floor or a third body, where it is found only in
+    /// the next step. This costs one more search for pairs in each internal step.
+    /// It has no effect in worlds with links, sliders or pins, where sweeps alone
+    /// often cannot undo what it finds.
+    pub fn set_overlap_recheck(&mut self, enabled: bool) {
+        self.recheck = enabled;
+    }
+
+    /// Pairs that [`World::set_overlap_recheck`] found in the last step. They were
+    /// moved apart, but they are not among the contacts of the step.
+    pub fn parted_pairs(&self) -> &[[usize; 2]] {
+        &self.parted
+    }
+
     /// Whether a step stops at the moment of each new impact. On by default.
     pub fn impact_location(&self) -> bool {
         self.locate_impacts
@@ -431,7 +486,7 @@ impl World {
 
     /// Per-step solver budgets. Defaults to adaptive limits; in particular
     /// the position solve uses at most 128 sweeps for contact-only scenes and
-    /// 256 with links or sliders.
+    /// 256 with links, sliders or pins.
     pub fn solver_settings(&self) -> SolverSettings {
         self.settings
     }
@@ -583,6 +638,8 @@ impl World {
         if size.is_infinite() {
             self.stats = SolverStats::default();
             self.cache.clear();
+            self.pushes.clear();
+            self.parted.clear();
             self.time = time;
             let report = Step {
                 substeps: 1,
@@ -604,8 +661,11 @@ impl World {
             self.restitution_mode,
             self.manifolds,
         );
+        state.pins = &self.pins;
         state.locate_impacts = self.locate_impacts;
         state.mesh_corners = self.mesh_corners;
+        state.direct = self.direct;
+        state.recheck = self.recheck;
         state.law = law;
         state.time = self.time;
         let mut report = Step {
@@ -674,12 +734,16 @@ impl World {
         let stats = state.stats;
         let cache = std::mem::take(&mut state.cache);
         let events = std::mem::take(&mut state.events);
+        let pushes = std::mem::take(&mut state.pushes);
+        let parted = std::mem::take(&mut state.parted);
         drop(state);
         self.pair_data = Some((pairs, pair_feature));
         self.stats = stats;
         self.cache = cache;
         self.bodies = bodies;
         self.links = links;
+        self.pushes = pushes;
+        self.parted = parted;
         self.time = time;
         report.position_cap_hits = stats.position_cap_hits;
         report.velocity_cap_hits = stats.velocity_cap_hits;

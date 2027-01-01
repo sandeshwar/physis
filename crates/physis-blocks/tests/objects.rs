@@ -141,7 +141,8 @@ fn a_glued_bar_moves_like_the_whole_bar() {
     for scene in &mut scenes {
         scene.advance(10.0).unwrap();
         assert!(scene.is_at_rest());
-        assert_close(scene.energy().unexplained_motion(), 0.0, 1e-6);
+        let energy = scene.energy();
+        assert_close(energy.unexplained_motion() / energy.start, 0.0, 1e-6);
     }
     // Both come to rest on a long side, with the same energy left.
     let [whole, glued] = scenes.each_ref().map(|scene| scene.energy().potential);
@@ -186,8 +187,9 @@ fn a_hammer_uses_the_values_of_the_piece_that_hits() {
     assert_close(first.speed, (2.0 * G * (1.0 - depth)).sqrt(), 1e-9);
     assert!(matches!(stopped, BlockError::Material(_)), "{stopped}");
 
-    // Handle down: nobody has measured how oak bounces off steel.
-    let start = State::at([0.0, 0.0, 1.0], ROOM);
+    // Handle down, from a height that does not break it: nobody has measured
+    // how oak bounces off steel.
+    let start = State::at([0.0, 0.0, 0.5], ROOM);
     let mut scene = Scene::new(hammer(), start, on_steel(), library()).unwrap();
     let stopped = scene.advance(3.0).unwrap_err();
     assert!(stopped.to_string().contains("restitution"), "{stopped}");
@@ -316,7 +318,7 @@ fn impossible_joints_are_refused_and_change_nothing() {
         "peg",
         cube(0.01).into(),
         Joint::new(Spot::on(Side::Top), bottom(), layer()),
-        "name the one to glue",
+        "name one of them",
     );
     // Half of the cube would hang over the edge of the head.
     refuse(
@@ -605,4 +607,23 @@ fn a_pile_keeps_its_energy_record() {
     for index in 0..3 {
         assert!(scene.state_of(index).position[2] > 0.01);
     }
+}
+
+/// An object can start with another one, and knows how low it reaches however
+/// it is turned.
+#[test]
+fn an_object_can_start_with_an_object() {
+    let hammer = hammer();
+    let pair = Object::new("pair", "tool", hammer.clone());
+    let names: Vec<&str> = pair.pieces().map(|(name, _)| name).collect();
+    assert_eq!(names, ["tool/handle", "tool/head"]);
+    assert_eq!(pair.balance_point(), hammer.balance_point());
+
+    let above_the_middle = hammer.balance_point()[2];
+    let upright = hammer.lowest([1.0, 0.0, 0.0, 0.0]);
+    assert_close(upright, -0.15 - above_the_middle, 1e-12);
+    // On its side, the head reaches lower than the handle: it is 10 cm long.
+    let half = std::f64::consts::FRAC_PI_4;
+    let lying = [half.cos(), 0.0, half.sin(), 0.0];
+    assert_close(hammer.lowest(lying), -0.05, 1e-12);
 }

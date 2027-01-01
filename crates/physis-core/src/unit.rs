@@ -1,6 +1,7 @@
 //! Units, SI prefixes, and the unit-expression parser.
 
 use std::error::Error;
+use std::f64::consts::PI;
 use std::fmt;
 
 use crate::dimension::{Base, Dimension, RatioKind, Rational};
@@ -444,6 +445,7 @@ fn resolve_symbol(symbol: &str) -> Option<(f64, Dimension)> {
         "mol" => Some((1.0, dim(&[(Base::Amount, 1)]))),
         "cd" => Some((1.0, dim(&[(Base::Luminous, 1)]))),
         "rad" | "sr" => Some((1.0, Dimension::ratio(RatioKind::Angle))),
+        "deg" => Some((PI / 180.0, Dimension::ratio(RatioKind::Angle))),
         "N" => Some((
             1.0,
             dim(&[(Base::Mass, 1), (Base::Length, 1), (Base::Time, -2)]),
@@ -972,6 +974,8 @@ pub fn parse_unit(source: &str) -> Result<Unit, UnitError> {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::{Unit, parse_unit};
     use crate::dimension::{Base, Dimension, RatioKind, Rational};
 
@@ -1152,6 +1156,11 @@ mod tests {
         assert_ne!(rad.dimension(), &Dimension::dimensionless());
         assert!(!rad.compatible(&parse_unit("1").unwrap()));
         assert_eq!(rad.conversion_factor(&parse_unit("1").unwrap()), None);
+
+        let deg = parse_unit("deg").unwrap();
+        assert_eq!(deg.dimension(), rad.dimension());
+        assert_eq!(180.0 * deg.scale(), PI);
+        assert!(parse_unit("kdeg").is_err());
 
         assert_eq!(dimension("2*rad"), dimension("rad"));
         assert_eq!(dimension("rad/s"), dimension("1/s"));

@@ -66,13 +66,15 @@ fn assert_close(got: f64, expected: f64, tolerance: f64) {
 
 #[test]
 fn a_fall_matches_the_formula_for_every_shape() {
-    for shape in [
-        Shape::Sphere { radius: 0.05 },
-        cube(0.1),
-        Shape::Cylinder {
-            radius: 0.02,
-            height: 0.3,
-        },
+    let rod = Shape::Cylinder {
+        radius: 0.02,
+        height: 0.3,
+    };
+    // The spin pulls on the rod, so its load is compared with its strength.
+    for (shape, values) in [
+        (Shape::Sphere { radius: 0.05 }, 1),
+        (cube(0.1), 1),
+        (rod, 2),
     ] {
         let mut start = State::at([1.0, 2.0, 50.0], ROOM);
         start.velocity = [3.0, 0.0, 4.0];
@@ -91,7 +93,7 @@ fn a_fall_matches_the_formula_for_every_shape() {
         assert_close(energy.unexplained_motion(), 0.0, 1e-9 * energy.start);
         assert!(fall.hits().is_empty());
         // Falling needs no friction or bounce.
-        assert_eq!(fall.report().values.len(), 1);
+        assert_eq!(fall.report().values.len(), values);
     }
 }
 

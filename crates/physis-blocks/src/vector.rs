@@ -48,6 +48,19 @@ pub(crate) fn unrotate([w, x, y, z]: [f64; 4], point: Vector) -> Vector {
     rotate([w, -x, -y, -z], point)
 }
 
+/// Solve `matrix x = right` for a symmetric matrix with the entries xx, yy, zz,
+/// xy, xz and yz.
+pub(crate) fn solve([xx, yy, zz, xy, xz, yz]: [f64; 6], right: Vector) -> Vector {
+    let rows = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+    let across = [
+        cross(rows[1], rows[2]),
+        cross(rows[2], rows[0]),
+        cross(rows[0], rows[1]),
+    ];
+    let size = dot(rows[0], across[0]);
+    std::array::from_fn(|k| (0..3).map(|row| across[row][k] * right[row]).sum::<f64>() / size)
+}
+
 /// Where something is and how it is turned.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Place {
@@ -87,7 +100,8 @@ impl Place {
     }
 }
 
-fn multiply(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+/// The turn `b` followed by the turn `a`.
+pub(crate) fn multiply(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     let (p, q) = ([a[1], a[2], a[3]], [b[1], b[2], b[3]]);
     let [x, y, z] = add(add(scale(q, a[0]), scale(p, b[0])), cross(p, q));
     unit([a[0] * b[0] - dot(p, q), x, y, z])
@@ -149,6 +163,14 @@ mod tests {
                 assert!(norm(sub(rotate(found, axis), expected)) < 1e-14);
             }
         }
+    }
+
+    #[test]
+    fn a_solved_system_gives_the_right_side_back() {
+        let [xx, yy, zz, xy, xz, yz] = [3.0, 2.0, 5.0, 0.4, -0.7, 0.9];
+        let x = solve([xx, yy, zz, xy, xz, yz], [1.0, -2.0, 0.5]);
+        let back = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]].map(|row| dot(row, x));
+        assert!(norm(sub(back, [1.0, -2.0, 0.5])) < 1e-14);
     }
 
     #[test]

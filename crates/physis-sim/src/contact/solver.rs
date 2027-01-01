@@ -2,12 +2,17 @@
 //! projected Gauss–Seidel solve for normal and tangential impulses.
 
 use super::{
-    Body, ContactEvent, ContactPoint, DistanceLink, PairMaterial, Shape, Slider, SurfaceLaw, V,
-    add, advance_orientation,
+    Body, ContactEvent, ContactPoint, DistanceLink, PairMaterial, Pin, PinPush, Shape, Slider,
+    SurfaceLaw, V, add, advance_orientation,
     convex::{Pair, Pairs},
-    cross, dot, norm, rotate, scale, sub, surface, unrotate,
+    cross, dot, norm, pin, rotate, scale, sub, surface, unrotate,
 };
 use std::collections::HashMap;
+
+mod direct;
+
+/// Position sweeps between two attempts to move all bodies apart at once.
+const SWEEPS_BEFORE_DIRECT: usize = 64;
 
 /// Restitution formulation used when resolving impacts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,7 +37,7 @@ pub struct SolverSettings {
     /// adaptive budget, including rotational scaling for mesh contacts.
     pub velocity_sweeps: Option<usize>,
     /// Hard upper bound on position sweeps per solve. `None` uses 128 sweeps
-    /// for contact-only scenes and 256 with links or sliders.
+    /// for contact-only scenes and 256 with links, sliders or pins.
     pub position_sweeps: Option<usize>,
 }
 
@@ -148,6 +153,11 @@ pub(super) type Cache = std::collections::HashMap<(usize, usize), Support>;
 pub(super) struct State<'a> {
     links: &'a mut [DistanceLink],
     sliders: &'a [Slider],
+    pub pins: &'a [Pin],
+    /// Impulse of each pin on the way to the predicted positions.
+    flown: Vec<V>,
+    /// What the pins did in the accepted internal steps.
+    pub pushes: Vec<PinPush>,
     materials: &'a HashMap<(usize, usize), PairMaterial>,
     stops: Vec<f64>,
     bounds: Vec<super::broad::Bounds>,
@@ -155,6 +165,10 @@ pub(super) struct State<'a> {
     pub stats: SolverStats,
     pub locate_impacts: bool,
     pub mesh_corners: bool,
+    pub direct: bool,
+    pub recheck: bool,
+    /// Pairs taken apart without having been a contact.
+    pub parted: Vec<[usize; 2]>,
     /// Surface values chosen for each contact, and what the contacts did.
     pub law: Option<&'a SurfaceLaw<'a>>,
     pub events: Vec<ContactEvent>,
@@ -178,6 +192,9 @@ impl<'a> State<'a> {
         Self {
             links,
             sliders,
+            pins: &[],
+            flown: Vec::new(),
+            pushes: Vec::new(),
             materials,
             stops: vec![0.; sliders.len()],
             bounds: Vec::new(),
@@ -185,6 +202,9 @@ impl<'a> State<'a> {
             stats: SolverStats::default(),
             locate_impacts: true,
             mesh_corners: false,
+            direct: false,
+            recheck: false,
+            parted: Vec::new(),
             law: None,
             events: Vec::new(),
             time: 0.,
@@ -194,7 +214,7 @@ impl<'a> State<'a> {
         }
     }
     pub fn linked(&self) -> bool {
-        !self.sliders.is_empty() || self.links.iter().any(|l| !l.broken)
+        !self.sliders.is_empty() || !self.pins.is_empty() || self.links.iter().any(|l| !l.broken)
     }
     fn material(&self, i: usize, j: usize, a: &Body, b: &Body) -> Material {
         let overrides = self.materials.get(&(i.min(j), i.max(j)));
@@ -283,20 +303,17 @@ fn radial(delta: V, radius: f64, fallback: V) -> Overlap {
 fn lowest(mesh: &crate::geometry::Mesh, body: &Body, n: V) -> V {
     let axis = unrotate(body.orientation, n);
     let points = mesh.vertices();
-    let minimum = mesh
-        .triangles()
-        .iter()
-        .flatten()
-        .map(|&i| dot(points[i], axis))
-        .fold(f64::INFINITY, f64::min);
+    // Triangles share their vertices, so work out each height only once.
+    let mut heights: Vec<f64> = points.iter().map(|&point| dot(point, axis)).collect();
+    let corners = || mesh.triangles().iter().flatten().copied();
+    let minimum = corners().map(|i| heights[i]).fold(f64::INFINITY, f64::min);
     let (lo, hi) = mesh.bounds();
     let tolerance = 64. * f64::EPSILON * norm(sub(hi, lo));
-    let mut used = vec![false; points.len()];
     let mut sum = [0.; 3];
     let mut count = 0.;
-    for &i in mesh.triangles().iter().flatten() {
-        if !used[i] && dot(points[i], axis) - minimum <= tolerance {
-            used[i] = true;
+    for i in corners() {
+        if heights[i] - minimum <= tolerance {
+            heights[i] = f64::INFINITY;
             count += 1.;
             sum = add(sum, points[i]);
         }
@@ -480,12 +497,7 @@ impl Lever {
         if b.mass > 0. {
             b.velocity = add(b.velocity, scale(j, b.inverse_mass()));
             if self.inverse > 0. {
-                let torque = cross(self.arm, j);
-                let spin = match self.tensor {
-                    Some(tensor) => tensor.apply(torque),
-                    None => scale(torque, self.inverse),
-                };
-                b.angular_velocity = add(b.angular_velocity, spin);
+                b.angular_velocity = add(b.angular_velocity, self.spin(cross(self.arm, j)));
             }
         }
     }
@@ -494,11 +506,15 @@ impl Lever {
         if b.mass == 0. || self.inverse == 0. {
             return;
         }
-        let spin = match self.tensor {
+        b.angular_velocity = add(b.angular_velocity, self.spin(tau));
+    }
+
+    // Angular velocity that an angular impulse gives the body.
+    fn spin(self, tau: V) -> V {
+        match self.tensor {
             Some(tensor) => tensor.apply(tau),
             None => scale(tau, self.inverse),
-        };
-        b.angular_velocity = add(b.angular_velocity, spin);
+        }
     }
 }
 
@@ -531,6 +547,16 @@ struct Contact<'p> {
     exact_friction: bool,
     // Only set when the caller chooses the surface values.
     point: Option<ContactPoint>,
+}
+
+// Two directions across the normal and each other.
+fn tangents(n: V) -> (V, V) {
+    let least = (0..3).fold(0, |k, i| if n[i].abs() < n[k].abs() { i } else { k });
+    let mut axis = [0.; 3];
+    axis[least] = 1.;
+    let u = cross(n, axis);
+    let u = scale(u, 1. / norm(u));
+    (u, cross(n, u))
 }
 
 // Friction impulse for a sliding velocity `free + response * impulse`, where
@@ -679,13 +705,7 @@ impl Contact<'_> {
     // so for a thin body, which is much heavier along its length than across
     // it, it needs thousands of sweeps.
     fn exact_friction(&self, sliding: V, inv: f64, limit: f64) -> Option<V> {
-        let n = self.normal;
-        let least = (0..3).fold(0, |k, i| if n[i].abs() < n[k].abs() { i } else { k });
-        let mut axis = [0.; 3];
-        axis[least] = 1.;
-        let u = cross(n, axis);
-        let u = scale(u, 1. / norm(u));
-        let v = cross(n, u);
+        let (u, v) = tangents(self.normal);
         // Velocity along one direction caused by a unit impulse along another.
         let entry = |a: V, b: V| {
             let turning: f64 = [self.first, self.second]
@@ -1176,7 +1196,7 @@ pub(super) fn initial_contacts(
     state: &mut State<'_>,
 ) -> Result<usize, String> {
     let contacts = candidates(bodies, [0.; 3], 0., pairs, state)?;
-    resolve(bodies, contacts, state, 0.)
+    resolve(bodies, contacts, pairs, state, 0.)
 }
 
 fn predict(b: &Body, result: &mut Body, gravity: V, h: f64) -> Result<(), String> {
@@ -1210,11 +1230,15 @@ pub(super) fn advance(
     state: &mut State<'_>,
 ) -> Result<(f64, usize), String> {
     let linked = state.linked();
+    let pins = pin::System::new(state.pins, current);
     let predict_all = |out: &mut [Body], t: f64, state: &mut State<'_>| -> Result<(), String> {
         for (b, next) in current.iter().zip(out.iter_mut()) {
             predict(b, next, gravity, t)?;
         }
-        if linked {
+        if let Some(pins) = &pins {
+            let free = |body: &Body, next: &mut Body| predict(body, next, gravity, t);
+            state.flown = pins.flight(current, out, t, &free)?;
+        } else if linked {
             super::link::flight(state.links, state.sliders, current, out, t)?;
         }
         Ok(())
@@ -1283,12 +1307,46 @@ pub(super) fn advance(
         predict_all(predicted, elapsed, state)?;
         contacts = candidates(predicted, scale(gravity, elapsed), elapsed, pairs, state)?;
     }
-    Ok((elapsed, resolve(predicted, contacts, state, elapsed)?))
+    Ok((
+        elapsed,
+        resolve(predicted, contacts, pairs, state, elapsed)?,
+    ))
+}
+
+// Adds the overlapping pairs that are not listed yet. Taking one pair apart can
+// push a light body into a third one that it did not touch before.
+fn overlaps(
+    bodies: &[Body],
+    pairs: &Pairs,
+    bounds: &mut Vec<super::broad::Bounds>,
+    listed: &[(usize, usize)],
+    found: &mut Vec<(usize, usize)>,
+) -> Result<(), String> {
+    let axis = super::broad::sweep(bodies, bounds)?;
+    for (index, x) in bounds.iter().enumerate() {
+        for y in &bounds[index + 1..] {
+            if y.lo[axis] > x.hi[axis] {
+                break;
+            }
+            let pair = (x.index.min(y.index), x.index.max(y.index));
+            let (a, b) = (&bodies[pair.0], &bodies[pair.1]);
+            if (a.mass > 0. || b.mass > 0.)
+                && x.overlaps(y)
+                && !listed.contains(&pair)
+                && !found.contains(&pair)
+                && overlap(a, b, pairs.get(pair.0, pair.1))?.depth > 1e-12
+            {
+                found.push(pair);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve(
     bodies: &mut [Body],
     mut contacts: Vec<Contact<'_>>,
+    pairs: &Pairs,
     state: &mut State<'_>,
     duration: f64,
 ) -> Result<usize, String> {
@@ -1341,8 +1399,16 @@ fn resolve(
         }
     }
     let position_sweeps = state.settings.position_sweeps.unwrap_or(sweeps);
-    let (converged, linear, angular) =
-        velocity_phase(bodies, &mut contacts, state, velocity_sweeps, true)?;
+    let pins = pin::System::new(state.pins, bodies);
+    let mut pulls = vec![[0.; 3]; state.pins.len()];
+    let (converged, linear, angular) = velocity_phase(
+        bodies,
+        &mut contacts,
+        state,
+        (pins.as_ref(), &mut pulls),
+        velocity_sweeps,
+        true,
+    )?;
     state.stats.velocity_converged &= converged;
     if !converged {
         state.stats.velocity_cap_hits += 1;
@@ -1377,8 +1443,14 @@ fn resolve(
                 }
             }
         }
-        let (converged, linear, angular) =
-            velocity_phase(bodies, &mut contacts, state, velocity_sweeps, false)?;
+        let (converged, linear, angular) = velocity_phase(
+            bodies,
+            &mut contacts,
+            state,
+            (pins.as_ref(), &mut pulls),
+            velocity_sweeps,
+            false,
+        )?;
         state.stats.velocity_converged &= converged;
         if !converged {
             state.stats.velocity_cap_hits += 1;
@@ -1386,6 +1458,22 @@ fn resolve(
         state.stats.velocity_residual = state.stats.velocity_residual.max(linear);
         state.stats.angular_residual = state.stats.angular_residual.max(angular);
     }
+    for (number, pin) in state.pins.iter().enumerate() {
+        // First what it did on the way, then at the end.
+        let way = state.flown.get(number).map(|&way| (way, 0.5));
+        for (impulse, part) in way.into_iter().chain([(pulls[number], 1.)]) {
+            if impulse != [0.; 3] {
+                state.pushes.push(PinPush {
+                    pin: number,
+                    bodies: pin.bodies,
+                    position: pin.position(bodies),
+                    impulse,
+                    time: state.time + part * duration,
+                });
+            }
+        }
+    }
+    state.flown.clear();
     if state.law.is_some() {
         let time = state.time + duration;
         let events = contacts
@@ -1425,7 +1513,21 @@ fn resolve(
     let mut position_converged = false;
     let mut last_position: f64 = 0.;
     let mut last_penetration: f64 = 0.;
-    for _ in 0..position_sweeps {
+    let mut pushed_into = Vec::new();
+    let plain = state.links.is_empty() && state.sliders.is_empty() && pins.is_none();
+    for sweep in 1..=position_sweeps {
+        if state.direct && plain && sweep % SWEEPS_BEFORE_DIRECT == 0 {
+            let leaders = contacts.iter().filter(|c| c.leader).map(|c| (c.i, c.j));
+            let mut deep = Vec::new();
+            for (i, j) in leaders.chain(pushed_into.iter().copied()) {
+                let found = overlap(&bodies[i], &bodies[j], pairs.get(i, j))?;
+                // Bodies that are clearly apart are reported without a normal.
+                if found.normal != [0.; 3] {
+                    deep.push(([i, j], found.normal, found.depth));
+                }
+            }
+            direct::part(bodies, &deep);
+        }
         state.stats.position_sweeps += 1;
         let mut changed = false;
         let mut sweep_correction: f64 = 0.;
@@ -1464,19 +1566,44 @@ fn resolve(
                 penetration = penetration.max(depth.max(0.));
             }
         }
+        for &(i, j) in &pushed_into {
+            let [a, b] = bodies.get_disjoint_mut([i, j]).expect("distinct bodies");
+            let Overlap { normal, depth } = overlap(a, b, pairs.get(i, j))?;
+            if depth > 0. {
+                let (wa, wb) = (a.inverse_mass(), b.inverse_mass());
+                a.position = add(a.position, scale(normal, depth * wa / (wa + wb)));
+                b.position = sub(b.position, scale(normal, depth * wb / (wa + wb)));
+                changed |= depth > 1e-12;
+                sweep_correction = sweep_correction.max(depth);
+                penetration = penetration.max(depth);
+            }
+        }
         for link in state.links.iter() {
             changed |= link.project(bodies)?;
         }
         for slider in state.sliders {
             changed |= slider.project(bodies)?;
         }
+        if let Some(pins) = &pins {
+            changed |= pins.project(bodies)?;
+        }
         last_position = sweep_correction;
         last_penetration = penetration;
         if !changed {
-            position_converged = true;
-            break;
+            let known = pushed_into.len();
+            if state.recheck && plain {
+                let listed: Vec<_> = contacts.iter().map(|c| (c.i, c.j)).collect();
+                overlaps(bodies, pairs, &mut state.bounds, &listed, &mut pushed_into)?;
+            }
+            if pushed_into.len() == known {
+                position_converged = true;
+                break;
+            }
         }
     }
+    state
+        .parted
+        .extend(pushed_into.iter().map(|&(i, j)| [i, j]));
     let unconverged = !position_converged;
     state.stats.position_converged &= position_converged;
     if !position_converged {
@@ -1489,6 +1616,9 @@ fn resolve(
     }
     for slider in state.sliders {
         slider.check(bodies)?;
+    }
+    if let Some(pins) = &pins {
+        pins.check(bodies)?;
     }
     // Alternating projections can keep returning a rod to its rest
     // length while forcing the endpoints through an obstacle. Reject
@@ -1525,6 +1655,7 @@ fn velocity_phase(
     bodies: &mut [Body],
     contacts: &mut [Contact<'_>],
     state: &mut State<'_>,
+    (pins, pulls): (Option<&pin::System<'_>>, &mut [V]),
     budget: usize,
     clear_position: bool,
 ) -> Result<(bool, f64, f64), String> {
@@ -1551,6 +1682,11 @@ fn velocity_phase(
         for (slider, stop) in state.sliders.iter().zip(&mut state.stops) {
             changed |= slider.velocity(bodies, stop)?;
         }
+        if let Some(pins) = pins {
+            let left = pins.velocity(bodies, pulls)?;
+            changed |= left > 1e-12;
+            linear = linear.max(left);
+        }
         last_linear = linear;
         last_angular = angular;
         if !changed {
@@ -1564,6 +1700,36 @@ fn velocity_phase(
             for c in contacts.iter_mut() {
                 c.position_impulse = 0.;
             }
+        }
+    }
+    let plain = state.links.is_empty() && state.sliders.is_empty() && pins.is_none();
+    if !converged && state.direct && plain && contacts.iter().all(direct::covers) {
+        let swept: Vec<(V, V)> = bodies
+            .iter()
+            .map(|b| (b.velocity, b.angular_velocity))
+            .collect();
+        let pushed: Vec<(f64, V)> = contacts
+            .iter()
+            .map(|c| (c.normal_impulse, c.tangent_impulse))
+            .collect();
+        direct::settle(bodies, contacts);
+        // One more sweep shows how much is left.
+        state.stats.velocity_sweeps += 1;
+        let mut left: f64 = 0.;
+        for c in contacts.iter_mut() {
+            let [a, b] = bodies
+                .get_disjoint_mut([c.i, c.j])
+                .expect("distinct contacts");
+            left = left.max(c.solve(a, b)?.0);
+        }
+        if left < last_linear {
+            return Ok((left <= 1e-12, left, last_angular));
+        }
+        for (b, (velocity, spin)) in bodies.iter_mut().zip(swept) {
+            (b.velocity, b.angular_velocity) = (velocity, spin);
+        }
+        for (c, (normal, tangent)) in contacts.iter_mut().zip(pushed) {
+            (c.normal_impulse, c.tangent_impulse) = (normal, tangent);
         }
     }
     Ok((converged, last_linear, last_angular))
